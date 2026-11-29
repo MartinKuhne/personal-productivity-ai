@@ -503,6 +503,7 @@ pub struct AgentConfig {
     pub(crate) feature_flags: HashMap<String, bool>,
     pub(crate) content_libraries: Vec<ContentLibrary>,
     pub(crate) system_library_name: Option<String>,
+    pub(crate) web_fetch_allow_private_networks: bool,
 }
 
 impl AgentConfig {
@@ -570,6 +571,11 @@ impl AgentConfig {
         self.system_library_name.as_deref().unwrap_or("System")
     }
 
+    /// Whether `web_fetch` is permitted to connect to private/loopback/metadata IP ranges.
+    pub fn web_fetch_allow_private_networks(&self) -> bool {
+        self.web_fetch_allow_private_networks
+    }
+
     /// Cheapest configured model that declares `use_case`, if any.
     ///
     /// Ranking uses [`LlmConfig::get_cost`], so a model with no declared price
@@ -635,6 +641,7 @@ pub struct AgentConfigBuilder {
     feature_flags: HashMap<String, bool>,
     content_libraries: Vec<ContentLibrary>,
     system_library_name: Option<String>,
+    web_fetch_allow_private_networks: bool,
 }
 
 impl AgentConfigBuilder {
@@ -656,6 +663,7 @@ impl AgentConfigBuilder {
             feature_flags: HashMap::new(),
             content_libraries: Vec::new(),
             system_library_name: None,
+            web_fetch_allow_private_networks: false,
         }
     }
 
@@ -734,6 +742,12 @@ impl AgentConfigBuilder {
         self
     }
 
+    /// Sets whether `web_fetch` may access private, loopback, or metadata network addresses.
+    pub fn with_web_fetch_allow_private_networks(mut self, allow: bool) -> Self {
+        self.web_fetch_allow_private_networks = allow;
+        self
+    }
+
     pub fn build(self) -> AgentConfig {
         AgentConfig {
             models: self.models,
@@ -751,6 +765,7 @@ impl AgentConfigBuilder {
             feature_flags: self.feature_flags,
             content_libraries: self.content_libraries,
             system_library_name: self.system_library_name,
+            web_fetch_allow_private_networks: self.web_fetch_allow_private_networks,
         }
     }
 }

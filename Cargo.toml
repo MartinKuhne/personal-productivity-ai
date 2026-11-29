@@ -96,7 +96,7 @@ glob = "0.3"
 # rest of the crate: `jmap-client` uses rustls, and we depend on
 # `rustls` directly for OAuth 2.1. Picking rustls everywhere keeps a
 # single TLS stack in the binary.
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls", "http2", "gzip", "brotli", "deflate", "charset"] }
 opener = { version = "0.8", features = ["reveal"] }
 webbrowser = "1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }

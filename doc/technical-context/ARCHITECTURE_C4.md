@@ -313,7 +313,7 @@ C4Component
   Component(mcp, "McpToolAdapter", "wraps agent::lib::mcp::McpClientManager into a Tool impl; LLM-tool-loop glue in agent/tools/mcp/adapter.rs")
   Component(fs, "filesystem tools", "grep, read_file, read_lines, create_file, insert_lines, replace_text, list_files")
   Component(yaml, "yaml_header", "read_yaml_header, write_yaml_header")
-  Component(web, "web", "web_fetch (pagination/headers/5-min cache), web_search (SearXNG), web_delegate sub-agent")
+  Component(web, "web", "{mod, security, classify, http_tier, browser_tier, fetch, data_uri, search, delegate}; web_fetch (SSRF guard, HTTP/2 Tier 1 -> headless Chrome CDP Tier 2, wall/shell classifier, pagination/headers/30-min cache), web_search (SearXNG), web_delegate sub-agent")
   Component(csv, "csv_db", "{mod, operations, query (evalexpr), schema}; add_rows, delete_rows, create_csv, list_csv, query; gated by prompt keywords")
   Component(jmap, "jmap", "{client, calendar, contacts, email, tests}; search/get/add/update/delete calendar/email/contact")
   Component(caldav, "caldav", "CalDAV calendar tools")

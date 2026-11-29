@@ -2056,6 +2056,7 @@ fn test_app_config_debug_lists_every_field() {
         "qdrant_url",
         "qdrant_api_key",
         "qdrant_collection",
+        "web_fetch_allow_private_networks",
     ] {
         assert!(
             rendered.contains(field),

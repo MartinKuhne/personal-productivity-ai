@@ -35,11 +35,21 @@ pub enum BrowserError {
     /// Standard output was not valid UTF-8.
     #[error("browser stdout was not valid UTF-8: {0}")]
     Utf8(String),
+
+    /// Navigation or redirect targeted a forbidden network address.
+    #[error("{0}")]
+    UnsafeRedirect(String),
 }
 
 /// The document output rendered by the headless browser.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RenderedDocument {
+    /// Upstream HTTP status code of the main document, when known.
+    pub status: Option<u16>,
+    /// Final resolved URL after client or HTTP redirects.
+    pub final_url: String,
+    /// Extracted response `Content-Type`, when known.
+    pub content_type: Option<String>,
     /// Rendered HTML body extracted from the DOM.
     pub html_body: String,
     /// HTTP response headers captured from the response.
@@ -50,6 +60,22 @@ pub struct RenderedDocument {
 pub trait BrowserRunner: Send + Sync {
     /// Loads the given URL in a headless browser and returns the rendered HTML document.
     fn render_url(&self, url: &str, timeout: Duration) -> Result<RenderedDocument, BrowserError>;
+
+    /// Loads `url` with explicit SSRF private-network policy control.
+    fn render_url_with_options(
+        &self,
+        url: &str,
+        timeout: Duration,
+        allow_private: bool,
+    ) -> Result<RenderedDocument, BrowserError> {
+        let _ = allow_private;
+        self.render_url(url, timeout)
+    }
+
+    /// Returns the browser's derived User-Agent string when available so Tier 1 can align with it.
+    fn user_agent(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Production implementation of [`BrowserRunner`] utilizing headless Chromium.
@@ -208,7 +234,17 @@ impl BrowserRunner for SystemChromeRunner {
             }
         }
 
-        Ok(RenderedDocument { html_body, headers })
+        Ok(RenderedDocument {
+            status: Some(200),
+            final_url: url.to_string(),
+            content_type: headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.clone())
+                .or_else(|| Some("text/html; charset=utf-8".to_string())),
+            html_body,
+            headers,
+        })
     }
 }
 

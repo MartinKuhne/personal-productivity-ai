@@ -113,6 +113,11 @@ pub const DIRECT_DEPENDENCIES: &[Attribution] = &[
         github_url: "https://github.com/BurntSushi/ripgrep",
     },
     Attribution {
+        name: "headless_chrome",
+        authors: "Alistair Roche",
+        github_url: "https://github.com/rust-headless-chrome/rust-headless-chrome",
+    },
+    Attribution {
         name: "html-escape",
         authors: "Magic Len",
         github_url: "https://github.com/magiclen/html-escape",

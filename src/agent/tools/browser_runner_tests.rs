@@ -7,8 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct MockBrowserRunner {
     pub return_html: Option<String>,
     pub return_headers: HashMap<String, String>,
+    pub return_status: Option<u16>,
+    pub return_final_url: Option<String>,
+    pub return_content_type: Option<String>,
     pub should_timeout: bool,
     pub fail_status: Option<i32>,
+    pub unsafe_redirect: Option<String>,
     pub was_called: Arc<AtomicBool>,
 }
 
@@ -22,6 +26,21 @@ impl MockBrowserRunner {
         self
     }
 
+    pub fn with_status(mut self, status: Option<u16>) -> Self {
+        self.return_status = status;
+        self
+    }
+
+    pub fn with_final_url(mut self, final_url: impl Into<String>) -> Self {
+        self.return_final_url = Some(final_url.into());
+        self
+    }
+
+    pub fn with_content_type(mut self, content_type: Option<String>) -> Self {
+        self.return_content_type = content_type;
+        self
+    }
+
     pub fn with_timeout(mut self) -> Self {
         self.should_timeout = true;
         self
@@ -31,11 +50,20 @@ impl MockBrowserRunner {
         self.fail_status = Some(status);
         self
     }
+
+    pub fn with_unsafe_redirect(mut self, msg: impl Into<String>) -> Self {
+        self.unsafe_redirect = Some(msg.into());
+        self
+    }
 }
 
 impl BrowserRunner for MockBrowserRunner {
-    fn render_url(&self, _url: &str, timeout: Duration) -> Result<RenderedDocument, BrowserError> {
+    fn render_url(&self, url: &str, timeout: Duration) -> Result<RenderedDocument, BrowserError> {
         self.was_called.store(true, Ordering::SeqCst);
+
+        if let Some(ref msg) = self.unsafe_redirect {
+            return Err(BrowserError::UnsafeRedirect(msg.clone()));
+        }
 
         if self.should_timeout {
             return Err(BrowserError::Timeout(timeout));
@@ -49,6 +77,15 @@ impl BrowserRunner for MockBrowserRunner {
         }
 
         Ok(RenderedDocument {
+            status: self.return_status.or(Some(200)),
+            final_url: self
+                .return_final_url
+                .clone()
+                .unwrap_or_else(|| url.to_string()),
+            content_type: self
+                .return_content_type
+                .clone()
+                .or_else(|| Some("text/html; charset=utf-8".to_string())),
             html_body: self
                 .return_html
                 .clone()

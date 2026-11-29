@@ -205,6 +205,10 @@ pub struct AppConfig {
     /// Defaults to "System" when not set (VFS-101).
     #[serde(default)]
     pub system_library_name: Option<String>,
+    /// Allow `web_fetch` to connect to private, loopback, or metadata IP ranges.
+    /// Defaults to `false` (SSRF guard active).
+    #[serde(default)]
+    pub web_fetch_allow_private_networks: bool,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -236,6 +240,10 @@ impl std::fmt::Debug for AppConfig {
                 &self.qdrant_api_key.as_ref().map(|_| REDACTED),
             )
             .field("qdrant_collection", &self.qdrant_collection)
+            .field(
+                "web_fetch_allow_private_networks",
+                &self.web_fetch_allow_private_networks,
+            )
             .finish()
     }
 }
@@ -265,6 +273,7 @@ impl Default for AppConfig {
             qdrant_url: None,
             qdrant_api_key: None,
             qdrant_collection: None,
+            web_fetch_allow_private_networks: false,
         }
     }
 }
@@ -307,6 +316,7 @@ impl AppConfig {
             .with_feature_flags(self.feature_flags.clone())
             .with_content_libraries(self.content_libraries.clone())
             .with_system_library_name(self.system_library_name.clone())
+            .with_web_fetch_allow_private_networks(self.web_fetch_allow_private_networks)
             .build()
     }
 
