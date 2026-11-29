@@ -607,6 +607,7 @@ fn a_failed_close_save_is_reported_and_the_window_still_closes() {
             Message::Window(WindowMessage::CloseSnapshotCaptured(
                 crate::ui_iced::message::WindowSnapshot {
                     id: iced::window::Id::unique(),
+                    minimized: false,
                     size: Size::new(1234.0, 567.0),
                     position: Some(Point::new(11.0, 22.0)),
                 },

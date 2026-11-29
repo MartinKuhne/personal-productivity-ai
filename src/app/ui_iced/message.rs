@@ -164,7 +164,8 @@ pub enum WindowMessage {
     /// the app to persist state and call `iced::window::close`.
     CloseRequested(iced::window::Id),
     /// The metrics needed by the close-time snapshot have arrived, reported
-    /// through the chained `window::size` → `window::position` tasks.
+    /// through the chained `window::is_minimized` → `window::size` →
+    /// `window::position` tasks.
     CloseSnapshotCaptured(WindowSnapshot),
     /// The OS-reported baseline scale factor arrived; the composed factor is
     /// `baseline × user multiplier`.
@@ -185,6 +186,8 @@ pub enum WindowMessage {
 pub struct WindowSnapshot {
     /// The window the snapshot belongs to.
     pub id: iced::window::Id,
+    /// Whether the window was minimized when the close snapshot was captured.
+    pub minimized: bool,
     /// Logical window size reported by the runtime.
     pub size: iced::Size,
     /// Window position in points, when the runtime reports one (`None` for

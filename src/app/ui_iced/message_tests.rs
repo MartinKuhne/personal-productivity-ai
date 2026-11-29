@@ -229,11 +229,13 @@ fn test_window_snapshot_carries_every_close_metric() {
     let id = iced::window::Id::unique();
     let snapshot = WindowSnapshot {
         id,
+        minimized: false,
         size: iced::Size::new(1280.0, 800.0),
         position: Some(iced::Point::new(40.0, 24.0)),
     };
 
     assert_eq!(snapshot.id, id);
+    assert!(!snapshot.minimized);
     assert_eq!(snapshot.size, iced::Size::new(1280.0, 800.0));
     assert_eq!(snapshot.position, Some(iced::Point::new(40.0, 24.0)));
     assert_eq!(snapshot, snapshot.clone());
@@ -258,6 +260,7 @@ fn test_pilot_messages_fold_into_the_window_and_layout_channels() {
         Message::Window(WindowMessage::CloseRequested(id)),
         Message::Window(WindowMessage::CloseSnapshotCaptured(WindowSnapshot {
             id,
+            minimized: false,
             size: iced::Size::new(1000.0, 700.0),
             position: Some(iced::Point::new(120.0, 90.0)),
         })),

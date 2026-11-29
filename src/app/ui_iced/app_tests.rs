@@ -225,6 +225,31 @@ fn test_window_settings_falls_back_to_the_default_size() {
 }
 
 #[test]
+fn test_window_settings_recovers_from_minimized_zero_size_and_sentinel_position() {
+    let persisted = PersistedUiState {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        window_width: Some(0.0),
+        window_height: Some(0.0),
+        window_x: Some(-25600.0),
+        window_y: Some(-25600.0),
+        ..Default::default()
+    };
+
+    let settings = window_settings(&persisted);
+    assert_eq!(
+        settings.size,
+        Size::new(WINDOW_WIDTH_POINTS, WINDOW_HEIGHT_POINTS)
+    );
+    assert!(matches!(settings.position, iced::window::Position::Default));
+
+    let state = fresh_state(persisted);
+    assert_eq!(
+        state.viewport,
+        Size::new(WINDOW_WIDTH_POINTS, WINDOW_HEIGHT_POINTS)
+    );
+}
+
+#[test]
 fn test_apply_cli_workspace_adds_existing_dir_argument() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut config = AppConfig::default();

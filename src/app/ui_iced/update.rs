@@ -878,27 +878,43 @@ fn visible_directories(state: &AppState) -> Vec<MoveDestination> {
 fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> {
     match message {
         WindowMessage::CloseRequested(id) => {
-            // Phase 1: BEFORE closing, report the current window
-            // metrics through the chained runtime tasks so the next message
-            // can persist + close in one reduction.
-            iced::window::size(id).then(move |size| {
-                iced::window::position(id).map(move |position| {
-                    Message::Window(WindowMessage::CloseSnapshotCaptured(
-                        crate::ui_iced::message::WindowSnapshot { id, size, position },
-                    ))
+            // Phase 1: BEFORE closing, report minimized state and the current
+            // window metrics through the chained runtime tasks so the next
+            // message can persist + close in one reduction.
+            iced::window::is_minimized(id).then(move |minimized| {
+                iced::window::size(id).then(move |size| {
+                    iced::window::position(id).map(move |position| {
+                        Message::Window(WindowMessage::CloseSnapshotCaptured(
+                            crate::ui_iced::message::WindowSnapshot {
+                                id,
+                                minimized: minimized.unwrap_or(false),
+                                size,
+                                position,
+                            },
+                        ))
+                    })
                 })
             })
         }
         WindowMessage::CloseSnapshotCaptured(snapshot) => {
             // Phase 2: FIRST persist, THEN close. Panel widths are
             // copied from the live `PanelLayout` right before serialising.
+            // When the window is minimized, skip overwriting window bounds so
+            // OS minimized dimensions/sentinel coords cannot break the next
+            // launch (`UIF-WIN-001`).
             state.app.persisted_ui_state.left_panel_width = state.app.layout.left_panel_width;
             state.app.persisted_ui_state.right_panel_width = state.app.layout.right_panel_width;
-            persisted::apply_close_metrics(
-                &mut state.app.persisted_ui_state,
-                snapshot.size,
-                snapshot.position,
-            );
+            if snapshot.minimized {
+                tracing::info!(
+                    "Window is minimized on close; preserving last normal window geometry"
+                );
+            } else {
+                persisted::apply_close_metrics(
+                    &mut state.app.persisted_ui_state,
+                    snapshot.size,
+                    snapshot.position,
+                );
+            }
             match persisted::save_ui_state(state.storage.as_ref(), &state.app.persisted_ui_state) {
                 Ok(path) => tracing::info!(?path, "Persisted UI state saved on close"),
                 Err(error) => {
@@ -918,8 +934,15 @@ fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> 
             Task::none()
         }
         WindowMessage::Resized { size, .. } => {
-            // Keep the logical viewport current.
-            state.viewport = size;
+            // Keep the logical viewport current, ignoring 0×0 / non-finite
+            // minimize events that would collapse pane-resize math.
+            if size.width.is_finite()
+                && size.height.is_finite()
+                && size.width > 0.0
+                && size.height > 0.0
+            {
+                state.viewport = size;
+            }
             Task::none()
         }
     }
