@@ -157,7 +157,7 @@ arboard = { version = "3.6.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rayon = "1.10"
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]

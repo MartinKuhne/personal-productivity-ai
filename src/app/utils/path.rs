@@ -17,13 +17,9 @@ pub fn is_safe_basename(name: &str) -> bool {
     if name.contains('/') || name.contains('\\') {
         return false;
     }
-    if Path::new(name)
+    !Path::new(name)
         .components()
         .any(|c| c == Component::ParentDir)
-    {
-        return false;
-    }
-    true
 }
 
 /// Returns `true` if the given path is a Markdown file with a same-stem

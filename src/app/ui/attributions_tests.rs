@@ -174,17 +174,17 @@ fn completeness_against_cargo_manifests() {
                 // Section header.
                 // Treat [dependencies], [dev-dependencies] is skipped, [build-dependencies] skipped,
                 // and [target.*.dependencies] as dependencies.
-                let is_deps = trimmed == "[dependencies]"
-                    || (trimmed.starts_with("[target.") && trimmed.ends_with("dependencies]"));
                 let is_dev_or_build = trimmed == "[dev-dependencies]"
                     || trimmed == "[build-dependencies]"
                     || (trimmed.starts_with("[target.") && trimmed.contains("dev-dependencies"))
                     || (trimmed.starts_with("[target.") && trimmed.contains("build-dependencies"));
-                if is_deps {
-                    in_deps = true;
-                } else if is_dev_or_build {
+                let is_deps = trimmed == "[dependencies]"
+                    || (trimmed.starts_with("[target.") && trimmed.ends_with(".dependencies]"));
+                if is_dev_or_build {
                     in_deps = false;
-                } else if trimmed.starts_with('[') {
+                } else if is_deps {
+                    in_deps = true;
+                } else {
                     // Any other section ends deps.
                     in_deps = false;
                 }
