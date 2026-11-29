@@ -26,6 +26,8 @@ static RE_CHARSET: LazyLock<Regex> =
 pub struct RawHttpResponse {
     /// Upstream HTTP status code.
     pub status: u16,
+    /// Number of HTTP redirects followed before reaching the final response.
+    pub redirects: usize,
     /// Final resolved URL after redirects.
     pub final_url: String,
     /// Lowercased response headers.
@@ -221,6 +223,7 @@ impl HttpTier for ReqwestHttpTier {
 
             return Ok(RawHttpResponse {
                 status: status.as_u16(),
+                redirects,
                 final_url,
                 headers,
                 body: buf,

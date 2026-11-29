@@ -149,7 +149,8 @@ static LOGIN_PHRASES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
-fn extract_title(html: &str) -> String {
+/// Extracts and trims the document `<title>` text (up to 200 characters) for diagnostics and wall detection.
+pub fn extract_title(html: &str) -> String {
     RE_TITLE
         .captures(html)
         .and_then(|c| c.get(1))
@@ -209,7 +210,8 @@ fn has_noscript_js_required(html: &str) -> bool {
     false
 }
 
-fn login_gate_evidence(body_text: &str, title: &str) -> Option<String> {
+/// Inspects `body_text` and `title` for authentication-wall evidence, returning a short diagnostic reason when found.
+pub fn login_gate_evidence(body_text: &str, title: &str) -> Option<String> {
     if RE_LOGIN_FIELD.is_match(body_text) {
         return Some("password field rendered".to_string());
     }

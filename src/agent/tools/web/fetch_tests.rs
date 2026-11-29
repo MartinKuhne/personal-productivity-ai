@@ -115,6 +115,7 @@ impl HttpTier for StubHttpTier {
         }
         Ok(RawHttpResponse {
             status: self.status,
+            redirects: 0,
             final_url: url.to_string(),
             headers: self.headers.clone(),
             body: self.body.as_bytes().to_vec(),
@@ -681,4 +682,318 @@ fn test_tool_web_fetch_rejects_missing_url_and_cursor() {
     };
     let err = tool_web_fetch(&input, &cache, &crate::utils::uuid::SystemUuidGenerator).unwrap_err();
     assert!(err.contains("Give `url`"), "unexpected error: {err}");
+}
+
+#[derive(Clone, Default)]
+struct TelemetryCaptureLayer {
+    records: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<(
+                tracing::Level,
+                Option<String>,
+                crate::tools::web::FetchTelemetry,
+            )>,
+        >,
+    >,
+}
+
+#[derive(Default)]
+struct TelemetryVisitor {
+    name: Option<String>,
+    error_code: Option<String>,
+    telemetry_json: Option<String>,
+}
+
+impl tracing::field::Visit for TelemetryVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let rendered = format!("{value:?}");
+        let clean = rendered.trim_matches('"').to_string();
+        match field.name() {
+            "name" => self.name = Some(clean),
+            "error_code" => self.error_code = Some(clean),
+            "telemetry" => self.telemetry_json = Some(clean),
+            _ => {}
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "name" => self.name = Some(value.to_string()),
+            "error_code" => self.error_code = Some(value.to_string()),
+            "telemetry" => self.telemetry_json = Some(value.to_string()),
+            _ => {}
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TelemetryCaptureLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut visitor = TelemetryVisitor::default();
+        event.record(&mut visitor);
+        if visitor.name.as_deref() == Some(crate::tools::web::telemetry::EVENT_WEB_FETCH_OUTCOME)
+            && let Some(json) = visitor.telemetry_json
+            && let Ok(parsed) = serde_json::from_str::<crate::tools::web::FetchTelemetry>(&json)
+        {
+            self.records.lock().unwrap().push((
+                *event.metadata().level(),
+                visitor.error_code,
+                parsed,
+            ));
+        }
+    }
+}
+
+#[test]
+fn test_web_fetch_emits_structured_telemetry_for_all_outcomes() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let layer = TelemetryCaptureLayer::default();
+    let subscriber = tracing_subscriber::registry().with(layer.clone());
+
+    tracing::subscriber::with_default(subscriber, || {
+        let cache = ToolCache::new();
+        let uuid = crate::utils::uuid::SystemUuidGenerator;
+
+        // 1. Tier 1 success with redacted secret query param + subsequent cache hit.
+        let ok_http = StubHttpTier::ok(
+            200,
+            format!(
+                "<html><head><title>Article   Title</title></head><body>{}</body></html>",
+                "<p>Rich editorial body paragraph with real information.</p>".repeat(35)
+            ),
+        );
+        let input = crate::tools::dtos::WebFetchInput {
+            url: Some("https://example.com/article?q=rust&token=secret123#top".to_string()),
+            headers: false,
+            force_refetch: false,
+            cursor: None,
+        };
+        tool_web_fetch_with_tiers(
+            &input,
+            &WebFetchOptions::default(),
+            &cache,
+            &uuid,
+            &ok_http,
+            None,
+            None,
+            &PublicStubResolver,
+        )
+        .unwrap();
+        tool_web_fetch_with_tiers(
+            &input,
+            &WebFetchOptions::default(),
+            &cache,
+            &uuid,
+            &ok_http,
+            None,
+            None,
+            &PublicStubResolver,
+        )
+        .unwrap();
+
+        // 2. Escalation to Tier 2 browser + quality degradation keeping Tier 1.
+        let tier1_decent = StubHttpTier::ok(
+            403,
+            rich_body("<h1>Partial Readable Content</h1><p>Enough real copy here.</p>"),
+        );
+        let escalated_runner = MockBrowserRunner::new()
+            .with_status(Some(200))
+            .with_html(rich_body("<h1>Recovered Via Browser</h1>"));
+        let esc_rep = fetch_url_detailed(
+            "https://example.com/escalated",
+            &WebFetchOptions::default(),
+            &tier1_decent,
+            None,
+            Some(&escalated_runner),
+            &PublicStubResolver,
+            None,
+        )
+        .unwrap();
+        assert_eq!(esc_rep.tier, FetchTier::Browser);
+
+        let usable_tier1 = StubHttpTier::ok(
+            200,
+            format!(
+                "<html><body><script>x()</script>{}</body></html>",
+                "<p>Clean Tier 1 paragraph with 1,000+ chars.</p>".repeat(25)
+            ),
+        );
+        let worse_runner = MockBrowserRunner::new()
+            .with_status(Some(403))
+            .with_html("<html><title>Just a moment...</title><body>blocked</body></html>");
+        let kept_rep = fetch_url_detailed(
+            "https://example.com/kept",
+            &WebFetchOptions::default(),
+            &usable_tier1,
+            None,
+            Some(&worse_runner),
+            &PublicStubResolver,
+            None,
+        )
+        .unwrap();
+        assert_eq!(kept_rep.tier, FetchTier::Http);
+
+        // 3. Failure paths emit ERROR with standardized codes.
+        let _ = fetch_url_detailed(
+            "http://127.0.0.1/admin",
+            &WebFetchOptions::default(),
+            &ok_http,
+            None,
+            None,
+            &PublicStubResolver,
+            None,
+        );
+
+        let shell_http = StubHttpTier::ok(200, "<html><body><script>x()</script></body></html>");
+        let login_html = format!(
+            r#"<html><head><title>Log in</title></head><body><form><input type="password" name="pw"><p>Forgot your password? Sign in to continue.</p>{}</form></body></html>"#,
+            "member portal access. ".repeat(40)
+        );
+        let login_runner = MockBrowserRunner::new()
+            .with_status(Some(200))
+            .with_html(login_html);
+        let _ = fetch_url_detailed(
+            "https://example.com/login",
+            &WebFetchOptions::default(),
+            &shell_http,
+            None,
+            Some(&login_runner),
+            &PublicStubResolver,
+            None,
+        );
+
+        let not_found_http = StubHttpTier::ok(404, "<html><body>Not found</body></html>");
+        let _ = fetch_url_detailed(
+            "https://example.com/404",
+            &WebFetchOptions::default(),
+            &not_found_http,
+            None,
+            None,
+            &PublicStubResolver,
+            None,
+        );
+
+        let empty_runner = MockBrowserRunner::new()
+            .with_status(Some(200))
+            .with_html("<html><body><div>loading</div></body></html>");
+        let _ = fetch_url_detailed(
+            "https://example.com/empty",
+            &WebFetchOptions::default(),
+            &shell_http,
+            None,
+            Some(&empty_runner),
+            &PublicStubResolver,
+            None,
+        );
+
+        let mut pdf_http = StubHttpTier::ok(200, "%PDF-1.7");
+        pdf_http.content_type = Some("application/pdf".to_string());
+        let _ = fetch_url_detailed(
+            "https://example.com/doc.pdf",
+            &WebFetchOptions::default(),
+            &pdf_http,
+            None,
+            None,
+            &PublicStubResolver,
+            None,
+        );
+
+        let err_http = StubHttpTier::err(HttpTierError::Timeout("timed out".to_string()));
+        let _ = fetch_url_detailed(
+            "https://example.com/down",
+            &WebFetchOptions::default(),
+            &err_http,
+            None,
+            None,
+            &PublicStubResolver,
+            None,
+        );
+    });
+
+    let records = layer.records.lock().unwrap();
+    assert_eq!(
+        records.len(),
+        10,
+        "expected 10 telemetry records, got {}",
+        records.len()
+    );
+
+    // 0: Tier 1 ok with sanitized URL & title.
+    assert_eq!(records[0].0, tracing::Level::INFO);
+    assert_eq!(records[0].2.outcome, "ok");
+    assert_eq!(records[0].2.tier, "http");
+    assert!(!records[0].2.url.contains("secret123"));
+    assert!(records[0].2.url.contains("q=rust"));
+    assert_eq!(records[0].2.page_title.as_deref(), Some("Article Title"));
+
+    // 1: Cache hit.
+    assert_eq!(records[1].0, tracing::Level::INFO);
+    assert_eq!(records[1].2.outcome, "cache_hit");
+    assert_eq!(records[1].2.tier, "cache");
+    assert!(records[1].2.from_cache);
+
+    // 2: Escalated Tier 2 win (403 under 2,000 visible chars classifies as http_403 block).
+    assert_eq!(records[2].2.outcome, "ok");
+    assert_eq!(records[2].2.tier, "browser");
+    assert!(records[2].2.escalated);
+    assert_eq!(
+        records[2].2.escalation_reason.as_deref(),
+        Some("blocked:http_403")
+    );
+    assert!(records[2].2.browser.is_some());
+
+    // 3: Tier 1 kept over degraded Tier 2.
+    assert_eq!(records[3].2.outcome, "ok");
+    assert_eq!(records[3].2.tier, "http");
+    assert!(records[3].2.tier1_kept_over_tier2);
+
+    // 4..9: Failures all logged at ERROR with exact codes.
+    let expected_failures = [
+        (
+            4,
+            crate::tools::web::telemetry::ERR_WEB_FETCH_SSRF,
+            "url_rejected",
+        ),
+        (
+            5,
+            crate::tools::web::telemetry::ERR_WEB_FETCH_BLOCKED,
+            "blocked",
+        ),
+        (
+            6,
+            crate::tools::web::telemetry::ERR_WEB_FETCH_HTTP,
+            "http_error",
+        ),
+        (
+            7,
+            crate::tools::web::telemetry::ERR_WEB_FETCH_SHELL,
+            "rendered_shell",
+        ),
+        (
+            8,
+            crate::tools::web::telemetry::ERR_WEB_FETCH_UNSUPPORTED_CT,
+            "unsupported_content_type",
+        ),
+        (
+            9,
+            crate::tools::web::telemetry::ERR_WEB_FETCH_TRANSPORT,
+            "transport_error",
+        ),
+    ];
+    for (idx, code, outcome) in expected_failures {
+        assert_eq!(records[idx].0, tracing::Level::ERROR, "idx={idx}");
+        assert_eq!(records[idx].1.as_deref(), Some(code), "idx={idx}");
+        assert_eq!(records[idx].2.outcome, outcome, "idx={idx}");
+        assert_eq!(
+            records[idx].2.error_code.as_deref(),
+            Some(code),
+            "idx={idx}"
+        );
+    }
+    assert_eq!(records[5].2.failure_reason.as_deref(), Some("login_gate"));
+    assert!(records[5].2.tier2_login_evidence.is_some());
 }

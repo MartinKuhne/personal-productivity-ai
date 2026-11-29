@@ -7,6 +7,7 @@ use super::classify::{
 };
 use super::http_tier::DEFAULT_MAX_BYTES;
 use super::security::{SystemHostResolver, UnsafeUrlError, validate_url};
+use super::telemetry::{BrowserDiagnostics, emit_browser_diagnostics};
 use crate::tools::browser_runner::{BrowserError, BrowserRunner, RenderedDocument};
 use headless_chrome::Browser;
 use headless_chrome::browser::LaunchOptions;
@@ -642,8 +643,9 @@ fn store_tab_cookies(
     tab: &headless_chrome::Tab,
     state_store: &Mutex<BrowserStateStore>,
     origin: &str,
-) {
+) -> usize {
     if let Ok(cookies) = tab.get_cookies() {
+        let count = cookies.len();
         let stored: Vec<StoredCookie> = cookies
             .into_iter()
             .map(|c| StoredCookie {
@@ -658,7 +660,9 @@ fn store_tab_cookies(
         if let Ok(mut guard) = state_store.lock() {
             guard.remember_cookies(origin, stored, Instant::now());
         }
+        return count;
     }
+    0
 }
 
 fn wait_nav_signal(signal: &(Mutex<bool>, Condvar), timeout: Duration) {
@@ -738,19 +742,39 @@ impl CdpBrowserRunner {
         browser: &Browser,
         ua: &str,
     ) -> Result<RenderedDocument, BrowserError> {
+        let render_started = Instant::now();
+        let mut diag = BrowserDiagnostics::default();
         let budget = timeout.clamp(
             Duration::from_millis(1_000),
             Duration::from_millis(MAX_FETCH_MS),
         );
         let deadline = Instant::now() + budget;
 
-        let context = browser
-            .new_context()
-            .map_err(|e| BrowserError::Launch(format!("failed to create browser context: {e}")))?;
+        let origin = origin_of(url);
+        let fail_with_diag = |diag: &BrowserDiagnostics, err: BrowserError| -> BrowserError {
+            emit_browser_diagnostics(
+                url,
+                &origin,
+                render_started.elapsed().as_millis() as u64,
+                Some(&err.to_string()),
+                diag,
+            );
+            err
+        };
+
+        let context = browser.new_context().map_err(|e| {
+            fail_with_diag(
+                &diag,
+                BrowserError::Launch(format!("failed to create browser context: {e}")),
+            )
+        })?;
         let context_id = context.get_id().to_string();
-        let tab = context
-            .new_tab()
-            .map_err(|e| BrowserError::Launch(format!("failed to open browser tab: {e}")))?;
+        let tab = context.new_tab().map_err(|e| {
+            fail_with_diag(
+                &diag,
+                BrowserError::Launch(format!("failed to open browser tab: {e}")),
+            )
+        })?;
         let _guard = TabGuard {
             tab: &tab,
             context_id,
@@ -767,7 +791,6 @@ impl CdpBrowserRunner {
             run_immediately: None,
         });
 
-        let origin = origin_of(url);
         let stored_cookies = self
             .state_store
             .lock()
@@ -775,6 +798,7 @@ impl CdpBrowserRunner {
             .and_then(|mut s| s.stored_cookies(&origin, Instant::now()));
         let mut prior_cookie_names: HashSet<String> = HashSet::new();
         if let Some(cookies) = stored_cookies {
+            diag.cookies_replayed = cookies.len();
             let mut params = Vec::with_capacity(cookies.len());
             for c in cookies {
                 prior_cookie_names.insert(c.name.clone());
@@ -927,7 +951,10 @@ impl CdpBrowserRunner {
         }
 
         if let Some(err) = ssrf_blocked.lock().ok().and_then(|mut g| g.take()) {
-            return Err(BrowserError::UnsafeRedirect(err.to_string()));
+            return Err(fail_with_diag(
+                &diag,
+                BrowserError::UnsafeRedirect(err.to_string()),
+            ));
         }
 
         let probe = CdpTabProbe { tab: &tab };
@@ -949,28 +976,35 @@ impl CdpBrowserRunner {
                 .err()
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "no document received".to_string());
-            return Err(BrowserError::Io(detail));
+            return Err(fail_with_diag(&diag, BrowserError::Io(detail)));
         }
 
         let info = classify_str(status, Some(&html), Some(&headers));
         let mut known_static = false;
         if worth_watching(status, &html, &info) {
+            diag.challenge_watched = true;
+            diag.challenge_initial_reason = info.reason.map(str::to_string);
             let hits = self
                 .state_store
                 .lock()
                 .map(|mut s| s.static_wall_hits(&origin, Instant::now()))
                 .unwrap_or(0);
+            diag.static_wall_prior_hits = hits;
             let stable_dur = if hits >= STATIC_WALL_AFTER {
                 Duration::from_millis(STATIC_WALL_STABLE_MS)
             } else {
                 Duration::from_millis(CHALLENGE_STABLE_MS)
             };
+            let watch_started = Instant::now();
             let watch = wait_for_challenge_resolution(
                 &probe,
                 deadline,
                 stable_dur,
                 Duration::from_millis(CHALLENGE_POLL_MS),
             );
+            diag.challenge_waited_ms = watch_started.elapsed().as_millis() as u64;
+            diag.challenge_cleared = watch.cleared;
+            diag.challenge_static_wall = watch.static_wall;
             known_static = watch.static_wall;
             if let Ok(mut s) = self.state_store.lock() {
                 if watch.static_wall {
@@ -999,12 +1033,16 @@ impl CdpBrowserRunner {
                         *ready = false;
                     }
                     if tab.reload(false, None).is_ok() {
+                        diag.clearance_reloaded = true;
                         wait_nav_signal(
                             &nav_signal,
                             left.saturating_sub(Duration::from_millis(FINALIZE_RESERVE_MS)),
                         );
                         if let Some(err) = ssrf_blocked.lock().ok().and_then(|mut g| g.take()) {
-                            return Err(BrowserError::UnsafeRedirect(err.to_string()));
+                            return Err(fail_with_diag(
+                                &diag,
+                                BrowserError::UnsafeRedirect(err.to_string()),
+                            ));
                         }
                         html = read_tab_html(&tab);
                         if let Ok(meta) = response_meta.lock() {
@@ -1025,26 +1063,36 @@ impl CdpBrowserRunner {
                 .saturating_duration_since(Instant::now())
                 .saturating_sub(Duration::from_millis(FINALIZE_RESERVE_MS));
             if left > Duration::from_millis(1_500) {
+                diag.settle_ran = true;
+                diag.settle_chars_before = visible_len(&html);
+                let settle_started = Instant::now();
                 settle_until_arrived(
                     &probe,
                     left.min(Duration::from_millis(IDLE_MAX_WAIT_MS)),
                     Duration::from_millis(IDLE_POLL_MS),
                 );
+                diag.settle_waited_ms = settle_started.elapsed().as_millis() as u64;
                 let settled = read_tab_html(&tab);
                 if settled.len() > html.len() {
                     html = settled;
                 }
+                diag.settle_chars_after = visible_len(&html);
             }
         }
 
-        if looks_like_js_shell(Some(&html), status, content_type.as_deref())
-            && let Some(flat) =
-                eval_json(&tab, SHADOW_FLATTEN_JS).and_then(|v| v.as_str().map(str::to_string))
-        {
+        if looks_like_js_shell(Some(&html), status, content_type.as_deref()) {
+            diag.shadow_flatten_ran = true;
             let before = visible_len(&html);
-            let after = visible_len(&flat);
-            if !flat.is_empty() && after > before && after >= JS_SHELL_VISIBLE_FLOOR {
-                html = flat;
+            diag.shadow_chars_before = before;
+            if let Some(flat) =
+                eval_json(&tab, SHADOW_FLATTEN_JS).and_then(|v| v.as_str().map(str::to_string))
+            {
+                let after = visible_len(&flat);
+                diag.shadow_chars_after = after;
+                if !flat.is_empty() && after > before && after >= JS_SHELL_VISIBLE_FLOOR {
+                    html = flat;
+                    diag.shadow_flatten_used = true;
+                }
             }
         }
 
@@ -1055,7 +1103,15 @@ impl CdpBrowserRunner {
             final_url = live_url;
         }
 
-        store_tab_cookies(&tab, &self.state_store, &origin);
+        diag.cookies_stored = store_tab_cookies(&tab, &self.state_store, &origin);
+        diag.truncated = html.len() > self.max_bytes;
+        emit_browser_diagnostics(
+            url,
+            &origin,
+            render_started.elapsed().as_millis() as u64,
+            None,
+            &diag,
+        );
 
         Ok(RenderedDocument {
             status,
@@ -1063,6 +1119,7 @@ impl CdpBrowserRunner {
             content_type,
             html_body: truncate_utf8(&html, self.max_bytes),
             headers,
+            diagnostics: diag,
         })
     }
 }
@@ -1100,7 +1157,10 @@ impl BrowserRunner for CdpBrowserRunner {
                     let retry =
                         self.render_once(url, timeout, allow_private, &fresh_browser, &fresh_ua);
                     release_browser(retry.is_err());
-                    retry
+                    retry.map(|mut doc| {
+                        doc.diagnostics.browser_retried = true;
+                        doc
+                    })
                 } else {
                     Err(err)
                 }

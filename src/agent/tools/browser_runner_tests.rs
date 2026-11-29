@@ -91,6 +91,7 @@ impl BrowserRunner for MockBrowserRunner {
                 .clone()
                 .unwrap_or_else(|| "<html><body><p>Mock Render</p></body></html>".to_string()),
             headers: self.return_headers.clone(),
+            diagnostics: Default::default(),
         })
     }
 }

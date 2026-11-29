@@ -8,6 +8,7 @@ pub mod fetch;
 pub mod http_tier;
 pub mod search;
 pub mod security;
+pub mod telemetry;
 
 pub use data_uri::{
     IMAGE_PLACEHOLDER_EMPTY, IMAGE_PLACEHOLDER_PREFIX, IMAGE_PLACEHOLDER_SUFFIX,
@@ -20,3 +21,4 @@ pub use fetch::{
     tool_web_fetch_with_runner, tool_web_fetch_with_tiers,
 };
 pub use search::tool_web_search;
+pub use telemetry::{BrowserDiagnostics, FetchTelemetry, sanitize_url_for_log};

@@ -57,7 +57,7 @@ The requirements below have been formatted using the **Easy Approach to Requirem
 - **[FETCH-030]** If the final unblocked response carries an HTTP `4xx` or `5xx` status code, then the system SHALL fail the fetch with `http_error: upstream returned HTTP <status>`.
 - **[FETCH-031]** If the final unblocked HTML document contains fewer than 800 visible characters after rendering (or remains an unrendered JavaScript shell when no browser is available), then the system SHALL fail the fetch with `rendered_shell` rather than returning empty boilerplate.
 - **[FETCH-032]** If a fetch results in any refusal or error verdict, then the system SHALL NOT store the failed payload in the web document cache.
-- **[FETCH-033]** The system SHALL emit structured diagnostic log events carrying standardized error codes (`WEB-4002` through `WEB-4005`, and `TOOL-W001`) for URL/SSRF rejections, upstream blocks, HTTP error statuses, empty rendered shells, and transport or browser failures.
+- **[FETCH-033]** The system SHALL emit structured diagnostic log events carrying standardized error codes (`WEB-4002` through `WEB-4007`, and `TOOL-W001`) for URL/SSRF rejections, upstream blocks, HTTP error statuses, empty rendered shells, unsupported non-textual media types, and transport or browser failures.
 
 ### 5. Markdown Conversion, Caching & Cursor Pagination
 
@@ -68,6 +68,11 @@ The requirements below have been formatted using the **Easy Approach to Requirem
 - **[FETCH-038]** Where `force_refetch` is enabled (`true`), the system SHALL invalidate any existing cache entry for the normalized URL and execute a fresh fetch before caching the verified result (`TOOL-009`).
 - **[FETCH-039]** Where response headers are requested (`headers = true`) on an initial `web_fetch` call, the system SHALL include the lowercased HTTP response headers map in the response (`TOOL-005`).
 - **[FETCH-040]** The system SHALL paginate `web_fetch` content in fixed 64-line slices using opaque `cursor` tokens, returning `content`, `count`, `total_lines`, a continuation `cursor` while lines remain, and `hint = "Final page."` when exhausted (`TOOL-006`, `TOOL-007`, `TOOL-025`, `TOOL-026b`, `TOOL-029`, `TOOL-031`), and if neither `url` nor `cursor` is provided, then the system SHALL return an actionable input error.
+
+### 6. Continuous-Improvement Diagnostic Telemetry
+
+- **[FETCH-041]** For every `web_fetch` URL or cache-hit invocation, the system SHALL emit a non-blocking structured diagnostic telemetry event (`tool.web_fetch.outcome`) recording the sanitized requested and final URLs, target host, high-level outcome, deciding tier, HTTP status, content type, sanitized page title, byte and visible-character counts, elapsed latency, Tier 1 and Tier 2 escalation triggers and timings, and headless browser challenge, settlement, Shadow DOM flattening, and cookie counts (`NFR-002`, `NFR-008`).
+- **[FETCH-042]** Before emitting URL or browser diagnostic telemetry to any log sink, the system SHALL redact embedded URL credentials, strip URL fragments, mask sensitive query parameter values, and omit raw cookie values so authentication secrets and personally identifiable tokens cannot leave the application boundary (`NFR-009`).
 
 ---
 

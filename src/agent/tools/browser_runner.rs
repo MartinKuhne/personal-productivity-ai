@@ -54,6 +54,8 @@ pub struct RenderedDocument {
     pub html_body: String,
     /// HTTP response headers captured from the response.
     pub headers: HashMap<String, String>,
+    /// Structured browser-tier diagnostics collected during rendering.
+    pub diagnostics: crate::tools::web::telemetry::BrowserDiagnostics,
 }
 
 /// Trait defining the contract for rendering a URL via a headless browser.
@@ -244,6 +246,7 @@ impl BrowserRunner for SystemChromeRunner {
                 .or_else(|| Some("text/html; charset=utf-8".to_string())),
             html_body,
             headers,
+            diagnostics: Default::default(),
         })
     }
 }
