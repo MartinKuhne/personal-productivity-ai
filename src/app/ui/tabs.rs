@@ -1,18 +1,31 @@
-//! Open-document tab manager — adding, closing, switching tabs, and tracking loaded markdown content, YAML front matter, and TOC.
+//! Open-document tab manager - adding, closing, switching tabs, and tracking loaded markdown content, YAML front matter, and TOC.
+//!
+//! Unit tests live in the sibling `tabs_tests.rs` sidecar.
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::markdown::model::ToCEntry;
 
 /// Cached tab strip data to avoid rebuilding the tab bar every frame.
+///
+/// `paths` and `titles` are held behind [`Arc`] so the centre panel can take a
+/// per-frame [`Arc::clone`] (a pointer bump) instead of cloning both vectors
+/// (see `cached_tree_rows` for the established pattern). The cache is keyed by
+/// a hash of the tab paths, so it self-invalidates even when `tabs` is mutated
+/// directly (bypassing [`Tabs::invalidate_tab_strip_cache`]).
 #[derive(Clone, Debug, Default)]
 struct TabStripCache {
     /// Hash of the tabs vector to detect changes.
     tabs_hash: u64,
+    /// Whether the cache holds a built snapshot.
+    valid: bool,
+    /// Cached tab paths (the source `tabs` vector).
+    paths: Arc<Vec<PathBuf>>,
     /// Cached tab titles (file names).
-    titles: Vec<String>,
+    titles: Arc<Vec<String>>,
 }
 
 /// Target jump query and 0-based match index within the document.
@@ -64,8 +77,8 @@ pub struct Tabs {
     pub toc: Vec<ToCEntry>,
     /// Pending scroll target as a stable string id (matches
     /// `ToCEntry::id`). The center panel converts it to an
-    /// `egui::Id` at render time. Stored as a string so the
-    /// manager is egui-independent.
+    /// `Id` at render time. Stored as a string so the
+    /// manager is framework-independent.
     pub scroll_to_header_id: Option<String>,
     /// Pending search jump target query and match index. The center panel scrolls
     /// to the requested occurrence of this query within the document,
@@ -77,8 +90,12 @@ pub struct Tabs {
     /// Cached tab strip to avoid per-frame rebuild.
     tab_strip_cache: TabStripCache,
     /// Pre-computed heading IDs with duplicate disambiguation.
-    /// Keyed by a hash of the markdown content.
-    heading_ids_cache: Option<(u64, Vec<String>)>,
+    /// Keyed by a hash of the markdown content. Held behind [`Arc`] so the
+    /// centre panel can take a per-frame [`Arc::clone`] instead of copying.
+    heading_ids_cache: Option<(u64, Arc<Vec<String>>)>,
+    /// Cached [`toc`](Self::toc) snapshot behind [`Arc`], keyed by a hash of the
+    /// ToC entries, so the right panel can take a per-frame [`Arc::clone`].
+    toc_cache: Option<(u64, Arc<Vec<ToCEntry>>)>,
 }
 
 impl Tabs {
@@ -95,27 +112,140 @@ impl Tabs {
             pending_task_toggles: Vec::new(),
             tab_strip_cache: TabStripCache::default(),
             heading_ids_cache: None,
+            toc_cache: None,
         }
     }
 
+    /// Opens the tab for `path` unless it is already open.
+    ///
+    /// `tabs_set` is the change detector, and mutations may push into
+    /// [`Tabs::tabs`](Self::tabs) directly without touching it, so a `path`
+    /// **already present in [`Tabs::tabs`](Self::tabs) is treated as open
+    /// even when the shadow set has drifted** — the vector is the authority
+    /// and the set is healed from it. Without that healing, a `CloseTab`
+    /// mutation that left the path in the set (but not the vector) would
+    /// silently block every subsequent re-open of the same file.
+    ///
+    /// Purity: pure — mutates only this manager.
     pub fn open_tab(&mut self, path: PathBuf) {
-        if self.tabs_set.insert(path.clone()) {
-            self.tabs.push(path);
+        if self.tabs.contains(&path) {
+            self.tabs_set.insert(path);
+            return;
+        }
+        self.tabs_set.insert(path.clone());
+        self.tabs.push(path);
+        self.invalidate_tab_strip_cache();
+    }
+
+    /// Closes the tab for `path`. The vector is the authority — a path
+    /// open in [`Tabs::tabs`](Self::tabs) is removed even if the shadow set
+    /// has drifted, and the cache is invalidated only when something
+    /// changed.
+    pub fn close_tab(&mut self, path: &PathBuf) {
+        self.tabs_set.remove(path);
+        let len_before = self.tabs.len();
+        self.tabs.retain(|p| p != path);
+        if self.tabs.len() != len_before {
             self.invalidate_tab_strip_cache();
         }
     }
 
-    pub fn close_tab(&mut self, path: &PathBuf) {
-        if self.tabs_set.remove(path) {
+    /// Closes the tab at `index` (the order in [`Tabs::tabs`]), returning
+    /// the closed path, or `None` when the index is out of range. Keeps the
+    /// shadow set in sync (UI-049: `CloseTab`).
+    #[must_use]
+    pub fn close_tab_at(&mut self, index: usize) -> Option<PathBuf> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        let closed = self.tabs.remove(index);
+        self.tabs_set.remove(&closed);
+        self.invalidate_tab_strip_cache();
+        Some(closed)
+    }
+
+    /// Closes the tab at `index`'s left, or `None` — every other tab
+    /// (UI-049: `CloseOtherTabs`), keeping the set in sync.
+    #[must_use]
+    pub fn keep_only(&mut self, index: usize) -> Option<PathBuf> {
+        let keep = self.tabs.get(index)?.clone();
+        self.tabs.clear();
+        self.tabs_set.clear();
+        self.tabs.push(keep.clone());
+        self.tabs_set.insert(keep.clone());
+        self.invalidate_tab_strip_cache();
+        Some(keep)
+    }
+
+    /// Closes every one of `paths` that is open, returning whether any tab
+    /// was removed. Keeps the set in sync (UI-049: the file-removal
+    /// close-out in `AppOrchestrator::close_tabs_for_removed_files`).
+    pub fn close_tabs(&mut self, paths: &[PathBuf]) -> bool {
+        let mut closed_any = false;
+        for path in paths {
+            self.tabs_set.remove(path);
+            let len_before = self.tabs.len();
             self.tabs.retain(|p| p != path);
+            closed_any |= self.tabs.len() != len_before;
+        }
+        if closed_any {
             self.invalidate_tab_strip_cache();
         }
+        closed_any
+    }
+
+    /// Closes every tab (UI-049: `CloseAllTabs`), keeping the set in sync.
+    pub fn close_all(&mut self) {
+        if self.tabs.is_empty() && self.tabs_set.is_empty() {
+            return;
+        }
+        self.tabs.clear();
+        self.tabs_set.clear();
+        self.invalidate_tab_strip_cache();
     }
 
     /// Invalidate the tab strip cache so it rebuilds on next frame.
     fn invalidate_tab_strip_cache(&mut self) {
-        self.tab_strip_cache.tabs_hash = 0;
-        self.tab_strip_cache.titles.clear();
+        self.tab_strip_cache.valid = false;
+    }
+
+    /// Hash of the current tab paths (cheap change detector).
+    fn tabs_hash(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.tabs.len().hash(&mut hasher);
+        for tab in &self.tabs {
+            tab.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// Returns the cached `(paths, titles)` tab-strip snapshot, rebuilding it
+    /// only when the tab set changed.
+    ///
+    /// The returned [`Arc`]s are cheap to clone, so the centre panel takes them
+    /// once per frame instead of cloning both vectors (RUST-023).
+    pub fn tab_strip(&mut self) -> (Arc<Vec<PathBuf>>, Arc<Vec<String>>) {
+        let tabs_hash = self.tabs_hash();
+        if !self.tab_strip_cache.valid || self.tab_strip_cache.tabs_hash != tabs_hash {
+            let titles: Vec<String> = self
+                .tabs
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            self.tab_strip_cache.tabs_hash = tabs_hash;
+            self.tab_strip_cache.paths = Arc::new(self.tabs.clone());
+            self.tab_strip_cache.titles = Arc::new(titles);
+            self.tab_strip_cache.valid = true;
+        }
+        (
+            Arc::clone(&self.tab_strip_cache.paths),
+            Arc::clone(&self.tab_strip_cache.titles),
+        )
     }
 
     /// Invalidate the heading IDs cache so it rebuilds on next frame.
@@ -125,36 +255,17 @@ impl Tabs {
 
     /// Get or build the cached tab titles.
     pub fn tab_titles(&mut self) -> &[String] {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.tabs.len().hash(&mut hasher);
-        for tab in &self.tabs {
-            tab.hash(&mut hasher);
-        }
-        let tabs_hash = hasher.finish();
-
-        if self.tab_strip_cache.tabs_hash == tabs_hash && !self.tab_strip_cache.titles.is_empty() {
-            return &self.tab_strip_cache.titles;
-        }
-
-        let titles: Vec<String> = self
-            .tabs
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-
-        self.tab_strip_cache.tabs_hash = tabs_hash;
-        self.tab_strip_cache.titles = titles;
-        &self.tab_strip_cache.titles
+        let _ = self.tab_strip();
+        self.tab_strip_cache.titles.as_slice()
     }
 
-    /// Get or compute heading IDs for the current markdown content.
+    /// Get or compute heading IDs for the current markdown content, as a
+    /// cheap-to-clone [`Arc`] handle.
+    ///
     /// Returns a vector of stable heading IDs (with duplicate disambiguation).
-    pub fn heading_ids(&mut self) -> &[String] {
+    /// The centre panel uses this handle to pass the ids to the renderer
+    /// without copying the vector every frame.
+    pub fn heading_ids_arc(&mut self) -> Arc<Vec<String>> {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.current_markdown.hash(&mut hasher);
         let content_hash = hasher.finish();
@@ -188,11 +299,40 @@ impl Tabs {
                 }
             }
 
-            self.heading_ids_cache = Some((content_hash, heading_ids));
+            self.heading_ids_cache = Some((content_hash, Arc::new(heading_ids)));
         }
 
-        // Return reference to cached data (cache is guaranteed valid now)
-        self.heading_ids_cache.as_ref().unwrap().1.as_slice()
+        Arc::clone(&self.heading_ids_cache.as_ref().unwrap().1)
+    }
+
+    /// Get or compute heading IDs for the current markdown content.
+    /// Returns a slice of stable heading IDs (with duplicate disambiguation).
+    pub fn heading_ids(&mut self) -> &[String] {
+        let _ = self.heading_ids_arc();
+        self.heading_ids_cache
+            .as_ref()
+            .map(|(_, ids)| ids.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Get or compute the ToC snapshot as a cheap-to-clone [`Arc`] handle.
+    ///
+    /// Keyed by a hash of the entries so a change to `toc` (including direct
+    /// field writes) is picked up without an explicit invalidation hook.
+    pub fn toc_arc(&mut self) -> Arc<Vec<ToCEntry>> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.toc.len().hash(&mut hasher);
+        for entry in &self.toc {
+            entry.id.hash(&mut hasher);
+            entry.title.hash(&mut hasher);
+            entry.level.hash(&mut hasher);
+        }
+        let toc_hash = hasher.finish();
+
+        if self.toc_cache.as_ref().map(|(h, _)| *h) != Some(toc_hash) {
+            self.toc_cache = Some((toc_hash, Arc::new(self.toc.clone())));
+        }
+        Arc::clone(&self.toc_cache.as_ref().unwrap().1)
     }
 
     pub fn has_tabs(&self) -> bool {
@@ -217,128 +357,5 @@ impl Default for Tabs {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_new() {
-        let manager = Tabs::new();
-        assert!(manager.loaded_path.is_none());
-        assert!(manager.current_yaml.is_none());
-        assert_eq!(manager.current_markdown, "");
-        assert!(manager.tabs.is_empty());
-        assert!(manager.toc.is_empty());
-        assert!(manager.scroll_to_header_id.is_none());
-        assert!(manager.scroll_to_search.is_none());
-    }
-
-    #[test]
-    fn test_open_tab() {
-        let mut manager = Tabs::new();
-        let path = PathBuf::from("test.md");
-        manager.open_tab(path.clone());
-        assert!(manager.tabs.contains(&path));
-    }
-
-    #[test]
-    fn test_open_tab_no_duplicates() {
-        let mut manager = Tabs::new();
-        let path = PathBuf::from("test.md");
-        manager.open_tab(path.clone());
-        manager.open_tab(path.clone());
-        assert_eq!(manager.tabs.len(), 1);
-    }
-
-    #[test]
-    fn test_close_tab() {
-        let mut manager = Tabs::new();
-        let path = PathBuf::from("test.md");
-        manager.open_tab(path.clone());
-        manager.close_tab(&path);
-        assert!(!manager.tabs.contains(&path));
-    }
-
-    #[test]
-    fn test_clear_content() {
-        let mut manager = Tabs::new();
-        manager.loaded_path = Some(PathBuf::from("test.md"));
-        manager.current_markdown = "# Test".to_string();
-        manager.clear_content();
-        assert!(manager.loaded_path.is_none());
-        assert_eq!(manager.current_markdown, "");
-    }
-
-    #[test]
-    fn test_toc_entry_id_is_stable_string() {
-        // The manager itself never touches egui::Id. Verify
-        // the contract: ToCEntry.id is a plain String.
-        let e = ToCEntry::new("Intro", 1, "Intro");
-        assert_eq!(e.id, "Intro");
-        assert_eq!(e.title, "Intro");
-        assert_eq!(e.level, 1);
-
-        // The second occurrence gets a unique id.
-        let dup = ToCEntry::new("Intro", 1, "Intro#1");
-        assert_ne!(e.id, dup.id);
-    }
-
-    #[test]
-    fn test_scroll_to_header_id_is_optional_string() {
-        // Confirm the field is an egui-free Option<String>.
-        let mut m = Tabs::new();
-        assert_eq!(m.scroll_to_header_id, None);
-        m.scroll_to_header_id = Some("Intro".to_string());
-        assert_eq!(m.scroll_to_header_id.as_deref(), Some("Intro"));
-        m.scroll_to_header_id = None;
-        assert_eq!(m.scroll_to_header_id, None);
-    }
-
-    #[test]
-    fn test_close_tab_missing_path_is_noop() {
-        // Closing a tab that was never opened must be a silent no-op
-        // (no panic, no spurious removal of other tabs).
-        let mut manager = Tabs::new();
-        let open = PathBuf::from("a.md");
-        manager.open_tab(open.clone());
-        manager.close_tab(&PathBuf::from("never-opened.md"));
-        assert_eq!(manager.tabs.len(), 1);
-        assert!(manager.tabs.contains(&open));
-    }
-
-    #[test]
-    fn test_tab_titles_path_without_file_name_uses_empty() {
-        // A path with no file name (e.g. a root "/") falls back to an
-        // empty title via `unwrap_or_default`.
-        let mut manager = Tabs::new();
-        manager.open_tab(PathBuf::from("/"));
-        let titles = manager.tab_titles().to_vec();
-        assert_eq!(titles.len(), 1);
-        assert_eq!(titles[0], "");
-    }
-
-    #[test]
-    fn test_tab_titles_mixed_and_cached() {
-        let mut manager = Tabs::new();
-        manager.open_tab(PathBuf::from("/"));
-        manager.open_tab(PathBuf::from("dir/notes.md"));
-        let titles = manager.tab_titles().to_vec();
-        assert_eq!(titles, vec!["".to_string(), "notes.md".to_string()]);
-
-        // A second call returns the cached slice with the same values.
-        let again = manager.tab_titles().to_vec();
-        assert_eq!(titles, again);
-    }
-
-    #[test]
-    fn test_clear_content_invalidates_heading_ids_cache() {
-        let mut manager = Tabs::new();
-        manager.current_markdown = "# Intro\n\n# Intro\n\n# Body".to_string();
-        let first = manager.heading_ids().to_vec();
-        assert_eq!(first.len(), 3);
-        assert_eq!(first[1], "Intro#1");
-
-        // clear_content resets the markdown and invalidates the cache.
-        manager.clear_content();
-        assert!(manager.heading_ids().is_empty());
-    }
-}
+#[path = "tabs_tests.rs"]
+mod tests;

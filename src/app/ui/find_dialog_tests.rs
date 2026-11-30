@@ -1,10 +1,12 @@
+//! Unit tests for the framework-free in-document find helpers (`ui::find_dialog`).
+
 use std::path::PathBuf;
 
-use eframe::egui;
-
 use super::*;
+use crate::bus::events::user_command::UserCommand;
 use crate::config::AppConfig;
-use crate::ui::test_helpers::run_ui_test;
+use crate::ui::app::FastMdApp;
+use crate::ui::tabs::SearchJump;
 
 #[test]
 fn test_count_document_matches_empty_query() {
@@ -66,46 +68,75 @@ fn test_format_match_status() {
     assert_eq!(format_match_status(0, 0), "No matches");
     assert_eq!(format_match_status(0, 5), "1 of 5");
     assert_eq!(format_match_status(2, 5), "3 of 5");
+    // Out-of-bounds index clamps cleanly instead of displaying "10 of 5".
+    assert_eq!(format_match_status(9, 5), "5 of 5");
 }
 
 #[test]
-fn test_show_find_dialog_closed_does_not_render() {
-    let mut app = FastMdApp::empty_state(AppConfig::default());
-    app.orchestrator.dialogs.find_dialog_open = false;
-
-    let ctx = egui::Context::default();
-    let raw_input = egui::RawInput::default();
-    let _ = run_ui_test(&ctx, raw_input, |_| {
-        show_find_dialog(&ctx, &mut app);
-    });
-
-    assert!(!app.orchestrator.dialogs.find_dialog_open);
+fn test_split_highlight_segments_basic_and_case_insensitive() {
+    assert_eq!(
+        split_highlight_segments("Hello world, HELLO!", "hello"),
+        vec![
+            ("Hello", true),
+            (" world, ", false),
+            ("HELLO", true),
+            ("!", false),
+        ]
+    );
 }
 
 #[test]
-fn test_show_find_dialog_renders_when_open() {
-    let mut app = FastMdApp::empty_state(AppConfig::default());
-    let path = PathBuf::from("test.md");
-    app.orchestrator.tabs.tabs.push(path.clone());
-    app.orchestrator.selection.selected_file = Some(path);
-    app.orchestrator.tabs.current_markdown = "# Hello\n\nWorld\n".to_string();
-    app.orchestrator.dialogs.find_dialog_open = true;
-    app.orchestrator.dialogs.find_query = "Hello".to_string();
+fn test_split_highlight_segments_edge_cases() {
+    assert!(split_highlight_segments("", "abc").is_empty());
+    assert_eq!(
+        split_highlight_segments("unchanged", ""),
+        vec![("unchanged", false)]
+    );
+    assert_eq!(
+        split_highlight_segments("no hit here", "xyz"),
+        vec![("no hit here", false)]
+    );
+    assert_eq!(
+        split_highlight_segments("aaa", "aa"),
+        vec![("aa", true), ("a", false)]
+    );
+    assert_eq!(
+        split_highlight_segments("short", "much longer query"),
+        vec![("short", false)]
+    );
+}
 
-    let ctx = egui::Context::default();
-    let raw_input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1024.0, 768.0),
-        )),
-        ..egui::RawInput::default()
-    };
+#[test]
+fn test_split_highlight_segments_unicode_safe() {
+    // Multi-byte UTF-8 and Turkish dotted capital I ('İ' lowercases to 2 chars).
+    let text = "İstanbul café 🚀 Café";
+    let segments = split_highlight_segments(text, "café");
+    let reconstructed: String = segments.iter().map(|(s, _)| *s).collect();
+    assert_eq!(reconstructed, text);
+    assert_eq!(
+        segments,
+        vec![
+            ("İstanbul ", false),
+            ("café", true),
+            (" 🚀 ", false),
+            ("Café", true),
+        ]
+    );
+}
 
-    let _ = run_ui_test(&ctx, raw_input, |_| {
-        show_find_dialog(&ctx, &mut app);
-    });
+#[test]
+fn test_match_scroll_ratio_positions() {
+    let md = "# First target\n\nMiddle target paragraph.\n\nLast target paragraph.\n";
+    let r0 = match_scroll_ratio(md, "target", 0).expect("match 0");
+    let r1 = match_scroll_ratio(md, "target", 1).expect("match 1");
+    let r2 = match_scroll_ratio(md, "target", 2).expect("match 2");
 
-    assert!(app.orchestrator.dialogs.find_dialog_open);
+    assert!((r0 - 0.0).abs() < f32::EPSILON);
+    assert!(r0 < r1 && r1 < r2);
+    assert!(r2 <= 1.0);
+    assert_eq!(match_scroll_ratio(md, "target", 99), None);
+    assert_eq!(match_scroll_ratio(md, "   ", 0), None);
+    assert_eq!(match_scroll_ratio("", "target", 0), None);
 }
 
 #[test]
@@ -130,7 +161,7 @@ fn test_find_command_lifecycle_and_navigation() {
     assert_eq!(app.orchestrator.dialogs.find_match_index, 0);
     assert_eq!(
         app.orchestrator.tabs.scroll_to_search,
-        Some(crate::ui::tabs::SearchJump::new("target", 0))
+        Some(SearchJump::new("target", 0))
     );
 
     // 3. Find Next (jumps to second match index 1)
@@ -138,7 +169,7 @@ fn test_find_command_lifecycle_and_navigation() {
     assert_eq!(app.orchestrator.dialogs.find_match_index, 1);
     assert_eq!(
         app.orchestrator.tabs.scroll_to_search,
-        Some(crate::ui::tabs::SearchJump::new("target", 1))
+        Some(SearchJump::new("target", 1))
     );
 
     // 4. Find Next (jumps to third match index 2)
@@ -146,7 +177,7 @@ fn test_find_command_lifecycle_and_navigation() {
     assert_eq!(app.orchestrator.dialogs.find_match_index, 2);
     assert_eq!(
         app.orchestrator.tabs.scroll_to_search,
-        Some(crate::ui::tabs::SearchJump::new("target", 2))
+        Some(SearchJump::new("target", 2))
     );
 
     // 5. Find Next (wraps around back to match index 0)
@@ -154,7 +185,7 @@ fn test_find_command_lifecycle_and_navigation() {
     assert_eq!(app.orchestrator.dialogs.find_match_index, 0);
     assert_eq!(
         app.orchestrator.tabs.scroll_to_search,
-        Some(crate::ui::tabs::SearchJump::new("target", 0))
+        Some(SearchJump::new("target", 0))
     );
 
     // 6. Find Previous (wraps backwards to match index 2)
@@ -163,7 +194,7 @@ fn test_find_command_lifecycle_and_navigation() {
     assert_eq!(app.orchestrator.dialogs.find_match_index, 2);
     assert_eq!(
         app.orchestrator.tabs.scroll_to_search,
-        Some(crate::ui::tabs::SearchJump::new("target", 2))
+        Some(SearchJump::new("target", 2))
     );
 
     // 7. Close Find Dialog
@@ -190,33 +221,4 @@ fn test_find_command_no_match_does_not_jump() {
     app.orchestrator
         .apply_user_command(UserCommand::FindPrevious);
     assert_eq!(app.orchestrator.tabs.scroll_to_search, None);
-}
-
-#[test]
-fn test_ctrl_f_shortcut_opens_find_dialog() {
-    let mut app = FastMdApp::empty_state(AppConfig::default());
-    assert!(!app.orchestrator.dialogs.find_dialog_open);
-
-    let ctx = egui::Context::default();
-    let raw_input = egui::RawInput {
-        events: vec![egui::Event::Key {
-            key: egui::Key::F,
-            physical_key: None,
-            modifiers: egui::Modifiers::CTRL,
-            pressed: true,
-            repeat: false,
-        }],
-        screen_rect: Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1024.0, 768.0),
-        )),
-        ..egui::RawInput::default()
-    };
-
-    let _ = run_ui_test(&ctx, raw_input, |ui| {
-        app.update_ui(ui);
-    });
-
-    app.orchestrator.drain_user_command_bus();
-    assert!(app.orchestrator.dialogs.find_dialog_open);
 }

@@ -1,7 +1,8 @@
 //! Centralised modal-dialog state — open/closed flags and temporary inputs for every dialog in the application.
+//!
+//! Unit tests live in the sibling `dialogs_tests.rs` sidecar.
 
-use crate::agent::batch::BatchHandle;
-use crate::agent::batch::types::BatchDialogConfig;
+use crate::agent::batch::types::{BatchDialogConfig, BatchHandle};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -57,9 +58,13 @@ pub struct Dialogs {
     pub about_dialog_open: bool,
 
     // Find dialog (Ctrl+F)
+    /// Whether the in-document find dialog is open.
     pub find_dialog_open: bool,
+    /// Current search query in the in-document find dialog.
     pub find_query: String,
+    /// Zero-based index of the currently active match in the document.
     pub find_match_index: usize,
+    /// Whether the find input should request focus on the next frame.
     pub find_focus_requested: bool,
 
     // OAuth in-flight state (MCP-021)
@@ -136,44 +141,5 @@ impl Default for Dialogs {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_new_dialogs_is_empty() {
-        let dm = Dialogs::new();
-        assert!(!dm.move_dialog_open);
-        assert!(dm.file_to_move.is_none());
-        assert!(!dm.create_dir_dialog_open);
-        assert!(dm.create_dir_parent.is_none());
-        assert!(!dm.create_document_dialog_open);
-        assert!(dm.create_document_parent.is_none());
-        assert!(dm.create_document_name.is_empty());
-        assert!(!dm.rename_dialog_open);
-        assert!(dm.file_to_rename.is_none());
-        assert!(!dm.batch_dialog_open);
-        assert!(!dm.about_dialog_open);
-        assert!(!dm.find_dialog_open);
-        assert!(dm.find_query.is_empty());
-        assert_eq!(dm.find_match_index, 0);
-        assert!(!dm.find_focus_requested);
-    }
-
-    #[test]
-    fn oauth_status_starts_idle() {
-        let dm = Dialogs::new();
-        assert!(!dm.is_oauth_in_progress("my-server"));
-        assert!(dm.oauth_status.is_empty());
-    }
-
-    #[test]
-    fn set_in_progress_and_back_to_idle() {
-        let mut dm = Dialogs::new();
-        dm.set_oauth_in_progress("srv");
-        assert!(dm.is_oauth_in_progress("srv"));
-        assert!(!dm.is_oauth_in_progress("other"));
-        dm.set_oauth_idle("srv");
-        assert!(!dm.is_oauth_in_progress("srv"));
-        assert!(dm.oauth_status.is_empty());
-    }
-}
+#[path = "dialogs_tests.rs"]
+mod tests;

@@ -1,42 +1,85 @@
-//! In-document find dialog — search term entry and navigation between matches.
+//! Framework-free in-document find helpers — match counting, index navigation,
+//! match status formatting, Unicode-safe highlight splitting, and scroll-ratio
+//! estimation.
 //!
 //! Unit tests live in the sibling `find_dialog_tests.rs` sidecar.
 
-use eframe::egui;
-
-use crate::bus::events::user_command::UserCommand;
-use crate::ui::FastMdApp;
-use crate::ui::render::render_event_contains_query;
+use crate::markdown::model::{InlineElem, RenderEvent};
+use crate::markdown::{heading_plain_text, parse_markdown_to_events};
 use crate::ui::strings;
 
-/// Purpose: Counts the number of occurrences of `query` within markdown text blocks.
-/// Inputs: `markdown` - raw markdown string, `query` - search term
-/// Outputs: Total count of matching blocks/events
-/// Purity: Pure
+/// Checks whether any inline element's searchable text contains `term_lower`.
+///
+/// Images and soft breaks are excluded because they carry no searchable body text.
+#[must_use]
+pub fn inline_elems_contain(elems: &[InlineElem], term_lower: &str) -> bool {
+    if term_lower.is_empty() {
+        return false;
+    }
+    elems.iter().any(|elem| match elem {
+        InlineElem::Text(text, _) => text.to_lowercase().contains(term_lower),
+        InlineElem::Link(_, label) => label.to_lowercase().contains(term_lower),
+        InlineElem::Html(html) => html.to_lowercase().contains(term_lower),
+        InlineElem::Image(_) | InlineElem::SoftBreak => false,
+    })
+}
+
+/// Checks whether any cell in a markdown table contains `term_lower`.
+#[must_use]
+pub fn table_cells_contain(cells: &[Vec<Vec<InlineElem>>], term_lower: &str) -> bool {
+    if term_lower.is_empty() {
+        return false;
+    }
+    cells.iter().any(|row| {
+        row.iter()
+            .any(|cell| inline_elems_contain(cell, term_lower))
+    })
+}
+
+/// Checks whether a parsed markdown [`RenderEvent`] contains `term_lower`.
+///
+/// Blank headings (whose plain text trims to empty) never match because the
+/// renderer drops them from the block stream.
+#[must_use]
+pub fn render_event_contains_query(event: &RenderEvent, term_lower: &str) -> bool {
+    if term_lower.is_empty() {
+        return false;
+    }
+    match event {
+        RenderEvent::FlushInline { elems, .. } => inline_elems_contain(elems, term_lower),
+        RenderEvent::CodeBlock { content, .. } => content.to_lowercase().contains(term_lower),
+        RenderEvent::Heading { elems, .. } => {
+            !heading_plain_text(elems).trim().is_empty() && inline_elems_contain(elems, term_lower)
+        }
+        RenderEvent::Table(cells) => table_cells_contain(cells, term_lower),
+        RenderEvent::Space(_) | RenderEvent::Separator => false,
+    }
+}
+
+/// Counts the number of matching markdown blocks for `query` (case-insensitive).
+///
+/// Returns `0` when `query` is empty or whitespace-only, or when `markdown` is empty.
+#[must_use]
 pub fn count_document_matches(markdown: &str, query: &str) -> usize {
-    if query.trim().is_empty() {
+    if query.trim().is_empty() || markdown.is_empty() {
         return 0;
     }
     let query_lower = query.to_lowercase();
-    let events = crate::markdown::parse_markdown_to_events(markdown);
+    let events = parse_markdown_to_events(markdown);
     events
         .iter()
         .filter(|ev| render_event_contains_query(ev, &query_lower))
         .count()
 }
 
-/// Purpose: Advances to the next match index, wrapping around to 0.
-/// Inputs: `current` - current match index, `total` - total number of matches
-/// Outputs: Next match index
-/// Purity: Pure
+/// Advances to the next match index, wrapping around to `0`.
+#[must_use]
 pub fn next_match_index(current: usize, total: usize) -> usize {
     if total == 0 { 0 } else { (current + 1) % total }
 }
 
-/// Purpose: Decrements to the previous match index, wrapping around to `total - 1`.
-/// Inputs: `current` - current match index, `total` - total number of matches
-/// Outputs: Previous match index
-/// Purity: Pure
+/// Moves to the previous match index, wrapping around to `total - 1`.
+#[must_use]
 pub fn prev_match_index(current: usize, total: usize) -> usize {
     if total == 0 {
         0
@@ -45,134 +88,145 @@ pub fn prev_match_index(current: usize, total: usize) -> usize {
     }
 }
 
-/// Purpose: Formats the match status string for the find dialog UI.
-/// Inputs: `current` - 0-based match index, `total` - total number of matches
-/// Outputs: User-facing status string
-/// Purity: Pure
+/// Formats the user-facing match counter string (`"1 of 5"` or `"No matches"`).
+#[must_use]
 pub fn format_match_status(current: usize, total: usize) -> String {
     if total == 0 {
         strings::FIND_NO_MATCHES.to_string()
     } else {
+        let clamped = current.min(total - 1);
         strings::FIND_MATCH_STATUS_FORMAT
-            .replacen("{}", &(current + 1).to_string(), 1)
+            .replacen("{}", &(clamped + 1).to_string(), 1)
             .replacen("{}", &total.to_string(), 1)
     }
 }
 
-/// Purpose: Renders the find-in-document dialog floating window.
-/// Inputs: `ctx` - Egui context, `app` - mutable application state
-/// Outputs: None
-/// Purity: Impure (modifies UI state and publishes user commands)
-pub fn show_find_dialog(ctx: &egui::Context, app: &mut FastMdApp) {
-    let mut open = app.orchestrator.dialogs.find_dialog_open;
-    if !open {
-        return;
+/// Splits `text` into non-overlapping `(slice, is_match)` segments using
+/// Unicode-safe case-insensitive matching against `query_lower`.
+///
+/// Every returned slice is guaranteed to lie on valid UTF-8 boundaries of
+/// `text`, and concatenating all slices reproduces `text` verbatim — even for
+/// characters whose lowercase expansion changes byte or char length (such as
+/// Turkish `'İ'`).
+#[must_use]
+pub fn split_highlight_segments<'a>(text: &'a str, query_lower: &str) -> Vec<(&'a str, bool)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if query_lower.is_empty() {
+        return vec![(text, false)];
     }
 
-    let mut query = app.orchestrator.dialogs.find_query.clone();
-    let current_idx = app.orchestrator.dialogs.find_match_index;
-    let has_doc = !app.orchestrator.tabs.current_markdown.is_empty();
-    let total_matches = if has_doc && !query.trim().is_empty() {
-        count_document_matches(&app.orchestrator.tabs.current_markdown, &query)
+    let needle: Vec<char> = query_lower.chars().collect();
+    if needle.is_empty() {
+        return vec![(text, false)];
+    }
+
+    let mut lower_chars: Vec<char> = Vec::with_capacity(text.len());
+    let mut orig_ranges: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (byte_idx, ch) in text.char_indices() {
+        let end_idx = byte_idx + ch.len_utf8();
+        for lc in ch.to_lowercase() {
+            lower_chars.push(lc);
+            orig_ranges.push((byte_idx, end_idx));
+        }
+    }
+
+    if needle.len() > lower_chars.len() {
+        return vec![(text, false)];
+    }
+
+    let mut segments: Vec<(&'a str, bool)> = Vec::new();
+    let mut emitted_byte = 0usize;
+    let mut i = 0usize;
+
+    while i + needle.len() <= lower_chars.len() {
+        if lower_chars[i..i + needle.len()] == needle[..] {
+            let match_start = orig_ranges[i].0;
+            let match_end = orig_ranges[i + needle.len() - 1].1;
+            if match_start >= emitted_byte {
+                if match_start > emitted_byte {
+                    segments.push((&text[emitted_byte..match_start], false));
+                }
+                segments.push((&text[match_start..match_end], true));
+                emitted_byte = match_end;
+                i += needle.len();
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if emitted_byte < text.len() {
+        segments.push((&text[emitted_byte..], false));
+    }
+
+    segments
+}
+
+/// Estimates a relative vertical scroll ratio in `0.0..=1.0` for the
+/// `match_index`-th matching block in `markdown`.
+///
+/// Uses a line-count weight heuristic per block so long code blocks and tables
+/// are weighted proportionally to prose paragraphs. Returns `None` when the
+/// query is blank or no block matches.
+#[must_use]
+pub fn match_scroll_ratio(markdown: &str, query: &str, match_index: usize) -> Option<f32> {
+    if query.trim().is_empty() || markdown.is_empty() {
+        return None;
+    }
+    let query_lower = query.to_lowercase();
+    let events = parse_markdown_to_events(markdown);
+
+    let mut cumulative_weight: usize = 0;
+    let mut match_ordinal: usize = 0;
+    let mut target: Option<(usize, usize)> = None;
+
+    for event in &events {
+        if let RenderEvent::Heading { elems, .. } = event
+            && heading_plain_text(elems).trim().is_empty()
+        {
+            continue;
+        }
+        let weight = estimated_event_weight(event);
+        if render_event_contains_query(event, &query_lower) {
+            if match_ordinal == match_index {
+                target = Some((cumulative_weight, weight));
+            }
+            match_ordinal += 1;
+        }
+        cumulative_weight += weight;
+    }
+
+    let (target_offset, target_weight) = target?;
+    let denom = cumulative_weight.saturating_sub(target_weight);
+    if denom == 0 {
+        Some(0.0)
     } else {
-        0
-    };
-
-    let mut should_next = false;
-    let mut should_prev = false;
-    let mut query_changed = false;
-    let focus_requested = app.orchestrator.dialogs.find_focus_requested;
-
-    egui::Window::new(strings::FIND_DIALOG_TITLE)
-        .id(egui::Id::new("find_in_doc_dialog"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .default_width(320.0)
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-24.0, 56.0))
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let text_edit = egui::TextEdit::singleline(&mut query)
-                    .hint_text(strings::FIND_INPUT_HINT)
-                    .desired_width(160.0);
-                let response = ui.add(text_edit);
-
-                if focus_requested {
-                    response.request_focus();
-                }
-
-                if response.changed() {
-                    query_changed = true;
-                }
-
-                if response.has_focus() {
-                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)) {
-                        should_prev = true;
-                    } else if ctx
-                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-                    {
-                        should_next = true;
-                    }
-                }
-
-                let prev_btn = ui.add_enabled(
-                    total_matches > 0,
-                    egui::Button::new(strings::FIND_PREV_BUTTON),
-                );
-                if prev_btn.clicked() {
-                    should_prev = true;
-                }
-
-                let next_btn = ui.add_enabled(
-                    total_matches > 0,
-                    egui::Button::new(strings::FIND_NEXT_BUTTON),
-                );
-                if next_btn.clicked() {
-                    should_next = true;
-                }
-            });
-
-            ui.horizontal(|ui| {
-                let status_text = if !has_doc {
-                    strings::FIND_NO_DOCUMENT.to_string()
-                } else if query.trim().is_empty() {
-                    String::new()
-                } else {
-                    format_match_status(current_idx, total_matches)
-                };
-
-                ui.label(
-                    egui::RichText::new(status_text)
-                        .size(11.0)
-                        .color(egui::Color32::from_rgb(160, 190, 220)),
-                );
-            });
-        });
-
-    if focus_requested {
-        app.orchestrator.dialogs.find_focus_requested = false;
+        Some((target_offset as f32 / denom as f32).clamp(0.0, 1.0))
     }
+}
 
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        open = false;
-    }
-
-    if !open {
-        app.orchestrator
-            .user_command_bus
-            .publish(UserCommand::CloseFindDialog);
-    } else if query_changed {
-        app.orchestrator
-            .user_command_bus
-            .publish(UserCommand::SetFindQuery(query));
-    } else if should_next {
-        app.orchestrator
-            .user_command_bus
-            .publish(UserCommand::FindNext);
-    } else if should_prev {
-        app.orchestrator
-            .user_command_bus
-            .publish(UserCommand::FindPrevious);
+/// Rough line-equivalent height weight for one markdown render event.
+fn estimated_event_weight(event: &RenderEvent) -> usize {
+    const CHARS_PER_LINE: usize = 80;
+    match event {
+        RenderEvent::FlushInline { elems, .. } => {
+            let chars: usize = elems
+                .iter()
+                .map(|elem| match elem {
+                    InlineElem::Text(t, _) => t.chars().count(),
+                    InlineElem::Link(_, label) => label.chars().count(),
+                    InlineElem::Html(h) => h.chars().count(),
+                    InlineElem::Image(_) | InlineElem::SoftBreak => 1,
+                })
+                .sum();
+            (chars / CHARS_PER_LINE).max(1)
+        }
+        RenderEvent::CodeBlock { content, .. } => content.lines().count().max(1) + 2,
+        RenderEvent::Heading { .. } => 2,
+        RenderEvent::Table(rows) => rows.len().max(1) + 1,
+        RenderEvent::Space(_) | RenderEvent::Separator => 1,
     }
 }
 
