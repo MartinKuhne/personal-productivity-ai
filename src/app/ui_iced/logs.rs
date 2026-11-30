@@ -114,10 +114,7 @@ pub fn is_log_visible(
     {
         return false;
     }
-    if !search_lower.is_empty() && !log.message.to_lowercase().contains(search_lower) {
-        return false;
-    }
-    true
+    search_lower.is_empty() || log.message.to_lowercase().contains(search_lower)
 }
 
 /// Filters an iterator of log entries based on category and search text.

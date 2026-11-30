@@ -1030,3 +1030,162 @@ fn clearing_one_key_preserves_sibling_geometry_in_the_payload() {
         "the sibling key must survive the cleared write-through, got: {json}"
     );
 }
+
+// -------------------------------------------------------------------
+//  Minimized / degenerate window geometry guards (UIF-WIN-001)
+// -------------------------------------------------------------------
+
+#[test]
+fn restore_window_size_rejects_minimized_and_degenerate_dimensions() {
+    use hoarfrost::geometry::{WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
+
+    let min_state = PersistedUiState {
+        window_width: Some(WINDOW_MIN_WIDTH),
+        window_height: Some(WINDOW_MIN_HEIGHT),
+        ..Default::default()
+    };
+    assert_eq!(
+        restore_window_size(&min_state),
+        Some(Size::new(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)),
+        "exact minimum window size (640x480) must be accepted verbatim"
+    );
+
+    let cases = [
+        ("windows minimized 0x0", 0.0, 0.0),
+        ("negative width", -100.0, 700.0),
+        ("negative height", 1000.0, -10.0),
+        ("NaN width", f32::NAN, 700.0),
+        ("infinite height", 1000.0, f32::INFINITY),
+        ("tiny taskbar stub", 160.0, 28.0),
+        ("below min width", 639.0, 480.0),
+        ("below min height", 640.0, 479.0),
+    ];
+
+    for (label, w, h) in cases {
+        let state = PersistedUiState {
+            window_width: Some(w),
+            window_height: Some(h),
+            ..Default::default()
+        };
+        assert_eq!(
+            restore_window_size(&state),
+            None,
+            "{label}: degenerate size ({w}x{h}) must be rejected"
+        );
+    }
+}
+
+#[test]
+fn restore_window_position_rejects_windows_minimized_sentinel_and_non_finite() {
+    let valid_cases = [
+        ("negative multi-monitor x", -3840.0, 0.0),
+        ("negative maximized frame border", -8.0, -16.0),
+    ];
+    for (label, x, y) in valid_cases {
+        let state = PersistedUiState {
+            window_width: Some(1200.0),
+            window_height: Some(800.0),
+            window_x: Some(x),
+            window_y: Some(y),
+            ..Default::default()
+        };
+        match restore_window_position(&state) {
+            Position::Specific(p) => assert_eq!(
+                p,
+                Point::new(x, y),
+                "{label}: legitimate coordinates ({x}, {y}) must be preserved"
+            ),
+            other => panic!("{label}: expected Position::Specific(({x}, {y})), got {other:?}"),
+        }
+    }
+
+    let rejected_cases = [
+        ("125% DPI minimized sentinel", -25600.0, -25600.0),
+        ("100% DPI minimized sentinel", -32000.0, -32000.0),
+        ("400% DPI minimized sentinel", -8000.0, -8000.0),
+        ("NaN x", f32::NAN, 0.0),
+        ("infinite x", f32::INFINITY, 100.0),
+        ("implausibly large x", 20_000.0, 100.0),
+    ];
+    for (label, x, y) in rejected_cases {
+        let state = PersistedUiState {
+            window_width: Some(1200.0),
+            window_height: Some(800.0),
+            window_x: Some(x),
+            window_y: Some(y),
+            ..Default::default()
+        };
+        assert!(
+            matches!(restore_window_position(&state), Position::Default),
+            "{label}: sentinel/non-finite position ({x}, {y}) must fall back to Position::Default"
+        );
+    }
+
+    let zero_size_with_coords = PersistedUiState {
+        window_width: Some(0.0),
+        window_height: Some(0.0),
+        window_x: Some(100.0),
+        window_y: Some(100.0),
+        ..Default::default()
+    };
+    assert!(
+        matches!(
+            restore_window_position(&zero_size_with_coords),
+            Position::Default
+        ),
+        "coords paired with an invalid 0x0 size must fall back to Position::Default"
+    );
+}
+
+#[test]
+fn apply_close_metrics_preserves_previous_geometry_when_minimized_metrics_reported() {
+    let mut state = populated_state();
+    apply_close_metrics(
+        &mut state,
+        Size::new(0.0, 0.0),
+        Some(Point::new(-25600.0, -25600.0)),
+    );
+    assert_eq!(state.window_width, Some(1200.0), "width preserved");
+    assert_eq!(state.window_height, Some(800.0), "height preserved");
+    assert_eq!(state.window_x, Some(96.0), "x preserved");
+    assert_eq!(state.window_y, Some(48.0), "y preserved");
+
+    apply_close_metrics(
+        &mut state,
+        Size::new(1400.0, 900.0),
+        Some(Point::new(-25600.0, -25600.0)),
+    );
+    assert_eq!(state.window_width, Some(1400.0), "valid size updated");
+    assert_eq!(state.window_height, Some(900.0), "valid size updated");
+    assert_eq!(
+        state.window_x,
+        Some(96.0),
+        "implausible x must not overwrite valid x"
+    );
+    assert_eq!(
+        state.window_y,
+        Some(48.0),
+        "implausible y must not overwrite valid y"
+    );
+}
+
+#[test]
+fn load_ui_state_sanitizes_corrupt_minimized_snapshot() {
+    let storage = InMemoryUiStateStorage::new();
+    storage
+        .save_ui_state(
+            r#"{"schema_version":1,"window_width":0.0,"window_height":0.0,"window_x":-25600.0,"window_y":-25600.0,"left_panel_width":285.4}"#,
+        )
+        .unwrap();
+
+    let loaded = load_ui_state(&storage);
+    assert_eq!(loaded.window_width, None, "0.0 width cleared on load");
+    assert_eq!(loaded.window_height, None, "0.0 height cleared on load");
+    assert_eq!(loaded.window_x, None, "sentinel x cleared on load");
+    assert_eq!(loaded.window_y, None, "sentinel y cleared on load");
+    assert_eq!(
+        loaded.left_panel_width,
+        Some(285.4),
+        "valid left_panel_width must be preserved"
+    );
+}

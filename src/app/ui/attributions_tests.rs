@@ -95,8 +95,8 @@ fn external_framework_dependency_names(
 fn all_entries_have_valid_fields() {
     assert_eq!(
         DIRECT_DEPENDENCIES.len(),
-        61,
-        "expected 61 direct dependencies, got {}",
+        62,
+        "expected 62 direct dependencies, got {}",
         DIRECT_DEPENDENCIES.len()
     );
     for attr in DIRECT_DEPENDENCIES {
@@ -174,17 +174,17 @@ fn completeness_against_cargo_manifests() {
                 // Section header.
                 // Treat [dependencies], [dev-dependencies] is skipped, [build-dependencies] skipped,
                 // and [target.*.dependencies] as dependencies.
-                let is_deps = trimmed == "[dependencies]"
-                    || (trimmed.starts_with("[target.") && trimmed.ends_with("dependencies]"));
                 let is_dev_or_build = trimmed == "[dev-dependencies]"
                     || trimmed == "[build-dependencies]"
                     || (trimmed.starts_with("[target.") && trimmed.contains("dev-dependencies"))
                     || (trimmed.starts_with("[target.") && trimmed.contains("build-dependencies"));
-                if is_deps {
-                    in_deps = true;
-                } else if is_dev_or_build {
+                let is_deps = trimmed == "[dependencies]"
+                    || (trimmed.starts_with("[target.") && trimmed.ends_with(".dependencies]"));
+                if is_dev_or_build {
                     in_deps = false;
-                } else if trimmed.starts_with('[') {
+                } else if is_deps {
+                    in_deps = true;
+                } else {
                     // Any other section ends deps.
                     in_deps = false;
                 }

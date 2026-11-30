@@ -9,7 +9,7 @@ use crate::tools::cursor::CursorSessionManager;
 use mini_moka::sync::Cache;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 /// TTL for cache entries shared by tools (30 minutes per TOOL-030).
@@ -55,6 +55,8 @@ pub struct CachedWebDocument {
 pub struct ToolCache {
     /// Cache of URL -> fetched Markdown document.
     pub web_documents: Cache<String, CachedWebDocument>,
+    /// In-memory per-origin cookie jar and static-wall memory for `web_fetch` Tier 2.
+    pub browser_state: Arc<Mutex<crate::tools::web::browser_tier::BrowserStateStore>>,
     /// Line-based pagination sessions for `web_fetch` (TOOL-026b: 64 lines).
     pub web_lines: CursorSessionManager<String>,
     /// Match-line pagination sessions for `search_notes` (TOOL-026c: 64 matches).
@@ -110,6 +112,9 @@ impl ToolCache {
 
         Self {
             web_documents,
+            browser_state: Arc::new(Mutex::new(
+                crate::tools::web::browser_tier::BrowserStateStore::default(),
+            )),
             web_lines,
             search_notes_sessions,
             list_notes_by_tag_sessions,
