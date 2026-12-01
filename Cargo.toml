@@ -112,10 +112,10 @@ fastmd-pdf = { path = "src/md2pdf" }
 # It is still `fastmd`'s single source of design truth since increment INT-1:
 # `src/app/ui/theme.rs` derives every overlapping semantic palette token
 # from `hoarfrost::token::color::Palette::dark()` instead of a literal.
-# Versions track iced's, so `0.14.0` sits beside `iced = "0.14.0"` above; it is
+# Versions track iced's, so `0.14.1` sits beside `iced = "0.14.0"` above; it is
 # NOT the old in-tree `0.2.0` — the framework was renumbered on publication.
 # The feature list below is REQUIRED, not an optimisation: the crate declares
-# `default = []`, so a bare `hoarfrost = "0.14.0"` compiles ZERO widgets.
+# `default = []`, so a bare `hoarfrost = "0.14.1"` compiles ZERO widgets.
 # It is the explicit set this app imports, not `all` — a widget the app stops
 # using drops out of the build, and one it starts using fails to compile until
 # the feature is named here. Derived from the `hoarfrost::` import sweep of
@@ -128,7 +128,7 @@ fastmd-pdf = { path = "src/md2pdf" }
 # readable history.
 # The crate's own spec (the `UIF-*` requirement IDs) and its test suite live
 # upstream, so `cargo nextest run --workspace` here no longer runs them.
-hoarfrost = { version = "0.14.0", features = [
+hoarfrost = { version = "0.14.1", features = [
     "badge",
     "button",
     "combo-box",
@@ -190,7 +190,7 @@ iced_test = "0.14.0"
 # binary; cargo unifies it with the feature list above when building tests.
 # The flag adds no crate: `iced_runtime`, `iced_renderer` and `iced_futures`
 # are already compiled as part of `iced`.
-hoarfrost = { version = "0.14.0", features = ["test-helpers"] }
+hoarfrost = { version = "0.14.1", features = ["test-helpers"] }
 
 [[bin]]
 name = "fastmd"
