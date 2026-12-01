@@ -140,6 +140,7 @@ hoarfrost = { version = "0.14.1", features = [
     "modal",
     "movable",
     "scroll-view",
+    "tab-strip",
     "text-input",
     "toggle",
     "tooltip",
