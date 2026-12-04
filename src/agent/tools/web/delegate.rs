@@ -87,12 +87,25 @@ pub fn tool_web_delegate(
     let max_loops = 10;
     let mut final_content = String::new();
     let mut delegate_tool_calls: Vec<DelegateToolCall> = Vec::new();
+    let compressor = crate::context_compression::ContextCompressor::default();
 
     while loop_count < max_loops {
         loop_count += 1;
+        let compressed = compressor.compress(&messages);
+        if compressed.report.compressed_messages > 0 {
+            tracing::info!(
+                name = "tool.web_delegate.context.compressed",
+                loop = loop_count,
+                compressed_messages = compressed.report.compressed_messages,
+                bytes_before = compressed.report.bytes_before,
+                bytes_after = compressed.report.bytes_after,
+                bytes_saved = compressed.report.bytes_saved(),
+                "Compressed previous-turn web_fetch results before delegate LLM request."
+            );
+        }
         let request_body = serde_json::json!({
             "model": model_name,
-            "messages": messages,
+            "messages": compressed.messages.as_ref(),
             "tools": tools_json,
             "tool_choice": "auto"
         });

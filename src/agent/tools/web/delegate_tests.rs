@@ -265,3 +265,202 @@ fn test_tool_web_delegate_handles_api_error_gracefully() {
     let result = tool_web_delegate(&config, "test", &cache);
     assert!(result.is_err() || result.is_ok());
 }
+
+fn read_delegate_http_request_body(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers = String::from_utf8_lossy(&buf[..end]);
+                    for line in headers.lines() {
+                        if let Some((name, val)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                            && let Ok(len) = val.trim().parse::<usize>()
+                        {
+                            content_length = len;
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    match header_end {
+        Some(end) => {
+            let body_end = (end + content_length).min(buf.len());
+            String::from_utf8_lossy(&buf[end..body_end]).into_owned()
+        }
+        None => String::new(),
+    }
+}
+
+fn spawn_delegate_html_page(title: &str, marker: &str) -> String {
+    use std::io::Write;
+    let mut html = format!("<!doctype html><html><body><h1>{title}</h1>");
+    for i in 0..40 {
+        html.push_str(&format!(
+            "<p>{marker} paragraph {i}: Rich page text ensuring Tier 1 HTTP returns clean Markdown.</p>"
+        ));
+    }
+    html.push_str("</body></html>");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = read_delegate_http_request_body(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://127.0.0.1:{port}/page")
+}
+
+#[test]
+fn test_tool_web_delegate_compresses_previous_turn_web_fetch_results() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    let cache = crate::tools::registry::cache::ToolCache::new();
+    ensure_rustls_provider();
+
+    let page1_url = spawn_delegate_html_page("Delegate Page One", "DELEGATE_PAGE1_MARKER");
+    let page2_url = spawn_delegate_html_page("Delegate Page Two", "DELEGATE_PAGE2_MARKER");
+
+    let round1 = serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "d_call_1",
+                    "function": {
+                        "name": "web_fetch",
+                        "arguments": format!("{{\"url\":\"{page1_url}\"}}")
+                    }
+                }]
+            }
+        }]
+    })
+    .to_string();
+    let round2 = serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "d_call_2",
+                    "function": {
+                        "name": "web_fetch",
+                        "arguments": format!("{{\"url\":\"{page2_url}\"}}")
+                    }
+                }]
+            }
+        }]
+    })
+    .to_string();
+    let round3 = serde_json::json!({
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "Concise delegate summary.",
+                "tool_calls": []
+            }
+        }]
+    })
+    .to_string();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+
+    std::thread::spawn(move || {
+        for body in [round1, round2, round3] {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let req_body = read_delegate_http_request_body(&mut stream);
+                if let Ok(req_json) = serde_json::from_str::<serde_json::Value>(&req_body) {
+                    captured_clone.lock().unwrap().push(req_json);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    });
+
+    let config = delegate_config(&format!("http://127.0.0.1:{port}"));
+    let response = tool_web_delegate(&config, "Compare both pages", &cache)
+        .expect("delegate run must succeed");
+    assert_eq!(response.result, "Concise delegate summary.");
+    assert_eq!(response.tool_calls.len(), 2);
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+
+    // Round 2 receives page 1 verbatim.
+    let r2_tool1 = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["tool_call_id"] == "d_call_1")
+        .expect("round 2 must contain d_call_1")["content"]
+        .as_str()
+        .unwrap();
+    assert!(r2_tool1.contains("DELEGATE_PAGE1_MARKER"));
+    assert!(!r2_tool1.contains("\"compressed\":true"));
+
+    // Round 3 receives page 1 compressed and page 2 verbatim.
+    let r3_msgs = requests[2]["messages"].as_array().unwrap();
+    let r3_tool1 = r3_msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "d_call_1")
+        .expect("round 3 must contain d_call_1")["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        r3_tool1.contains("\"compressed\":true"),
+        "expected compressed stub in r3_tool1, got: {r3_tool1}"
+    );
+    assert!(r3_tool1.contains("Delegate Page One"));
+    assert!(r3_tool1.contains(&page1_url));
+    assert!(!r3_tool1.contains("DELEGATE_PAGE1_MARKER"));
+
+    let r3_tool2 = r3_msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "d_call_2")
+        .expect("round 3 must contain d_call_2")["content"]
+        .as_str()
+        .unwrap();
+    assert!(r3_tool2.contains("DELEGATE_PAGE2_MARKER"));
+    assert!(!r3_tool2.contains("\"compressed\":true"));
+}
