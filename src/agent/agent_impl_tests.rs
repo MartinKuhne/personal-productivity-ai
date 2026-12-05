@@ -854,3 +854,339 @@ fn test_run_agent_joins_system_blocks_into_single_message() {
         "user prompt must follow the system message"
     );
 }
+
+fn read_http_request_body(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers = String::from_utf8_lossy(&buf[..end]);
+                    for line in headers.lines() {
+                        if let Some((name, val)) = line.split_once(':')
+                            && name.trim().eq_ignore_ascii_case("content-length")
+                            && let Ok(len) = val.trim().parse::<usize>()
+                        {
+                            content_length = len;
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    match header_end {
+        Some(end) => {
+            let body_end = (end + content_length).min(buf.len());
+            String::from_utf8_lossy(&buf[end..body_end]).into_owned()
+        }
+        None => String::new(),
+    }
+}
+
+fn spawn_capturing_llm_server(
+    responses: Vec<String>,
+) -> (u16, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+
+    std::thread::spawn(move || {
+        for body in responses {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let req_body = read_http_request_body(&mut stream);
+                if let Ok(json_req) = serde_json::from_str::<serde_json::Value>(&req_body) {
+                    captured_clone.lock().unwrap().push(json_req);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    });
+
+    (port, captured)
+}
+
+fn spawn_html_page_server(title: &str, marker: &str) -> String {
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let mut html = format!("<!doctype html><html><body><h1>{title}</h1>");
+    for i in 0..40 {
+        html.push_str(&format!(
+            "<p>{marker} section {i}: Detailed explanatory paragraph ensuring rich readable text content above the JS shell threshold.</p>"
+        ));
+    }
+    html.push_str("</body></html>");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = read_http_request_body(&mut stream);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    format!("http://127.0.0.1:{port}/page")
+}
+
+fn make_private_web_agent_config(port: u16) -> AgentConfig {
+    use std::collections::HashMap;
+    let mut models = HashMap::new();
+    models.insert(
+        "test".to_string(),
+        LlmConfig {
+            model: "test".to_string(),
+            api_url: format!("http://127.0.0.1:{}", port),
+            api_key: "valid-key".to_string(),
+            cost: None,
+            use_case: vec!["chat".to_string()],
+        },
+    );
+    AgentConfigBuilder::new()
+        .with_models(models)
+        .with_web_fetch_allow_private_networks(true)
+        .build()
+}
+
+fn tool_call_response(call_id: &str, tool_name: &str, args: serde_json::Value) -> String {
+    serde_json::json!({
+        "id": format!("chatcmpl-{call_id}"),
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": args.to_string()
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }]
+    })
+    .to_string()
+}
+
+fn final_text_response(text: &str) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-final",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": text
+            },
+            "finish_reason": "stop"
+        }]
+    })
+    .to_string()
+}
+
+#[test]
+fn test_run_agent_compresses_previous_turn_web_fetch_results() {
+    let page1_url = spawn_html_page_server("Alpha Documentation", "ALPHA_BODY_MARKER");
+    let page2_url = spawn_html_page_server("Beta Documentation", "BETA_BODY_MARKER");
+
+    let (port, captured) = spawn_capturing_llm_server(vec![
+        tool_call_response("call_1", "web_fetch", serde_json::json!({"url": page1_url})),
+        tool_call_response("call_2", "web_fetch", serde_json::json!({"url": page2_url})),
+        final_text_response("Synthesized answer from Alpha and Beta."),
+    ]);
+
+    let (ctx, recorded) = make_ctx(make_private_web_agent_config(port));
+    run_agent(ctx);
+
+    let events = collect_observer_events(&recorded, std::time::Duration::from_secs(10));
+    let history = events
+        .iter()
+        .find_map(|e| match e {
+            AgentObserverEvent::SessionFinished(h) => Some(h.clone()),
+            _ => None,
+        })
+        .expect("agent must emit SessionFinished");
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 3, "expected 3 LLM turns");
+
+    // Turn 2 sends page 1 verbatim (active turn at that moment).
+    let turn2_tool1 = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_1")
+        .expect("turn 2 must include call_1 result")["content"]
+        .as_str()
+        .unwrap();
+    assert!(turn2_tool1.contains("ALPHA_BODY_MARKER"));
+    assert!(!turn2_tool1.contains("\"compressed\":true"));
+
+    // Turn 3 sends page 1 compressed (previous turn) and page 2 verbatim (active turn).
+    let turn3_msgs = requests[2]["messages"].as_array().unwrap();
+    let turn3_tool1 = turn3_msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_1")
+        .expect("turn 3 must include call_1")["content"]
+        .as_str()
+        .unwrap();
+    assert!(turn3_tool1.contains("\"compressed\":true"));
+    assert!(turn3_tool1.contains(&page1_url));
+    assert!(turn3_tool1.contains("Alpha Documentation"));
+    assert!(turn3_tool1.contains(crate::datamark::EXTERNAL_DATA_START));
+    assert!(turn3_tool1.contains(crate::datamark::EXTERNAL_DATA_END));
+    assert!(!turn3_tool1.contains("ALPHA_BODY_MARKER"));
+
+    let turn3_tool2 = turn3_msgs
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_2")
+        .expect("turn 3 must include call_2")["content"]
+        .as_str()
+        .unwrap();
+    assert!(turn3_tool2.contains("BETA_BODY_MARKER"));
+    assert!(!turn3_tool2.contains("\"compressed\":true"));
+
+    // Canonical history returned in SessionFinished remains lossless.
+    let canonical_tool1 = history
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_1")
+        .expect("canonical history must include call_1")["content"]
+        .as_str()
+        .unwrap();
+    assert!(canonical_tool1.contains("ALPHA_BODY_MARKER"));
+    assert!(!canonical_tool1.contains("\"compressed\":true"));
+
+    // Turn 3 outgoing debug entry records context_compression metrics.
+    let turn3_outgoing = events
+        .iter()
+        .find_map(|e| match e {
+            AgentObserverEvent::DebugEntry(entry)
+                if entry.turn == 3 && matches!(entry.kind, DebugEntryKind::Outgoing) =>
+            {
+                Some(entry.clone())
+            }
+            _ => None,
+        })
+        .expect("turn 3 outgoing debug entry must exist");
+    assert!(turn3_outgoing.summary.contains("compressed 1 tool result"));
+    assert_eq!(
+        turn3_outgoing.content.unwrap()["context_compression"]["compressed_messages"],
+        1
+    );
+}
+
+#[test]
+fn test_run_agent_compresses_web_fetch_across_continuation_prompt() {
+    let page1_url = spawn_html_page_server("Prompt One Page", "CONTINUATION_MARKER");
+
+    let (port, captured) = spawn_capturing_llm_server(vec![
+        tool_call_response(
+            "call_p1",
+            "web_fetch",
+            serde_json::json!({"url": page1_url}),
+        ),
+        final_text_response("First prompt answer."),
+        final_text_response("Second prompt answer."),
+    ]);
+
+    let config = make_private_web_agent_config(port);
+    let (ctx1, _) = make_ctx(config.clone());
+    let (history1, final_turn1) = run_agent(ctx1);
+    assert!(!history1.is_empty());
+
+    let (mut ctx2, _) = make_ctx(config);
+    ctx2.prompt = "Follow-up question".to_string();
+    ctx2.history = Some(history1);
+    ctx2.start_turn = final_turn1;
+    run_agent(ctx2);
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let prompt2_tool = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_p1")
+        .expect("continuation must carry prior web_fetch")["content"]
+        .as_str()
+        .unwrap();
+    assert!(prompt2_tool.contains("\"compressed\":true"));
+    assert!(prompt2_tool.contains("Prompt One Page"));
+    assert!(!prompt2_tool.contains("CONTINUATION_MARKER"));
+}
+
+#[test]
+fn test_run_agent_compression_disabled_keeps_previous_web_fetch_verbatim() {
+    let page1_url = spawn_html_page_server("Uncompressed Page", "NO_COMPRESS_MARKER");
+    let page2_url = spawn_html_page_server("Second Page", "SECOND_PAGE_MARKER");
+
+    let (port, captured) = spawn_capturing_llm_server(vec![
+        tool_call_response("call_1", "web_fetch", serde_json::json!({"url": page1_url})),
+        tool_call_response("call_2", "web_fetch", serde_json::json!({"url": page2_url})),
+        final_text_response("Done."),
+    ]);
+
+    let (mut ctx, _) = make_ctx(make_private_web_agent_config(port));
+    ctx.compression_policy = crate::context_compression::CompressionPolicy {
+        enabled: false,
+        ..Default::default()
+    };
+    run_agent(ctx);
+
+    let requests = captured.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let turn3_tool1 = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["tool_call_id"] == "call_1")
+        .expect("turn 3 must include call_1")["content"]
+        .as_str()
+        .unwrap();
+    assert!(turn3_tool1.contains("NO_COMPRESS_MARKER"));
+    assert!(!turn3_tool1.contains("\"compressed\":true"));
+}
