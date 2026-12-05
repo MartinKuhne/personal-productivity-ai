@@ -60,7 +60,7 @@ Context compression lives in a dedicated bounded subsystem [`src/agent/context_c
 
 ## 4. Iteration 1 Specification (`web_fetch` in Previous Turns)
 
-`CompressionPolicy` defaults to `enabled: true` and `preserve_recent_tool_turns: 0` (every completed previous tool turn is eligible; the active unread turn is always preserved verbatim).
+Implements [AGENT-034](../../src/agent/SPEC.md#L50)–[AGENT-037](../../src/agent/SPEC.md#L53). `CompressionPolicy` defaults to `enabled: true` and `preserve_recent_tool_turns: 0` (every completed previous tool turn is eligible; the active unread turn is always preserved verbatim).
 
 ### Before (previous-turn `web_fetch` payload)
 

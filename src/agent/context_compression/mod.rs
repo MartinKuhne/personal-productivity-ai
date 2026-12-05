@@ -1,6 +1,7 @@
 //! Non-destructive context-compression projection for previous-turn tool results.
 //!
-//! Requirements: AGENT-012 (agent tool-use loop), AGENT-021 (session history preservation).
+//! Requirements: AGENT-012 (agent tool-use loop), AGENT-021 (session history preservation),
+//! AGENT-034..AGENT-037 (previous-turn `web_fetch` context compression).
 //! Unit tests live in the sibling `mod_tests.rs` sidecar.
 
 pub mod turn_index;
