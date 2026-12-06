@@ -365,13 +365,10 @@ fn converted_runtime_sizes() -> Vec<(String, f32)> {
     const NAMED: &[(&str, f32)] = &[
         // Center panel -- tab strip.
         //
-        // The removed unsaved-marker constants are absent from this list and
-        // always were: it holds sizes the interface can put on screen *as type*,
-        // and the marker was a 6px box, never a point size. §2.4's 12px floor
-        // therefore never reached it, and its removal costs this guard nothing --
-        // a 6pt *font* still cannot appear here.
+        // The removed unsaved-marker constants and close-glyph constant live
+        // in `hoarfrost::composite::tab_strip` now; `TAB_TEXT_SIZE` stays here
+        // because the agent-session header close button still uses it.
         ("center::TAB_TEXT_SIZE", center::TAB_TEXT_SIZE),
-        ("center::TAB_CLOSE_GLYPH_SIZE", center::TAB_CLOSE_GLYPH_SIZE),
         // Center panel -- viewers.
         ("center::DOCUMENT_TITLE_SIZE", center::DOCUMENT_TITLE_SIZE),
         ("center::AGENT_HEADER_SIZE", center::AGENT_HEADER_SIZE),
@@ -442,11 +439,6 @@ fn converted_runtime_sizes() -> Vec<(String, f32)> {
 #[test]
 fn every_converted_spacing_constant_is_a_rung() {
     let spacings: &[(&str, f32)] = &[
-        ("center::TAB_PADDING_X", center::TAB_PADDING_X),
-        ("center::TAB_PADDING_Y", center::TAB_PADDING_Y),
-        ("center::TAB_SPACING", center::TAB_SPACING),
-        ("center::TAB_CLOSE_SPACING", center::TAB_CLOSE_SPACING),
-        ("center::STRIP_PADDING", center::STRIP_PADDING),
         ("center::VIEWER_PADDING", center::VIEWER_PADDING),
         ("center::VIEWER_SPACING", center::VIEWER_SPACING),
         ("agent::PANEL_SPACING", agent::PANEL_SPACING),
@@ -501,7 +493,7 @@ fn every_converted_spacing_constant_is_a_rung() {
     .collect();
 
     assert!(
-        spacings.len() >= 25,
+        spacings.len() >= 20,
         "only {} spacing constants are listed; the converted surfaces carry more, so \
          the guard's list has gone stale",
         spacings.len()
@@ -526,7 +518,6 @@ fn no_converted_spacing_reuses_a_retired_off_grid_value() {
 
     let values = [
         center::VIEWER_SPACING,
-        center::TAB_PADDING_X,
         crate::ui_iced::render::INDENT_UNIT,
         crate::ui_iced::render::BLOCK_SPACING,
         agent::PANEL_SPACING,
@@ -546,45 +537,21 @@ fn no_converted_spacing_reuses_a_retired_off_grid_value() {
 // Guard 5 -- the tab-strip band is derived, not emergent
 // ---------------------------------------------------------------------------
 
-/// The tab-strip band closes on tokens.
+/// The tab-strip band closes on tokens via `hoarfrost::composite::tab_strip`.
 ///
-/// 4.4.1 pins the strip box at `Height: 36px`. Before INT-7c there was **no
-/// strip-height constant at all** -- the height was whatever the label, its
-/// padding and the band inset added up to, which landed near 30 pt. The band
-/// is now explicit and the tab's height is *derived* from it, so retuning a
-/// rung moves the band instead of leaving a height that no longer fits.
-///
-/// [`center::STRIP_HEIGHT`] and [`center::STRIP_PADDING`] are bound to their
-/// rungs at their definitions and are not re-asserted here; what can fail is
-/// that the derived tab height keeps landing on a named rung.
+/// 4.4.1 pins the strip box at `Height: 36px` (`size::CONTROL_LG`).
+/// [`center::STRIP_HEIGHT`] binds directly to `hoarfrost::composite::tab_strip::TAB_STRIP_HEIGHT`,
+/// so retuning a token moves the band instead of leaving a height that no
+/// longer fits.
 #[test]
 fn the_tab_strip_band_closes_on_tokens() {
-    // The tab's height is derived from the band, not chosen.
-    assert_eq!(
-        center::TAB_HEIGHT,
-        center::STRIP_HEIGHT - 2.0 * center::STRIP_PADDING
-    );
-    assert_eq!(
-        center::TAB_HEIGHT,
-        size::CONTROL_SM,
-        "36 - 2x4 must land on the compact control rung"
-    );
+    use hoarfrost::composite::tab_strip;
 
-    // The band closes arithmetically: inset + tab + inset.
+    assert_eq!(center::STRIP_HEIGHT, tab_strip::TAB_STRIP_HEIGHT);
     assert_eq!(
-        center::STRIP_PADDING + center::TAB_HEIGHT + center::STRIP_PADDING,
-        center::STRIP_HEIGHT
-    );
-
-    // The vertical inset inside the tab is what the close target leaves over.
-    assert_eq!(
-        center::TAB_PADDING_Y,
-        (center::TAB_HEIGHT - size::HIT_TARGET_MIN) / 2.0
-    );
-    assert_eq!(
-        center::TAB_CLOSE_HIT_TARGET + 2.0 * center::TAB_PADDING_Y,
-        center::TAB_HEIGHT,
-        "the 24x24 close target plus the tab's vertical inset must fill the tab"
+        center::STRIP_HEIGHT,
+        size::CONTROL_LG,
+        "tab strip height must stay bound to size::CONTROL_LG (36px)"
     );
 
     // The label's line box fits inside the close target, so the label never
@@ -599,9 +566,7 @@ fn the_tab_strip_band_closes_on_tokens() {
 /// it an explicit height rather than an emergent one.
 #[test]
 fn the_tab_strip_height_is_not_the_sum_of_its_contents() {
-    let content_stack = typography::UI_COMPACT.line_height
-        + 2.0 * center::TAB_PADDING_Y
-        + 2.0 * center::STRIP_PADDING;
+    let content_stack = typography::UI_COMPACT.line_height + 2.0 * space::XXS + 2.0 * space::XS;
 
     assert!(
         center::STRIP_HEIGHT > content_stack,
@@ -617,51 +582,41 @@ fn the_tab_strip_height_is_not_the_sum_of_its_contents() {
 }
 
 /// The close affordance clears the hit-target floor.
-///
-/// Before INT-7c the close mark was only as large as its glyph plus iced's
-/// default padding, i.e. below the 24 px floor every interactive control in
-/// this interface is measured against.
 #[test]
 fn the_tab_close_button_clears_the_hit_target_floor() {
+    use hoarfrost::composite::tab_strip::CLOSE_BUTTON_SIZE;
+
     assert!(
-        center::TAB_CLOSE_HIT_TARGET >= size::HIT_TARGET_MIN,
+        CLOSE_BUTTON_SIZE >= size::HIT_TARGET_MIN,
         "the close target must clear HIT_TARGET_MIN"
     );
     assert_ne!(
-        center::TAB_CLOSE_GLYPH_SIZE,
+        size::ICON_SM,
         center::TAB_TEXT_SIZE,
         "the close glyph must come from the icon scale, not the label's type rung"
     );
 }
 
-// The unsaved-marker guards (`the_unsaved_marker_is_a_shape_outside_the_type_floor
-//` and `the_active_tab_dirty_dot_clears_the_fill_lock`) went with the marker
-// itself. The type floor keeps its teeth the same way it did before: nothing in
-// `converted_runtime_sizes` may render below `MIN_SIZE`, and none of the removed
-// constants was ever a point size. The fill-lock rule those tests exercised is
-// still pinned for the tab label in `center_tests.rs`
-
 /// The active tab label takes the rung's emphasis weight, the inactive its
-/// resting weight (4.4.2).
+/// resting weight (4.4.2), resolved via `hoarfrost::composite::tab_strip::resolve_tab_font`.
 #[test]
 fn the_active_tab_label_takes_the_emphasis_weight() {
+    use hoarfrost::composite::tab_strip::resolve_tab_font;
     use hoarfrost::token::typography::Weight;
 
-    // Compared through `Weight::iced()`, the framework's own mapping, because
-    // `iced::font::Weight` has no reverse conversion into the token enum.
     assert_eq!(
-        center::tab_label_font(true).weight,
+        resolve_tab_font(true).weight,
         Weight::SemiBold.iced(),
         "4.4.2 gives the active tab a SemiBold label"
     );
     assert_eq!(
-        center::tab_label_font(false).weight,
+        resolve_tab_font(false).weight,
         Weight::Regular.iced(),
         "an inactive tab rests at Regular"
     );
     assert_ne!(
-        center::tab_label_font(true).weight,
-        center::tab_label_font(false).weight,
+        resolve_tab_font(true).weight,
+        resolve_tab_font(false).weight,
         "the active tab must be distinguishable by weight, not colour alone"
     );
 }

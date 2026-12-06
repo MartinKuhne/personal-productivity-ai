@@ -146,7 +146,11 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// `ABOUT_CREDITS_FOOTER_BAND_HEIGHT`, because the furniture they measure is
 /// now the About card's. Two out, two in, both literal-free — the census is
 /// unchanged by design, not by omission.
-const PIN_APP_TOKEN_BOUND: usize = 97;
+/// 90 after `panels/center.rs` migrated to `hoarfrost::composite::tab_strip::TabStrip`:
+/// seven visual-named token-bound constants moved upstream into `hoarfrost`
+/// (`TAB_PADDING_X`, `TAB_PADDING_Y`, `TAB_INDICATOR_HEIGHT`, `TAB_BORDER_WIDTH`,
+/// `TAB_CLOSE_GLYPH_SIZE`, `STRIP_PADDING`, `TAB_HEIGHT`).
+const PIN_APP_TOKEN_BOUND: usize = 90;
 /// App visual scalars covered by the app's own geometry registry.
 const PIN_APP_SURFACE_BOUND: usize = 3;
 /// Exceptions the app currently takes.

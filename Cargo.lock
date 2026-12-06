@@ -2336,9 +2336,9 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 
 [[package]]
 name = "hoarfrost"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59a9500d50caf85de4354380b5bb0e0cabf74e765c180fd6f1e01520b0fe145a"
+checksum = "6d5d1ce663fcec4791ec1559810aa8d2f06df8c108d2709214f1ebe83d68a6c5"
 dependencies = [
  "iced",
  "iced_futures",
