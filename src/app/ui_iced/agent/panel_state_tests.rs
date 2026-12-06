@@ -2,8 +2,7 @@
 //!
 //! Covers the turn→render-model mapping (user vs assistant, Markdown
 //! passthrough, the `**User:** ` marker convention), the UI-048
-//! thinking-delimiter gate (and its agreement with the center panel's copy),
-//! and the waiting-for-first-response decision.
+//! thinking-delimiter gate, and the waiting-for-first-response decision.
 //!
 //! Fixtures build plain strings and view models directly — no files, no bus,
 //! no agent threads and no user paths ([RUST-006]).
@@ -172,19 +171,6 @@ fn thinking_gate_empty_vs_nonempty() {
 }
 
 #[test]
-fn thinking_gate_agrees_with_center_panel_copy() {
-    // The agent-panel gate and the center-panel gate must be identical so the
-    // two render paths cannot drift (RUST-041).
-    for probe in ["", "x", "reasoning\nmulti-line", "   "] {
-        assert_eq!(
-            thinking_section_visible(probe),
-            crate::ui_iced::panels::center::thinking_section_visible(probe),
-            "gate disagreement on {probe:?}"
-        );
-    }
-}
-
-#[test]
 fn transcript_is_empty_only_when_no_turns_and_no_thinking() {
     assert!(transcript_is_empty(&[], ""));
     assert!(!transcript_is_empty(&[], "thinking"));
@@ -270,52 +256,48 @@ fn vm_with_thinking_expanded_overrides_field() {
 }
 
 // ---------------------------------------------------------------------------
-// from_app — visibility gate
+// from_app — always-visible right-pane agent dialog & context snapshot
 // ---------------------------------------------------------------------------
 
-/// Regression guard: while the agent session is off screen the transcript
-/// must not be re-parsed through `markdown::parse` and the thinking buffer
-/// must not be cloned — doing either during a workspace scan is pure
-/// UI-thread waste.
 #[test]
-fn from_app_skips_the_transcript_parse_while_not_visible() {
+fn from_app_stays_visible_with_empty_transcript() {
     let mut app = crate::ui::FastMdApp::empty_state(crate::config::AppConfig::default());
     app.orchestrator.agent_panel_state.show_results = false;
-    app.orchestrator.agent_transcript.content =
-        "**User:** question\n\nSome long assistant answer with `code`.".to_string();
-    app.orchestrator.agent_transcript.thinking = "deep thought".to_string();
 
     let vm = AgentPanelViewModel::from_app(&app);
 
-    assert!(!vm.visible);
-    assert!(
-        vm.turns.is_empty(),
-        "an off-screen session must not re-parse the transcript"
-    );
-    assert!(
-        vm.thinking.is_empty(),
-        "an off-screen session must not clone the thinking buffer"
-    );
+    assert!(vm.visible, "the right-pane agent dialog is always visible");
+    assert!(vm.turns.is_empty());
+    assert!(vm.thinking.is_empty());
+    assert_eq!(vm.prompt_prefix, ">");
+    assert_eq!(vm.file_context, None);
 }
 
-/// Starting a session must produce the full transcript again — the gate may not
-/// strand the panel on an empty snapshot.
 #[test]
-fn from_app_parses_the_transcript_once_the_session_is_visible() {
+fn from_app_populates_transcript_and_context_even_when_show_results_is_false() {
     let mut app = crate::ui::FastMdApp::empty_state(crate::config::AppConfig::default());
     app.orchestrator.agent_panel_state.show_results = false;
     app.orchestrator.agent_transcript.content =
         "**User:** question\n\nAn assistant answer.".to_string();
     app.orchestrator.agent_transcript.thinking = "deep thought".to_string();
+    app.selection_mut().selected_dir = Some(std::path::PathBuf::from("workspace/notes"));
+    let tab = std::path::PathBuf::from("workspace/notes/note.md");
+    app.orchestrator.tabs.tabs.push(tab.clone());
+    app.selection_mut().selected_file = Some(tab);
 
-    assert!(AgentPanelViewModel::from_app(&app).turns.is_empty());
-
-    app.orchestrator.agent_panel_state.show_results = true;
     let vm = AgentPanelViewModel::from_app(&app);
 
     assert!(vm.visible);
-    assert_eq!(vm.turns.len(), 2, "a visible session parses both turns");
+    assert_eq!(vm.turns.len(), 2, "always-visible panel parses both turns");
     assert_eq!(vm.thinking, "deep thought");
+    assert!(vm.prompt_prefix.ends_with(" >"));
+    assert_eq!(
+        vm.file_context,
+        Some((
+            "note.md".to_string(),
+            hoarfrost::token::typography::MIN_SIZE
+        ))
+    );
 }
 
 #[test]

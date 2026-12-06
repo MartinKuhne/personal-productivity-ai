@@ -40,6 +40,7 @@
 //!
 //! Unit tests live in the sibling `panel_state_tests.rs` sidecar.
 
+use super::prompt_input::{compute_file_context, compute_prompt_prefix};
 use crate::ui::app::FastMdApp;
 use crate::ui::strings;
 use hoarfrost::widget::text_input_model::TextInputModel;
@@ -220,10 +221,7 @@ pub fn turns_from_content(content: &str) -> Vec<TranscriptTurn> {
 /// `AgentTranscript::apply_event` / `split_thinking_and_content`
 /// (`src/app/ui/agent/transcript.rs`) and the agent's response formatter
 /// (AGENT-022); the panel only decides whether the extracted buffer is
-/// non-empty. Kept identical to
-/// [`crate::ui_iced::panels::center::thinking_section_visible`] — a test
-/// asserts the two agree so the gate cannot drift between the two render
-/// paths ([RUST-041]).
+/// non-empty.
 ///
 /// Purity: pure function of `thinking`.
 #[must_use]
@@ -275,7 +273,8 @@ pub fn waiting_for_first_response(turns: &[TranscriptTurn], running: bool) -> bo
 /// entries).
 #[derive(Clone, Debug)]
 pub struct AgentPanelViewModel {
-    /// Whether the agent session owns the pane (`AgentPanelState::show_results`).
+    /// Whether the agent panel is visible (always `true` for the right-pane
+    /// agent dialog).
     pub visible: bool,
     /// The ordered conversation turns, derived from the transcript's flat
     /// `content` buffer by [`turns_from_content`].
@@ -301,31 +300,36 @@ pub struct AgentPanelViewModel {
     /// a field keeps the shared [`crate::ui_iced::logs::should_follow`] rule
     /// usable and lets a user toggle exist without touching the view.
     pub auto_scroll: bool,
+    /// The prompt prefix: the library-relative directory the next prompt
+    /// runs against.
+    pub prompt_prefix: String,
+    /// The active file's display name plus its de-emphasised font size,
+    /// `None` when there is no active file context.
+    pub file_context: Option<(String, f32)>,
 }
 
 impl AgentPanelViewModel {
     /// Snapshots the agent panel's inputs off `app`:
-    /// `agent_panel_state.show_results` / `command_input`,
+    /// `agent_panel_state.command_input`,
     /// `agent_transcript.content` / `.thinking`,
-    /// `agent().state().status` / `.running` / `.pending_prompts`.
+    /// `agent().state().status` / `.running` / `.pending_prompts`,
+    /// `selection().agent_context(..)` / `selection().prompt_dir(..)`,
+    /// and `content_libraries()`.
     pub fn from_app(app: &FastMdApp) -> Self {
         let panel = &app.orchestrator.agent_panel_state;
         let transcript = &app.orchestrator.agent_transcript;
         let state = app.agent().state();
+        let tabs = &app.orchestrator.tabs.tabs;
+        let (active_file, _, _) = app.selection().agent_context(tabs);
+        let prompt_prefix = compute_prompt_prefix(
+            app.selection().prompt_dir(tabs).as_deref(),
+            app.content_libraries(),
+        );
+        let file_context = compute_file_context(active_file.as_deref(), &prompt_prefix);
 
-        // Re-parsing the whole transcript through `markdown::parse` and cloning
-        // the thinking buffer is the most expensive thing this snapshot does, and
-        // it is only ever rendered by the agent-session body. While the session is
-        // not on screen, skip it.
-        let visible = panel.show_results;
-        let (turns, thinking) = if visible {
-            (
-                turns_from_content(&transcript.content),
-                transcript.thinking.clone(),
-            )
-        } else {
-            (Vec::new(), String::new())
-        };
+        let visible = true;
+        let turns = turns_from_content(&transcript.content);
+        let thinking = transcript.thinking.clone();
 
         Self {
             visible,
@@ -339,6 +343,8 @@ impl AgentPanelViewModel {
                 .with_placeholder(strings::COMMAND_INPUT_HINT)
                 .with_clearable(false),
             auto_scroll: true,
+            prompt_prefix,
+            file_context,
         }
     }
 

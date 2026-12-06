@@ -120,7 +120,7 @@ modules under `src/app/ui_iced/` — not from an intention list.
 | `dialogs.rs` | `surface::input_dialog` — Create / Rename / Move / Delete; `widget::text_input` on the controlled path (`TextInputModel`, `TextInputEmission`), `validation::disallowed` + `validation::punish` |
 | `about.rs`, `batch_dialog.rs`, `editor.rs`, `tools_dialog.rs` | `surface::modal` — `ModalSizing` + `ModalFrame` for card geometry, `ResizeFloors` to bound a size the user dragged a card to, `ModalError` / `ErrorLocation` / `Recovery` for error placement and focus restoration |
 | `movable_shell.rs`, `agent_debug.rs`, `logs.rs`, `persisted.rs` | `surface::movable` — `MovableHost` / `MovableSpec` drive the title bar, resize handles, follow-scroll geometry and `GeometryStorage` persistence |
-| `panels/top.rs`, `panels/bottom.rs`, `panels/left.rs`, `agent/mod.rs`, `agent/prompt_input.rs`, `logs.rs`, `agent_debug.rs`, `batch_dialog.rs` | atoms — `widget::button_widget::Button` (+ `ButtonVariant`), `widget::text_input` (controlled `TextInputModel` / `TextInputEmission` on the bottom command field, agent prompt and left-panel search; callback `TextInput::new` on log/debug search and the Batch wildcard-pattern field, omitted in Directory mode per SPEC `BATCH-007`); Batch prompt candidates are discovered on the iced task executor when the dialog opens, and `StartBatch` carries the selected prompt body snapshot; prompt discovery errors use error code `BATCH-4001` |
+| `panels/top.rs`, `panels/left.rs`, `agent/mod.rs`, `agent/prompt_input.rs`, `logs.rs`, `agent_debug.rs`, `batch_dialog.rs` | atoms — `widget::button_widget::Button` (+ `ButtonVariant`), `widget::text_input` (controlled `TextInputModel` / `TextInputEmission` on the agent prompt and left-panel search; callback `TextInput::new` on log/debug search and the Batch wildcard-pattern field, omitted in Directory mode per SPEC `BATCH-007`); Batch prompt candidates are discovered on the iced task executor when the dialog opens, and `StartBatch` carries the selected prompt body snapshot; prompt discovery errors use error code `BATCH-4001` |
 | `tools_dialog.rs`, `batch_dialog.rs` | composites and status atoms — `composite::list_tile`, `composite::form_field`, `widget::badge`, `widget::toggle`, `widget::progress` |
 | `attributions.rs` | `widget::hyperlink` (the credits list is a **region of the About card**, not a card of its own: it takes its frame from `about::modal_frame()` and its height from the host) |
 | `panels/left.rs` | `composite::tree_row` — row geometry, selection band and the role-based label fill-lock **only** (see *Known integration gaps*) |
@@ -130,9 +130,9 @@ modules under `src/app/ui_iced/` — not from an intention list.
 The controlled text-input event boundary distinguishes an explicit
 `Committed` (Enter or an explicit settle) from `FocusCommitted` (an edit
 settled by blur), while both remain members of the commit tier. The mounted
-agent prompt and bottom command field submit only the explicit event; blur
-synchronizes their drafts without starting an agent run. Name dialogs
-deliberately route both events to their existing submit behavior.
+agent prompt field submits only the explicit event; blur synchronizes its
+draft without starting an agent run. Name dialogs deliberately route both
+events to their existing submit behavior.
 
 No `fastmd` type appears anywhere in `hoarfrost`'s API, so the dependency
 stays strictly one-way.
@@ -165,15 +165,19 @@ bus bridge) — wired together by `ui_iced::app::launch`. The loop's state is
 state, the live bus receivers, the injected UI-state storage, the OS scale
 baseline and the last known viewport size.
 
-The window is a **three-band** layout: the top toolbar band, the middle band,
-and the bottom command band. The middle band is an
-`iced::widget::pane_grid` split `left | (center | right)` — file tree,
-document/agent surface, and the gated table-of-contents pane. Pane-grid resize
-drags reduce 1:1 onto the pure `PanelLayout` widths, clamped by the UI-016
-min/max constants. Every floating surface (context menu, inline editor, small
-dialogs, log viewer, agent debug window, tools dialog, About,
-batch dialog) is mounted by a single **overlay host** above the bands in a
-fixed z-order, with a scrim layer that swallows input below the top card.
+The window is a **two-band / three-pane** layout: the top toolbar band and the
+middle band. The middle band is an `iced::widget::pane_grid` split
+`left | (center | right)` — Left (file tree), Center (tabbed Markdown document
+viewer), and Right (always-visible Agent dialog). The Table of Contents pane
+(`ui_iced/panels/right.rs` + `ui_iced/view.rs::toc_body`) remains in the
+codebase (and `LayoutMessage::TocAutoFit` remains testable), but is
+intentionally not mounted in the live view and document loads no longer resize
+the right pane. Pane-grid resize drags reduce 1:1 onto the pure `PanelLayout`
+widths, clamped by the UI-016 min/max constants. Every floating surface
+(context menu, inline editor, small dialogs, log viewer, agent debug window,
+tools dialog, About, batch dialog) is mounted by a single **overlay host** above
+the bands in a fixed z-order, with a scrim layer that swallows input below the
+top card.
 
 The view holds no state. Each panel is a pure function over a
 view-model snapshot; all snapshots live in `AppState::models` and are rebuilt
@@ -212,17 +216,17 @@ C4Component
 
   Component(app, "app", "AppState (thin wrapper over FastMdApp) + ViewModels + OverlayState (hoarfrost SurfaceRegistry + FocusState, derived index only); boot/boot_with_persisted (build_state performs the synchronous DEC-009 ConfigArrived publish), window_settings, launch() builder chain")
   Component(update, "update", "Top-level reducer: window close/save, pane resize, Message::Command publish-and-execute, Inbound bus reductions, finish_frame tail + view-model rebuild")
-  Component(view, "view", "Three-band layout with the real panels mounted, under the overlay host (z-ordered floating windows)")
+  Component(view, "view", "Two-band / three-pane layout (top toolbar + middle pane_grid: left tree, center tabbed markdown, right agent dialog) under the overlay host; preserved toc_body stays unmounted")
   Component(sub, "subscription", "Inbound Subscription<Message> lanes: ConfigArrived, FileChanged, DirectoryChanged, AgentEvent, BackgroundEvent (pure bus_event_to_message mapper, Lagged(n) surfaced) + the winit window lane (close_requests, resize_events)")
   Component(msg, "message", "Top-level Message enum: one variant per logical interaction channel (Window, Layout, Command, Tree, Tab, Editor, Agent, Search, Logs, Theme, Render, Dialog, About, Batch, Tools, AgentDebug, Inbound, Boot)")
-  Component(layout, "layout", "Three-band pane-grid geometry: Configuration tree, MiddleBandPanes id discovery, resize -> PanelLayout clamping")
-  Component(panels, "panels", "Pure pane view functions: top toolbar, left tree/search, center tabs/document, bottom command band, right ToC rules; paints through hoarfrost button_widget / text_input / combo_box + tokens")
+  Component(layout, "layout", "Two-band / three-pane pane-grid geometry: Configuration tree, MiddleBandPanes id discovery, resize -> PanelLayout clamping")
+  Component(panels, "panels", "Pure pane view functions: top toolbar, left tree/search, center tabs/document, right ToC rules (unmounted in live view); paints through hoarfrost button_widget / text_input / combo_box + tokens")
   Component(render, "render", "Markdown viewing path: RenderEvent -> RenderBlock descriptors -> iced widgets (heading, inline, code, table, yaml)")
   Component(overlay, "overlay", "Context-menu + blocking-modal primitives: anchor clamping, scrim blocker, confirm/cancel pair; card sizing and frame now delegated to hoarfrost modal::ModalSizing / ModalFrame; modal resize grip + gesture lane shared with the movable shells")
   Component(menuui, "hamburger / context_menu / menu_surface", "Menu rendering through hoarfrost surface::menu (MenuCascade + row view) with geometry from geometry::anchor; solved card rects kept on state so the paint and the z-order registry agree")
   Component(movui, "movable_shell", "Movable card chrome driven by hoarfrost movable::MovableHost: title bar, resize handles, filter/footer bands, follow-scroll")
   Component(editor, "editor", "Inline Markdown editor modal: text_editor host, DEC-007 undo/redo history stack, pre-save GFM validation, front-matter-preserving save")
-  Component(agentui, "agent", "Mounted agent panel: header/status, streaming transcript through iced's built-in markdown widget, thinking-delimiter gate, hoarfrost controlled prompt field, send/queue/cancel + chat-model pick_list")
+  Component(agentui, "agent", "Always-visible right-pane agent dialog (mod.rs, panel_state.rs, transcript.rs, prompt_input.rs): header/status, streaming transcript, thinking-delimiter gate, context line + full-width controlled prompt input + Send/Queue/Stop controls")
   Component(windows, "logs / agent_debug / dialogs / about / batch_dialog / tools_dialog / search", "The floating-window view-models and pure rules behind each overlay card; logs and agent_debug ride MovableHost. attributions.rs sits beside them but is not a window — it renders the credits region the About card hosts")
   Component(persist, "persisted", "PersistedUiState save/restore through the injected UI-state storage handler")
   Component(tablew, "table_width (iced adapter)", "Available width -> FTWA solver inputs -> pinned iced column widths; heuristic text measurer")
@@ -238,10 +242,12 @@ C4Component
   Rel(app, sub, ".subscription(receivers)")
   Rel(update, msg, "reduces every channel")
   Rel(update, sub, "Inbound messages originate here")
-  Rel(view, panels, "mounts the bands")
+  Rel(view, panels, "mounts top toolbar + left/center panes")
+  Rel(view, agentui, "mounts right-pane agent dialog")
   Rel(view, overlay, "stacks the floating layers")
   Rel(view, render, "renders the open document")
   Rel(panels, msg, "emits Message::Command / panel channels")
+  Rel(agentui, msg, "emits Message::Command / Agent channels")
   Rel(panels, overlay, "context menus + modal cards")
   Rel(panels, layout, "pane geometry")
   Rel(render, tablew, "solved column widths")
@@ -251,6 +257,13 @@ C4Component
   Rel(panels, logo, "logo_mark")
   Rel(gate, view, "scans the ui_iced tree view composes")
 ```
+
+Within `agent/`, `agent/prompt_input.rs` owns the relocated command and context
+helpers (`compute_prompt_prefix`, `compute_file_context`, `format_models_list`,
+`parse_command_intent`, `submit_commands`, `stop_button_variant`,
+`stop_button_color`) and renders the context line (`prompt_prefix` +
+`file_context`), full-width controlled prompt input, and `Send`/`Queue`/`Stop`
+controls inside the right-pane agent dialog.
 
 Supporting UI types (framework-free, in `ui/`): `TreeNode{name,path,is_dir,children:BTreeMap}`,
 `ToCEntry{title,level,id}`, `PersistedUiState{schema_version,left/right_panel_width,window_x/y/width/height,font_size_scale,expanded_dirs}`.

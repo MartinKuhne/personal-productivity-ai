@@ -513,9 +513,8 @@ fn test_toc_auto_fit_respects_the_ui_016_cap() {
     );
 }
 
-/// Defect #14 — the production trigger: landing a `FileLoaded` result re-fits
-/// the right pane to the headings that document produced, without the caller
-/// having to ask for it.
+/// Landing a `FileLoaded` result populates the document and ToC without
+/// resizing the right (agent) pane.
 #[test]
 fn test_document_load_fits_the_right_panel_to_its_headings() {
     let (mut state, _storage) = fresh_state();
@@ -535,8 +534,8 @@ fn test_document_load_fits_the_right_panel_to_its_headings() {
 
     assert_eq!(
         state.app.layout().right_panel_width,
-        Some(RIGHT_PANEL_MIN_WIDTH),
-        "a one-heading document must shrink the pane to the floor it actually needs"
+        Some(400.0),
+        "loading a markdown document must leave the agent right-pane width unchanged"
     );
 }
 

@@ -1,17 +1,17 @@
 //! The iced `view` — the render path for the whole application window.
 //!
-//! Renders the three-band layout with the real panels mounted, plus the
-//! overlay host stacked above them. The window chrome (title, icon,
-//! persisted geometry, scale) is supplied by the builder chain in
-//! [`crate::ui_iced::app::launch`], not here.
+//! Renders the two-band / three-pane layout (top toolbar + middle pane grid:
+//! left directory tree | center tabbed markdown | right agent dialog) with
+//! the real panels mounted, plus the overlay host stacked above them. The
+//! window chrome (title, icon, persisted geometry, scale) is supplied by the
+//! builder chain in [`crate::ui_iced::app::launch`], not here.
 //!
 //! # Purity
 //!
 //! `view` reads [`AppState`] and builds widgets. It never publishes to a
 //! bus, never touches the filesystem and never mutates anything — every
 //! decision it makes (which overlays are mounted, what the document body
-//! is, whether the TOC pane shows) is already encoded in the state the
-//! reducer produced.
+//! is) is already encoded in the state the reducer produced.
 //!
 //! # Why the view-models come from `AppState`
 //!
@@ -44,7 +44,6 @@ use crate::ui_iced::editor::editor_modal;
 use crate::ui_iced::layout;
 use crate::ui_iced::message::{LayoutMessage, Message, MovableCard};
 use crate::ui_iced::overlay::modal_centered;
-use crate::ui_iced::panels::bottom::bottom_panel;
 use crate::ui_iced::panels::center::center_panel_rendered;
 use crate::ui_iced::panels::left::left_panel;
 use crate::ui_iced::panels::right::{
@@ -61,7 +60,7 @@ use iced::Length;
 use iced::Size;
 use iced::widget::{column, container, mouse_area, scrollable, stack, text};
 
-/// Vertical gap between the three bands, in logical pixels.
+/// Vertical gap between the layout bands, in logical pixels.
 const BAND_SPACING_PIXELS: f32 = 8.0;
 
 /// Floor for the document render width so a collapsed-viewport solve never
@@ -93,35 +92,30 @@ pub const TOC_SCROLLABLE_ID: &str = "toc_scroll";
 /// the rung's raw `18.0` asks iced for 13 × 18 = **234px per line**.
 pub const TOC_TEXT_RUNG: TypeRung = typography::UI_COMPACT;
 
-/// Renders the three-band layout plus the overlay host (`ViewFn`,
+/// Renders the two-band layout plus the overlay host (`ViewFn`,
 /// `iced-0.14.0/src/application.rs:628-638`).
 pub fn view(state: &AppState) -> iced::Element<'_, Message> {
     overlay_host(state)
 }
 
-/// The three bands with the real panels mounted.
+/// The two bands (top toolbar + middle 3-pane grid) with the real panels
+/// mounted.
 ///
-/// The right (TOC) pane is gated by the pure
-/// [`layout::should_show_panel`] rule — `has_toc && has_selected_file`
-/// ([RUST-051]).
+/// The middle grid unconditionally mounts the left directory tree, center
+/// tabbed markdown views, and right agent dialog. The preserved TOC builder
+/// ([`toc_body`]) stays in code but is intentionally not mounted here.
 fn base_bands(state: &AppState) -> iced::Element<'_, Message> {
-    let has_selected_file = state.app.selection().selected_file.is_some();
-    let has_toc = !state.app.orchestrator.tabs.toc.is_empty();
-
     let bands = column![
         container(top_bar(&state.models.top)).width(Length::Fill),
         container(layout::middle_band(
             &state.panes,
             || left_panel(&state.models.left),
             || center_body(state),
-            || toc_body(state),
-            has_toc,
-            has_selected_file,
+            || agent_panel(&state.models.agent),
             |event| Message::Layout(LayoutMessage::PaneResized(event)),
         ))
         .width(Length::Fill)
         .height(Length::Fill),
-        container(bottom_panel(&state.models.bottom)).width(Length::Fill),
     ]
     .spacing(BAND_SPACING_PIXELS);
 
@@ -133,16 +127,11 @@ fn base_bands(state: &AppState) -> iced::Element<'_, Message> {
         .into()
 }
 
-/// The center pane body, in routing order: agent session first, then the open
-/// document, then the empty state.
+/// The center pane body: always renders tabbed markdown views (open document
+/// or empty-state prompt).
 fn center_body(state: &AppState) -> iced::Element<'_, Message> {
-    if state.models.center.show_agent_session {
-        agent_panel(&state.models.agent)
-    } else if state.models.center.has_tabs() {
-        center_panel_rendered(&state.models.center, Some(document_body(state)))
-    } else {
-        center_panel_rendered(&state.models.center, None)
-    }
+    let document = state.models.center.has_tabs().then(|| document_body(state));
+    center_panel_rendered(&state.models.center, document)
 }
 
 /// The active document rendered through the markdown path
@@ -172,32 +161,28 @@ fn document_width(state: &AppState) -> f32 {
         .layout
         .left_panel_width
         .unwrap_or(LEFT_PANEL_DEFAULT_WIDTH);
-    let toc_visible = layout::should_show_panel(
-        !state.app.orchestrator.tabs.toc.is_empty(),
-        state.app.selection().selected_file.is_some(),
-    );
-    let right = if toc_visible {
-        state
-            .app
-            .layout
-            .right_panel_width
-            .unwrap_or(RIGHT_PANEL_DEFAULT_WIDTH)
-    } else {
-        0.0
-    };
+    let right = state
+        .app
+        .layout
+        .right_panel_width
+        .unwrap_or(RIGHT_PANEL_DEFAULT_WIDTH);
     (state.viewport.width - left - right).max(MIN_DOCUMENT_WIDTH_PIXELS)
 }
 
-/// The right (TOC) pane body: one button per heading, each publishing a
-/// [`UserCommand::ScrollToHeader`]. The per-level left pad comes from
-/// [`toc_indent_pixels`].
+/// The preserved Table-of-Contents pane body: one button per heading, each
+/// publishing a [`UserCommand::ScrollToHeader`]. The per-level left pad comes
+/// from [`toc_indent_pixels`].
+///
+/// Kept in code for the preserved TOC pane ([`crate::ui_iced::panels::right`]),
+/// and intentionally not mounted in [`view`] while the right pane hosts
+/// the agent dialog.
 ///
 /// The row's furniture — [`TOC_ROW_RIGHT_PAD_PIXELS`],
 /// [`TOC_ROW_VERTICAL_PAD_PIXELS`] and the button's own padding — is stated
 /// once, in [`crate::ui_iced::panels::right`], because
 /// [`auto_fit_width`](crate::ui_iced::panels::right::auto_fit_width) has to
 /// charge the pane for exactly what this function builds (defect #14).
-fn toc_body(state: &AppState) -> iced::Element<'_, Message> {
+pub fn toc_body(state: &AppState) -> iced::Element<'_, Message> {
     let rows: Vec<iced::Element<'_, Message>> = state
         .app
         .orchestrator

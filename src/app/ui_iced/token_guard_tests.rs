@@ -278,7 +278,7 @@ fn every_converted_size_constant_is_bound_to_a_token() {
 /// means a future edit cannot slide one back in under a new constant name.
 #[test]
 fn no_converted_size_reassembles_a_retired_number() {
-    // `18` -- DOCUMENT_TITLE_SIZE, AGENT_HEADER_SIZE and heading.rs's H3.
+    // `18` -- DOCUMENT_TITLE_SIZE and heading.rs's H3 (and retired AGENT_HEADER_SIZE).
     // `15` -- EMPTY_STATE_SIZE. `11` -- CODE_LANGUAGE_SIZE, under the floor.
     // `32` -- H1_SIZE, above the top of the scale. `10.5` -- the transcript's
     // code_size as iced derived it (base * 0.75), under the floor.
@@ -374,8 +374,6 @@ fn converted_runtime_sizes() -> Vec<(String, f32)> {
         ("center::TAB_CLOSE_GLYPH_SIZE", center::TAB_CLOSE_GLYPH_SIZE),
         // Center panel -- viewers.
         ("center::DOCUMENT_TITLE_SIZE", center::DOCUMENT_TITLE_SIZE),
-        ("center::AGENT_HEADER_SIZE", center::AGENT_HEADER_SIZE),
-        ("center::AGENT_BODY_SIZE", center::AGENT_BODY_SIZE),
         ("center::EMPTY_STATE_SIZE", center::EMPTY_STATE_SIZE),
         // Agent panel.
         ("agent::HEADER_TEXT_SIZE", agent::HEADER_TEXT_SIZE),
@@ -383,6 +381,22 @@ fn converted_runtime_sizes() -> Vec<(String, f32)> {
         (
             "prompt_input::CONTROL_TEXT_SIZE",
             prompt_input::CONTROL_TEXT_SIZE,
+        ),
+        (
+            "prompt_input::PROMPT_PREFIX_SIZE",
+            prompt_input::PROMPT_PREFIX_SIZE,
+        ),
+        (
+            "prompt_input::FILE_CONTEXT_BASE_SIZE",
+            prompt_input::FILE_CONTEXT_BASE_SIZE,
+        ),
+        (
+            "prompt_input::FILE_CONTEXT_MIN_SIZE",
+            prompt_input::FILE_CONTEXT_MIN_SIZE,
+        ),
+        (
+            "prompt_input::FILE_CONTEXT_FALLBACK_SIZE",
+            prompt_input::FILE_CONTEXT_FALLBACK_SIZE,
         ),
         (
             "transcript::TRANSCRIPT_TEXT_SIZE",
@@ -451,6 +465,10 @@ fn every_converted_spacing_constant_is_a_rung() {
         ("center::VIEWER_SPACING", center::VIEWER_SPACING),
         ("agent::PANEL_SPACING", agent::PANEL_SPACING),
         ("agent::PANEL_PADDING", agent::PANEL_PADDING),
+        (
+            "prompt_input::CONTEXT_SPACING",
+            prompt_input::CONTEXT_SPACING,
+        ),
         ("prompt_input::ROW_SPACING", prompt_input::ROW_SPACING),
         ("prompt_input::ROW_PADDING", prompt_input::ROW_PADDING),
         (

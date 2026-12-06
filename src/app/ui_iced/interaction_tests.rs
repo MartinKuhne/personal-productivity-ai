@@ -66,6 +66,7 @@
 use crate::bus::events::user_command::UserCommand;
 use crate::config::ContentLibrary;
 use crate::ui::strings;
+use crate::ui_iced::agent::prompt_input::PROMPT_INPUT_ID;
 use crate::ui_iced::app::AppState;
 use crate::ui_iced::batch_dialog::BatchMode;
 use crate::ui_iced::dialogs::{DialogKind, DialogState};
@@ -79,7 +80,6 @@ use crate::ui_iced::message::{
     AgentMessage, BatchDialogMessage, DialogMessage, EditorMessage, LayoutMessage, MenuMessage,
     Message, SearchMessage, TreeMessage,
 };
-use crate::ui_iced::panels::bottom::bottom_panel;
 use crate::ui_iced::panels::center::{center_panel, tab_select_command};
 use crate::ui_iced::panels::left::{
     SEARCH_CLEAR_FOCUS_ID, SEARCH_TRIGGER_FOCUS_ID, left_panel, row_icon,
@@ -901,23 +901,40 @@ fn test_editor_cancel_never_requests_a_save() {
     );
 }
 
+/// Finds and focuses the right-pane agent prompt input by its stable widget id.
+fn focus_prompt_input(ui: &mut Sim<'_>) -> iced::Rectangle {
+    use iced_test::selector::Candidate;
+
+    let id = iced::widget::Id::from(PROMPT_INPUT_ID);
+    let bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::TextInput {
+                id: Some(candidate_id),
+                bounds,
+                ..
+            } if *candidate_id == id => Some(bounds),
+            _ => None,
+        })
+        .expect("the right pane must mount its stable agent prompt input");
+    click_at(ui, bounds.center());
+    bounds
+}
+
 // ---------------------------------------------------------------------------
-// Bottom band — command input Enter submit
+// Right pane — agent prompt Enter submit
 // ---------------------------------------------------------------------------
-/// Enter in the command band submits the field's text as
+/// Enter in the right-pane agent prompt submits the field's text as
 /// `AgentMessage::Submit`. The controlled framework field routes Enter as
-/// `Committed`, so the tier-2 assertion is that the real field produces the
-/// submit message once the reducer has taken the typed text in.
+/// `Committed`, so the tier-2 assertion is that the real field inside the full
+/// `view(&state)` produces the submit message once the reducer has taken the
+/// typed text in.
 #[test]
-fn test_command_band_enter_submits_the_typed_prompt() {
+fn test_agent_prompt_enter_submits_the_typed_prompt() {
     let mut state = test_app_state();
 
-    // 1. type into the real band field — keystrokes stream as InputChanged.
-    let mut ui = sim(bottom_panel(&state.models.bottom));
-    assert!(
-        focus_first_text_input(&mut ui).is_some(),
-        "the command band must expose its command input as a focusable field"
-    );
+    // 1. type into the real prompt field in the full view — keystrokes stream as InputChanged.
+    let mut ui = sim(view(&state));
+    let _ = focus_prompt_input(&mut ui);
     let _ = ui.typewrite("/models");
     let typed = messages(ui);
     assert_emitted(
@@ -934,18 +951,18 @@ fn test_command_band_enter_submits_the_typed_prompt() {
         "typing alone must not submit, got {typed:?}"
     );
 
-    // 2. run the typed text through the real reducer, rebuild, press Enter.
+    // 2. run the typed text through the real reducer, rebuild, focus again, press Enter.
     for message in typed {
         let _ = update(&mut state, message);
     }
     state.rebuild_view_models();
     assert_eq!(
-        state.models.bottom.command_input.value, "/models",
+        state.models.agent.command_input.value, "/models",
         "the reducer must hold what the field reported"
     );
 
-    let mut ui = sim(bottom_panel(&state.models.bottom));
-    focus_first_text_input(&mut ui);
+    let mut ui = sim(view(&state));
+    let _ = focus_prompt_input(&mut ui);
     let _ = ui.tap_key(iced::keyboard::key::Named::Enter);
 
     assert_emitted(
@@ -1024,11 +1041,12 @@ fn test_batch_prompt_candidates_loaded_updates_live_dialog() {
 }
 
 // ---------------------------------------------------------------------------
-// Right pane — ToC row click
+// Preserved ToC pane — ToC row click
 // ---------------------------------------------------------------------------
 
 /// Clicking a ToC row publishes `UserCommand::ScrollToHeader` for that
-/// heading, driven through the command wiring in `view::toc_body`.
+/// heading, driven through `view::toc_body`, while the live `view(&state)`
+/// mounts the agent dialog in the right pane rather than ToC entries.
 #[test]
 fn test_toc_row_click_publishes_scroll_to_header() {
     use crate::markdown::ToCEntry;
@@ -1042,7 +1060,14 @@ fn test_toc_row_click_publishes_scroll_to_header() {
     ];
     state.rebuild_view_models();
 
-    let mut ui = sim(view(&state));
+    let mut live_ui = sim(view(&state));
+    assert!(
+        live_ui.find("Nitty Gritty").is_err(),
+        "the live view must not render ToC headings in the right pane"
+    );
+    drop(live_ui);
+
+    let mut ui = sim(crate::ui_iced::view::toc_body(&state));
     let _ = ui.click("Nitty Gritty");
 
     assert_emitted(

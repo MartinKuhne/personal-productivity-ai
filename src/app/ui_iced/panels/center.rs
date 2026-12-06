@@ -1,5 +1,5 @@
 //! Center panel — the document tab strip and the viewer area
-//! (UI-026..UI-034, UI-048, UI-049).
+//! (UI-026..UI-034, UI-049).
 //!
 //! Like [`top`](super::top) and [`left`](super::left), the panel is a
 //! **pure view**: it renders a [`CenterPanelViewModel`] snapshot into an
@@ -17,9 +17,10 @@
 //! └──────────────────────────────────────────┘
 //! ```
 //!
-//! The strip is **always allocated**, including when no tab is open (it is
-//! then an empty band) and including when the agent session owns the pane —
-//! the band's shape never changes across those transitions.
+//! The center pane always renders the tabbed markdown views — the strip is
+//! **always allocated**, including when no tab is open (it is then an empty
+//! band) — while the agent dialog lives in its own dedicated right pane
+//! ([`crate::ui_iced::agent`]).
 //!
 //! # Tab interactions → messages
 //!
@@ -72,26 +73,12 @@
 //! declares its [`ContextGroup`] and the framework menu engine emits a real
 //! `1px border.subtle` divider at every group boundary (§4.9.1).
 //!
-//! # UI-048 — the thinking delimiter
-//!
-//! The `🤔…🤔` extraction is NOT a center-panel concern: it lives in
-//! `AgentTranscript::apply_event` / `split_thinking_and_content`
-//! (`src/app/ui/agent/transcript.rs`) and in the agent's response formatter
-//! (AGENT-022). What the center panel owns is the *gate* — show the
-//! "Thinking Process" block only when the buffer is non-empty — expressed
-//! here as the pure [`thinking_section_visible`]. The collapsible disclosure
-//! and the response markdown belong to the agent-session render path; this
-//! module renders the band's header, status and thinking text and stops
-//! there.
-//!
 //! # Deferred elsewhere
 //!
 //! * **Document rendering.** The viewer area renders the active tab's title
 //!   only. The YAML front-matter table, the search-aware markdown renderer,
 //!   the FTWA table strategy and the task-checkbox toggles all belong to
 //!   that render path.
-//! * **Agent session body.** Header, close intent and the UI-048 gate are
-//!   here; the streaming response view is not.
 //! * **Unsaved-changes marker and dirty-close guard (UI-027/UI-029, §4.4.1 slot
 //!   2, `UIF-TAB-003`).** Not implementable under this app's editing model, and
 //!   removed rather than left as a placeholder. Nothing in the crate can mark a
@@ -109,12 +96,11 @@
 //!
 //! # Framework-free `UserCommand` constructors
 //!
-//! This module owns four framework-free `UserCommand` constructors
-//! ([`clear_agent_session_command`], [`apply_tab_close_click`],
-//! [`apply_tab_close_others_click`], [`apply_tab_close_all_click`]). Every
-//! one is a pure `usize`/`() → UserCommand` constructor with **no framework
-//! type** in its signature or body, so the view and the reducer call exactly
-//! the same code.
+//! This module owns three framework-free `UserCommand` constructors
+//! ([`apply_tab_close_click`], [`apply_tab_close_others_click`],
+//! [`apply_tab_close_all_click`]). Every one is a pure `usize`/`() → UserCommand`
+//! constructor with **no framework type** in its signature or body, so the view
+//! and the reducer call exactly the same code.
 //!
 //! There is no task-toggle constructor here: the render path does not yet
 //! emit task-checkbox intents (see the `message` module's UI-048 note).
@@ -123,9 +109,9 @@
 //!
 //! Every size and gap in this module is bound to a `hoarfrost` token; the doc
 //! comment on each constant records the movement from the literal it replaced.
-//! Three of them were **off the type scale entirely** and had no legal source:
-//! `DOCUMENT_TITLE_SIZE` and `AGENT_HEADER_SIZE` (both `18`, now
-//! `type.title_sm` 16) and `EMPTY_STATE_SIZE` (`15`, now `type.body` 14).
+//! Two of them were **off the type scale entirely** and had no legal source:
+//! `DOCUMENT_TITLE_SIZE` (`18`, now `type.title_sm` 16) and
+//! `EMPTY_STATE_SIZE` (`15`, now `type.body` 14).
 //!
 //! The **tab-strip height is now explicit**. It used to be emergent from
 //! `TAB_TEXT_SIZE + TAB_PADDING_Y + STRIP_PADDING`, which landed near 25 pt;
@@ -209,17 +195,6 @@ use super::top::phosphor_font;
 // pure `usize`/`()`→[`UserCommand`] constructor with no framework type in
 // its signature or body, so the view and the reducer call exactly the same
 // code.
-
-/// Purpose: Creates a `UserCommand` to clear all agent-related session state.
-/// Inputs: None
-/// Outputs: `UserCommand::ClearAgentSession`
-/// Purity: Pure (returns command, no state mutation).
-/// Preconditions: None.
-/// Postconditions: Returns command that, when executed, hides agent results, clears history and text buffers, and cancels any running agent.
-#[must_use]
-pub fn clear_agent_session_command() -> UserCommand {
-    UserCommand::ClearAgentSession
-}
 
 /// Purpose: Applies the side effect of clicking the tab close `×`
 /// button in the center panel.
@@ -425,11 +400,8 @@ pub const TAB_HEIGHT: f32 = STRIP_HEIGHT - STRIP_PADDING - STRIP_PADDING;
 /// longer matches it.
 pub const BODY_RUNG: TypeRung = typography::BODY;
 
-/// The rung the center panel's header lines sit on — `type.title_sm`
+/// The rung the center panel's document-title header sits on — `type.title_sm`
 /// (`UIF-TOK-004`).
-///
-/// Both the document-title placeholder and the agent-session band's header
-/// are panel headers, so they share one rung and one line box.
 pub const HEADER_RUNG: TypeRung = typography::TITLE_SM;
 
 /// Logical point size of the document title in the viewer area —
@@ -444,21 +416,6 @@ pub const HEADER_RUNG: TypeRung = typography::TITLE_SM;
 /// section titles and "side sheet / empty-state headlines", which is what
 /// this placeholder is.
 pub const DOCUMENT_TITLE_SIZE: f32 = HEADER_RUNG.size;
-
-/// Logical point size of the agent-session header — `type.title_sm`
-/// (`UIF-TOK-004`).
-///
-/// **Movement: 18 → 16 (−2).** The same off-scale `18` as the document
-/// title, reached from a different direction and fixed the same way. §2.4
-/// assigns `type.title_sm` to "movable overlay headers" and panel section
-/// titles; the agent band is a panel header, so it takes that rung. `TITLE_MD`
-/// would put a *document-H2* size on a chrome band whose controls are 28 pt
-/// tall.
-pub const AGENT_HEADER_SIZE: f32 = HEADER_RUNG.size;
-
-/// Logical point size of the agent status and thinking text — `type.body`
-/// (`UIF-TOK-004`). Value unchanged at `14`.
-pub const AGENT_BODY_SIZE: f32 = BODY_RUNG.size;
 
 /// Logical point size of the empty-state prompt — `type.body`
 /// (`UIF-TOK-004`).
@@ -496,13 +453,6 @@ pub const VIEWER_SPACING: f32 = space::SM;
 /// re-keyed on every rebuild and loses its scroll position. Named once so
 /// the view and the reducer cannot drift (§5 id-stability rule, [RUST-021]).
 pub const DOCUMENT_VIEWER_SCROLLABLE_ID: &str = "document_viewer_scroll";
-
-/// Stable focus id of the agent-session close button in the tab strip.
-///
-/// Named once in the module that owns the widget so the view and anything
-/// addressing the button later cannot drift (§5 id-stability rule,
-/// [RUST-021]).
-pub const AGENT_SESSION_CLOSE_BUTTON_ID: &str = "agent_session_close";
 
 /// Stable iced widget id of the tab-strip **band** container.
 ///
@@ -652,29 +602,6 @@ pub fn tab_context_menu_open_message(index: usize) -> Message {
 #[must_use]
 pub fn tab_context_menu_close_message() -> Message {
     Message::Tab(TabMessage::ContextMenuClosed)
-}
-
-/// The message the agent-session band's Close button produces: the
-/// `ClearAgentSession` intent that hides the session and clears its state.
-///
-/// Purity: pure.
-#[must_use]
-pub fn agent_session_close_message() -> Message {
-    Message::Command(clear_agent_session_command())
-}
-
-/// UI-048 gate: whether the "Thinking Process" block has anything to show.
-///
-/// The `🤔…🤔` delimiter itself is already resolved upstream by
-/// `AgentTranscript::apply_event` / `split_thinking_and_content`
-/// (`src/app/ui/agent/transcript.rs`) and the agent's response formatter
-/// (AGENT-022); the panel only decides whether the extracted buffer is
-/// non-empty.
-///
-/// Purity: pure function of `thinking`.
-#[must_use]
-pub fn thinking_section_visible(thinking: &str) -> bool {
-    !thinking.is_empty()
 }
 
 /// Colour of a tab's `2px` top accent indicator, or `None` when it paints
@@ -1100,18 +1027,6 @@ pub struct CenterPanelViewModel {
     /// Kept alongside the per-tab `active` flag because the reducer wants
     /// the index; both come from the same [`active_tab_index`] call.
     pub active_tab: Option<usize>,
-    /// Whether the agent session owns the center pane
-    /// (`agent_panel_state.show_results`).
-    pub show_agent_session: bool,
-    /// The agent's status line text (`agent().state().status`).
-    pub agent_status: String,
-    /// Whether the agent is currently running. iced 0.14 has no spinner
-    /// widget, so the running state is carried through the status text
-    /// (see [`super::top`]).
-    pub agent_running: bool,
-    /// The extracted agent thinking buffer (UI-048), gated by
-    /// [`thinking_section_visible`].
-    pub thinking: String,
     /// Whether the active document is PDF-backed — the viewer paints the
     /// `pdf_surface` token behind it.
     pub active_pdf_backed: bool,
@@ -1158,10 +1073,6 @@ impl CenterPanelViewModel {
         Self {
             tabs,
             active_tab,
-            show_agent_session: app.orchestrator.agent_panel_state.show_results,
-            agent_status: app.agent().state().status.clone(),
-            agent_running: app.agent().state().running,
-            thinking: app.orchestrator.agent_transcript.thinking.clone(),
             active_pdf_backed: selected
                 .as_deref()
                 .is_some_and(|path| app.pdf_backing_tracker().is_pdf_backed(path)),
@@ -1191,12 +1102,6 @@ impl CenterPanelViewModel {
             None => Vec::new(),
         }
     }
-
-    /// Whether the UI-048 thinking block renders for this snapshot.
-    #[must_use]
-    pub fn show_thinking(&self) -> bool {
-        thinking_section_visible(&self.thinking)
-    }
 }
 
 /// Renders the center panel from a view-model snapshot.
@@ -1206,7 +1111,6 @@ impl CenterPanelViewModel {
 /// * tab middle-click / `×` → [`Message::Command`] `CloseTab(index)`
 /// * tab right-click → [`Message::Tab`] `ContextMenuOpened { index }`
 /// * pointer motion → [`Message::Layout`] `CursorMoved` (the menu anchor)
-/// * agent-session Close → [`Message::Command`] `ClearAgentSession`
 ///
 /// The tab strip is always allocated; the viewer area below it is always
 /// allocated too, showing the empty-state prompt when no document is active.
@@ -1229,16 +1133,12 @@ pub fn center_panel_rendered<'a>(
     view_model: &'a CenterPanelViewModel,
     document: Option<iced::Element<'static, Message>>,
 ) -> Element<'a, Message> {
-    let body: Element<'a, Message> = if view_model.show_agent_session {
-        agent_session_area(view_model)
-    } else {
-        Column::with_children(vec![
-            tab_strip(view_model),
-            viewer_area(view_model, document),
-        ])
-        .height(Length::Fill)
-        .into()
-    };
+    let body: Element<'a, Message> = Column::with_children(vec![
+        tab_strip(view_model),
+        viewer_area(view_model, document),
+    ])
+    .height(Length::Fill)
+    .into();
 
     container(body)
         .width(Length::Fill)
@@ -1475,86 +1375,4 @@ fn document_preview<'a>(tab: &'a TabEntry) -> Element<'a, Message> {
     ])
     .spacing(VIEWER_SPACING)
     .into()
-}
-
-/// The agent-session band that replaces the document view while
-/// `show_results` is on.
-///
-/// Carries the header, the close intent and the UI-048 thinking block. The
-/// streaming response markdown and the collapsible disclosure belong to the
-/// agent-session render path.
-fn agent_session_area(view_model: &CenterPanelViewModel) -> Element<'_, Message> {
-    let palette = Palette::fastmd_dark();
-
-    let header = Row::with_children(vec![
-        text(strings::AGENT_SESSION_HEADER)
-            .size(AGENT_HEADER_SIZE)
-            .line_height(HEADER_RUNG.iced_line_height())
-            .font(iced::Font {
-                weight: HEADER_RUNG.weight.iced(),
-                ..iced::Font::with_name("Fira Sans")
-            })
-            .color(palette.accent_text)
-            .into(),
-        container(
-            Button::new(
-                ButtonVariant::Ghost,
-                text(strings::AGENT_SESSION_CLOSE_BUTTON)
-                    .size(TAB_TEXT_SIZE)
-                    .line_height(TAB_RUNG.iced_line_height()),
-                agent_session_close_message(),
-                AGENT_SESSION_CLOSE_BUTTON_ID,
-            )
-            .palette(Palette::pro())
-            .with_tooltip(strings::AGENT_SESSION_CLOSE_BUTTON),
-        )
-        .width(Length::Fill)
-        .align_right(Length::Shrink)
-        .into(),
-    ])
-    .align_y(Alignment::Center);
-
-    let status = text(format!(
-        "{}{}",
-        strings::AGENT_STATUS_PREFIX,
-        view_model.agent_status
-    ))
-    .size(AGENT_BODY_SIZE)
-    .line_height(BODY_RUNG.iced_line_height())
-    .color(palette.text_strong);
-
-    let thinking: Element<'_, Message> = if view_model.show_thinking() {
-        Column::with_children(vec![
-            text(strings::AGENT_THINKING_PROCESS)
-                .size(AGENT_BODY_SIZE)
-                .line_height(BODY_RUNG.iced_line_height())
-                .color(palette.text_strong)
-                .into(),
-            text(&view_model.thinking)
-                .size(AGENT_BODY_SIZE)
-                .line_height(BODY_RUNG.iced_line_height())
-                .font(italic_font())
-                .color(palette.text_muted)
-                .into(),
-        ])
-        .spacing(VIEWER_SPACING)
-        .into()
-    } else {
-        Column::<Message>::new().into()
-    };
-
-    Column::with_children(vec![header.into(), status.into(), thinking])
-        .spacing(VIEWER_SPACING)
-        .padding(VIEWER_PADDING)
-        .into()
-}
-
-/// Italic variant of the default UI font — iced's `Text` has no `.italic()`
-/// helper, so the style rides on the [`Font`] struct (the same trick as
-/// [`super::top::indexing_status_font`]).
-fn italic_font() -> iced::Font {
-    iced::Font {
-        style: iced::font::Style::Italic,
-        ..iced::Font::DEFAULT
-    }
 }

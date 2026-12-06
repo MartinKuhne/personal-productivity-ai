@@ -53,8 +53,6 @@ fn laid_out_middle_band(panes: &pane_grid::State<PaneKind>, width: f32) -> Sim<'
         || labelled(LEFT_BODY_ID, "L"),
         || labelled(CENTER_BODY_ID, "C"),
         || labelled(RIGHT_BODY_ID, "R"),
-        true,
-        true,
         |_| {
             Message::Layout(LayoutMessage::CursorMoved {
                 point: iced::Point::ORIGIN,
@@ -711,7 +709,7 @@ fn followup_the_middle_band_renders_canvas_with_gutter_seams_only() {
     let probe = dir.path().join("middle-band");
 
     let empty = || pane_fill_body();
-    let actual = middle_band(&panes, empty, empty, empty, true, true, |_| {
+    let actual = middle_band(&panes, empty, empty, empty, |_| {
         Message::Layout(LayoutMessage::CursorMoved {
             point: iced::Point::ORIGIN,
         })
@@ -1144,13 +1142,15 @@ fn load_document(state: &mut AppState, markdown: &str) {
 }
 
 /// Defect #14 — a ToC whose longest entry is `Intro` must not be handed more
-/// width than the entry needs. The floor it lands on is the UI-016 right-panel
-/// minimum, which is the smallest width the pane is allowed to have at all.
+/// width than the entry needs when [`LayoutMessage::TocAutoFit`] runs. The
+/// floor it lands on is the UI-016 right-panel minimum, which is the smallest
+/// width the pane is allowed to have at all.
 #[test]
 fn a_short_toc_is_not_given_more_width_than_it_needs() {
     for viewport in [800.0f32, 1200.0, 2000.0] {
         let mut state = booted_at(viewport);
         load_document(&mut state, SHORT_TOC_DOC);
+        let _ = update(&mut state, Message::Layout(LayoutMessage::TocAutoFit));
 
         let widths = laid_out_grid_widths(&state.panes, viewport);
         assert!(
@@ -1176,14 +1176,15 @@ fn needed_toc_width(entries: &[crate::markdown::ToCEntry]) -> f32 {
 }
 
 /// Defect #14 — the fit must not just be *narrower*, a long heading still has
-/// to fit inside the pane it is given. Measured at two viewports against the
-/// row's own required width, computed with the same real metrics the solver
-/// uses.
+/// to fit inside the pane it is given when [`LayoutMessage::TocAutoFit`] runs.
+/// Measured at two viewports against the row's own required width, computed
+/// with the same real metrics the solver uses.
 #[test]
 fn a_long_heading_still_fits_inside_the_pane() {
     for viewport in [1200.0f32, 2000.0] {
         let mut state = booted_at(viewport);
         load_document(&mut state, LONG_TOC_DOC);
+        let _ = update(&mut state, Message::Layout(LayoutMessage::TocAutoFit));
 
         let entries = &state.app.orchestrator.tabs.toc;
         assert!(
@@ -1218,6 +1219,7 @@ fn a_heading_beyond_the_ui_016_cap_is_clamped_not_overflowed() {
     for viewport in [1200.0f32, 2000.0] {
         let mut state = booted_at(viewport);
         load_document(&mut state, OVERLONG_TOC_DOC);
+        let _ = update(&mut state, Message::Layout(LayoutMessage::TocAutoFit));
 
         let needed = needed_toc_width(&state.app.orchestrator.tabs.toc);
         let cap = viewport * RIGHT_PANEL_MAX_WIDTH_FRACTION;
@@ -1242,21 +1244,61 @@ fn a_heading_beyond_the_ui_016_cap_is_clamped_not_overflowed() {
     }
 }
 
-/// Defect #14 — the fit is per document: loading a short-heading document
-/// after a long one shrinks the pane again instead of leaving the widest
-/// width latched for the session.
+/// Defect #14 — the fit is per document when [`LayoutMessage::TocAutoFit`] runs:
+/// fitting a short-heading document after a long one shrinks the pane again
+/// instead of leaving the widest width latched for the session.
 #[test]
 fn the_fit_follows_the_document_being_loaded() {
     let mut state = booted_at(1200.0);
     load_document(&mut state, OVERLONG_TOC_DOC);
+    let _ = update(&mut state, Message::Layout(LayoutMessage::TocAutoFit));
     let wide = laid_out_grid_widths(&state.panes, 1200.0)[2];
 
     load_document(&mut state, SHORT_TOC_DOC);
+    let _ = update(&mut state, Message::Layout(LayoutMessage::TocAutoFit));
     let narrow = laid_out_grid_widths(&state.panes, 1200.0)[2];
 
     assert!(
         narrow < wide,
         "the pane must re-fit per document, not latch the widest heading \
          (long {wide:.1}px, short {narrow:.1}px)"
+    );
+}
+
+/// Regression: `ProcessEvent::FileLoaded` alone must NOT modify
+/// `right_panel_width` or resize the right (agent) pane.
+#[test]
+fn file_loaded_alone_does_not_resize_the_right_agent_pane() {
+    let viewport = 1200.0;
+    let mut state = booted_at(viewport);
+    let initial_right_width = state.app.layout().right_panel_width;
+    let initial_grid_right = laid_out_grid_widths(&state.panes, viewport)[2];
+
+    load_document(&mut state, SHORT_TOC_DOC);
+    assert_eq!(
+        state.app.layout().right_panel_width,
+        initial_right_width,
+        "FileLoaded must leave unremembered right_panel_width untouched"
+    );
+    assert_eq!(
+        laid_out_grid_widths(&state.panes, viewport)[2],
+        initial_grid_right,
+        "FileLoaded must not resize the right (agent) pane in the grid"
+    );
+
+    state.app.layout.set_right_width(Some(320.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, viewport);
+    let remembered_grid_right = laid_out_grid_widths(&state.panes, viewport)[2];
+
+    load_document(&mut state, OVERLONG_TOC_DOC);
+    assert_eq!(
+        state.app.layout().right_panel_width,
+        Some(320.0),
+        "FileLoaded must leave remembered right_panel_width untouched"
+    );
+    assert_eq!(
+        laid_out_grid_widths(&state.panes, viewport)[2],
+        remembered_grid_right,
+        "FileLoaded must not move the remembered right (agent) pane width"
     );
 }

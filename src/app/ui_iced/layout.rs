@@ -1,10 +1,9 @@
-//! Iced pane-grid layout of the FASTMD three-band geometry (UI-001).
+//! Iced pane-grid layout of the FastMD two-band / three-pane geometry (UI-001).
 //!
-//! The view is a vertical `column![]` of three full-width bands:
-//! the top band stub, the middle band, and the bottom band stub. The
-//! middle band is an `iced::widget::pane_grid` split horizontally into the
-//! left (file tree stub), center (content pane) and right (table-of-contents
-//! stub) panes:
+//! The view is a vertical `column![]` of two full-width bands:
+//! the top toolbar and the middle band. The middle band is an
+//! `iced::widget::pane_grid` split horizontally into the left (directory tree),
+//! center (tabbed markdown viewer) and right (agent dialog) panes:
 //!
 //! - the split arrangement is expressed as a [`Configuration`] tree with
 //!   [`pane_grid::Axis::Vertical`] walls (left/right — `iced_widget-0.14.2/src/
@@ -12,10 +11,11 @@
 //!   `Internal::from_configuration` (`iced_widget-0.14.2/src/pane_grid/
 //!   state.rs:365-408`) are derived from the built [`pane_grid::State`]
 //!   rather than hardcoded, and the shape contract is pinned by tests;
-//! - the right pane is gated by [`should_show_panel`] — the pure ToC rule,
-//!   owned by [`crate::ui_iced::panels::right`] and re-exported here so the
-//!   public path stays stable ([RUST-051]: one iced-side home for
-//!   the gate);
+//! - [`should_show_panel`] — the pure ToC visibility rule owned by
+//!   [`crate::ui_iced::panels::right`] — remains re-exported here so the
+//!   preserved ToC code stays intact and its public path remains stable
+//!   ([RUST-051]); the right pane itself is unconditionally mounted to host
+//!   the agent dialog;
 //! - pane-grid resize drag events ([`pane_grid::ResizeEvent`] fields
 //!   `split`/`ratio` — `iced_widget-0.14.2/src/pane_grid.rs:1226-1237`, fed
 //!   through `PaneGrid::on_resize(leeway, f)` — `pane_grid.rs:267-275`)
@@ -133,21 +133,16 @@ pub fn pane_canvas_fill() -> iced::Color {
 /// [`crate::ui_iced::panels::top::BAR_HEIGHT_POINTS`]).
 ///
 /// **These stubs are dev scaffolding and nothing mounts them.**
-/// [`top_band`] and [`bottom_band`] are `pub` but have no caller anywhere
-/// in the crate — the live view builds the real navbar and command band.
-/// They are kept on the token rather than at the old literal so no
-/// off-scale `28` survives in the tree, but note that one fixed height
-/// cannot represent both real bands: §4.1.1 makes the top band 36px and
-/// the bottom band `Shrink 44px..120px`. Removing the stubs outright is
-/// the cleaner end state and is left as a stated follow-on rather than
-/// folded into a token-alignment increment.
+/// [`top_band`] is `pub` but has no caller anywhere in the crate — the live
+/// view builds the real navbar. Kept on the token rather than at the old
+/// literal so no off-scale `28` survives in the tree.
 pub const STUB_BAND_HEIGHT_POINTS: f32 = hoarfrost::token::size::CONTROL_LG;
 
 /// Text rendered inside every stub region: a dev-scaffolding label, not
 /// user-facing copy — kept in exactly one place per [RUST-021].
 pub const STUB_TEXT: &str = "stub";
 
-/// Text rendered inside the right (TOC) pane when
+/// Text rendered inside the right (TOC) pane stub when
 /// [`should_show_panel`] passes; see [`STUB_TEXT`].
 pub const TOC_STUB_TEXT: &str = "toc";
 
@@ -161,15 +156,15 @@ pub use crate::ui_iced::panels::right::should_show_panel;
 /// Contents of each middle-band pane — [RUST-011]: pub item.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PaneKind {
-    /// The left (file tree) pane.
+    /// The left (directory tree) pane.
     Left,
-    /// The central content pane.
+    /// The central (tabbed markdown viewer) pane.
     Center,
-    /// The right (table-of-contents) pane.
+    /// The right (agent-dialog) pane.
     Right,
 }
 
-/// The `Pane`/`Split` identifiers of the three-band middle area.
+/// The `Pane`/`Split` identifiers of the three-pane middle area.
 ///
 /// Ids are discovered from the built [`pane_grid::State`] because the
 /// wrapper ints of `pane_grid::{Pane, Split}` are `pub(super)` and cannot be
@@ -182,11 +177,11 @@ pub enum PaneKind {
 /// [RUST-011]: pub item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MiddleBandPanes {
-    /// The left (file tree) pane id.
+    /// The left (directory tree) pane id.
     pub left: Pane,
-    /// The center content pane id.
+    /// The center (tabbed markdown) pane id.
     pub center: Pane,
-    /// The right (TOC) pane id.
+    /// The right (agent-dialog) pane id.
     pub right: Pane,
     /// The split line between the left pane and the center group — resizing
     /// it moves the LEFT panel border ([UI-016]).
@@ -537,14 +532,12 @@ pub fn clamped_width(desired: f32, min: f32, max: f32) -> f32 {
 }
 
 /// Builds the middle band area: a [`pane_grid::PaneGrid`] over the
-/// middle-band pane state whose three pane bodies are supplied by the caller.
+/// middle-band pane state whose three pane bodies (left directory tree,
+/// center tabbed markdown, right agent dialog) are supplied by the caller.
 ///
 /// Each body is a builder closure rather than a single `Element` because the
 /// pane-grid view callback runs once per pane per frame and `Element` is not
-/// `Clone`. The right (TOC) body is only mounted when
-/// [`should_show_panel`] passes; the gate is evaluated here so the rule
-/// stays in the one place the iced layer defines it
-/// ([`crate::ui_iced::panels::right::should_show_panel`]).
+/// `Clone`. All three panes are unconditionally mounted.
 ///
 /// `on_resize` maps a [`pane_grid::ResizeEvent`] into the caller's message
 /// type (`on_resize` contract verified at
@@ -568,14 +561,11 @@ pub fn middle_band<'a, Message: 'a>(
     left: impl Fn() -> iced::Element<'a, Message> + 'a,
     center: impl Fn() -> iced::Element<'a, Message> + 'a,
     right: impl Fn() -> iced::Element<'a, Message> + 'a,
-    has_toc: bool,
-    has_selected_file: bool,
     on_resize: impl Fn(pane_grid::ResizeEvent) -> Message + 'a,
 ) -> iced::Element<'a, Message> {
-    let toc_visible = should_show_panel(has_toc, has_selected_file);
     let grid: iced::Element<'a, Message> =
         pane_grid::PaneGrid::new(panes, move |_pane, kind, _is_maximized| {
-            pane_grid::Content::new(pane_body(kind, left(), center(), right(), toc_visible))
+            pane_grid::Content::new(pane_body(kind, left(), center(), right()))
         })
         .spacing(PANE_SPACING_PIXELS)
         .on_resize(RESIZE_LEEWAY_PIXELS, on_resize)
@@ -622,36 +612,17 @@ pub fn pane_canvas_style(_theme: &iced::Theme) -> ContainerStyle {
     }
 }
 
-/// Renders the body of one middle-band pane. Both branches of the TOC gate
-/// allocate a container (conditional-shape rule — the pane stays owned by
-/// the pane grid either way).
+/// Renders the body of one middle-band pane.
 fn pane_body<'a, Message: 'a>(
     kind: &PaneKind,
     left: iced::Element<'a, Message>,
     center: iced::Element<'a, Message>,
     right: iced::Element<'a, Message>,
-    toc_visible: bool,
 ) -> iced::Element<'a, Message> {
-    use iced::widget::{container, space};
-
     match kind {
         PaneKind::Left => fill_pane(left),
         PaneKind::Center => fill_pane(center),
-        PaneKind::Right => {
-            if toc_visible {
-                fill_pane(right)
-            } else {
-                // Opaque for the same reason `fill_pane` is: with the TOC hidden
-                // this area still sits over the gutter backing, and an unpainted
-                // container here would show the divider colour instead of the
-                // canvas.
-                container(space::vertical())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(pane_canvas_style)
-                    .into()
-            }
-        }
+        PaneKind::Right => fill_pane(right),
     }
 }
 
@@ -671,11 +642,6 @@ fn fill_pane<'a, Message: 'a>(body: iced::Element<'a, Message>) -> iced::Element
 
 /// Builds the top band stub: a full-width `row![]` bar of fixed height.
 pub fn top_band<'a, Message: 'a>() -> iced::Element<'a, Message> {
-    band_bar()
-}
-
-/// Builds the bottom band stub: a full-width `row![]` bar of fixed height.
-pub fn bottom_band<'a, Message: 'a>() -> iced::Element<'a, Message> {
     band_bar()
 }
 

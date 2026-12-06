@@ -49,11 +49,9 @@ use crate::ui_iced::token_lint_gate::{
 /// comment plus a test declaration. Its tests moved to `markdown/document.rs`,
 /// the module that owns `parse_front_matter`. It declared no colour, so neither
 /// bound moves with it either.
-/// 159 after `ui_iced/agent/test_support.rs` was added: a `#[cfg(test)]`
-/// fixture module holding the `base_vm` view model that three agent sidecars
-/// defined identically. It declares no colour and no visual scalar, so neither
-/// bound moves with it.
-const PIN_APP_FILES_SCANNED: usize = 159;
+/// 158 after Phase 2 of the three-pane layout refactor removed
+/// `ui_iced/panels/bottom.rs`.
+const PIN_APP_FILES_SCANNED: usize = 158;
 /// Files treated as the app's colour-definition layer.
 const PIN_APP_RULE_A_FILES: usize = 1;
 /// Files under the app's visual scope, i.e. everything in `ui_iced/`.
@@ -62,10 +60,9 @@ const PIN_APP_RULE_A_FILES: usize = 1;
 /// the scope. The count is files-in-scope, not files-with-findings: the
 /// new module contributes a scanned file and no violation. 46 after
 /// `ui_iced/glyph_resolution.rs` landed in the same scope, again with no
-/// violation. 47 after `ui_iced/agent/test_support.rs`, the `#[cfg(test)]`
-/// fixture module that holds the `base_vm` view model three agent sidecars
-/// defined identically — no colour, no visual scalar, no violation.
-const PIN_APP_RULE_B_FILES: usize = 47;
+/// violation. 46 after Phase 2 of the three-pane layout refactor removed
+/// `ui_iced/panels/bottom.rs`.
+const PIN_APP_RULE_B_FILES: usize = 46;
 /// Colour constructors found inside `ui/theme.rs`.
 ///
 /// The anti-vacuity half of Rule A: without this, "zero colour literals
@@ -146,7 +143,16 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// `ABOUT_CREDITS_FOOTER_BAND_HEIGHT`, because the furniture they measure is
 /// now the About card's. Two out, two in, both literal-free — the census is
 /// unchanged by design, not by omission.
-const PIN_APP_TOKEN_BOUND: usize = 97;
+/// 93 after the three-pane layout refactor removed `panels/bottom.rs`
+/// (6 visual-marker scalars: `PROMPT_TEXT_SIZE`, `STOP_BUTTON_TEXT_SIZE`,
+/// `BAND_PADDING`, `FILE_CONTEXT_BASE_SIZE`, `FILE_CONTEXT_MIN_SIZE`,
+/// `FILE_CONTEXT_FALLBACK_SIZE`; `BAND_SPACING` and `CONTEXT_SPACING` carry no
+/// `VISUAL_NAME_MARKERS` token), removed `AGENT_HEADER_SIZE` and
+/// `AGENT_BODY_SIZE` from `panels/center.rs` (2 visual scalars), and added 4
+/// visual-marker scalars to `agent/prompt_input.rs` (`PROMPT_PREFIX_SIZE`,
+/// `FILE_CONTEXT_BASE_SIZE`, `FILE_CONTEXT_MIN_SIZE`,
+/// `FILE_CONTEXT_FALLBACK_SIZE`; `CONTEXT_SPACING` carries no marker).
+const PIN_APP_TOKEN_BOUND: usize = 93;
 /// App visual scalars covered by the app's own geometry registry.
 const PIN_APP_SURFACE_BOUND: usize = 3;
 /// Exceptions the app currently takes.

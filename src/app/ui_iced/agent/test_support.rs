@@ -26,5 +26,7 @@ pub(crate) fn base_vm() -> AgentPanelViewModel {
         queued_prompts: Vec::new(),
         command_input: TextInputModel::empty().with_clearable(false),
         auto_scroll: true,
+        prompt_prefix: ">".to_string(),
+        file_context: None,
     }
 }

@@ -170,7 +170,7 @@ pub const BOUNDARY_TEXT_SIZE: f32 = BOUNDARY_RUNG.size;
 /// `TITLE_MD` is 20, so nothing on the scale produced that number. §2.4
 /// assigns `type.title_sm` to panel and overlay headers, which is what
 /// this is. INT-7c fixed the identical off-scale `18` on
-/// [`AGENT_HEADER_SIZE`](crate::ui_iced::panels::center::AGENT_HEADER_SIZE)
+/// [`DOCUMENT_TITLE_SIZE`](crate::ui_iced::panels::center::DOCUMENT_TITLE_SIZE)
 /// and on the agent panel's own header.
 pub const TITLE_RUNG: TypeRung = typography::TITLE_SM;
 
