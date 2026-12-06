@@ -7,6 +7,7 @@
 pub(crate) mod agent_impl;
 pub mod config;
 pub(crate) mod context;
+pub mod context_compression;
 pub mod datamark;
 pub mod error;
 pub mod events;
@@ -40,6 +41,10 @@ mod datamark_proptests;
 
 pub use agent_impl::*;
 pub use context::{AgentContext, AgentContextBuilder};
+pub use context_compression::{
+    CompressedContext, CompressionPolicy, CompressionReport, ContextCompressor,
+    ToolResultCompressor,
+};
 pub use session::{AgentSession, AgentSessionBuilder};
 pub use tool_context::AgentToolContext;
 pub use tool_executor::{ToolCallRecord, ToolExecutor, ToolExecutorBuilder};

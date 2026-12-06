@@ -64,6 +64,8 @@ pub struct AgentContext {
     pub uuid_gen: Arc<dyn crate::utils::uuid::UuidGenerator>,
     pub extensions: crate::tools::extensions::Extensions,
     pub start_turn: usize,
+    /// Policy controlling historical tool-result compression before LLM requests.
+    pub compression_policy: crate::context_compression::CompressionPolicy,
 }
 
 impl std::fmt::Debug for AgentContext {
@@ -83,6 +85,7 @@ impl std::fmt::Debug for AgentContext {
             .field("uuid_gen", &self.uuid_gen)
             .field("extensions", &self.extensions)
             .field("start_turn", &self.start_turn)
+            .field("compression_policy", &self.compression_policy)
             .finish_non_exhaustive()
     }
 }
@@ -107,6 +110,7 @@ pub struct AgentContextBuilder {
     uuid_gen: Option<Arc<dyn crate::utils::uuid::UuidGenerator>>,
     extensions: crate::tools::extensions::Extensions,
     start_turn: usize,
+    compression_policy: crate::context_compression::CompressionPolicy,
 }
 
 impl std::fmt::Debug for AgentContextBuilder {
@@ -125,6 +129,7 @@ impl std::fmt::Debug for AgentContextBuilder {
             .field("uuid_gen", &self.uuid_gen)
             .field("extensions", &self.extensions)
             .field("start_turn", &self.start_turn)
+            .field("compression_policy", &self.compression_policy)
             .finish_non_exhaustive()
     }
 }
@@ -150,6 +155,7 @@ impl AgentContextBuilder {
             uuid_gen: None,
             extensions: crate::tools::extensions::Extensions::new(),
             start_turn: 0,
+            compression_policy: crate::context_compression::CompressionPolicy::default(),
         }
     }
 
@@ -255,6 +261,15 @@ impl AgentContextBuilder {
         self
     }
 
+    /// Set the policy controlling historical tool-result compression before LLM requests.
+    pub fn with_compression_policy(
+        mut self,
+        policy: crate::context_compression::CompressionPolicy,
+    ) -> Self {
+        self.compression_policy = policy;
+        self
+    }
+
     pub fn build(self) -> AgentContext {
         AgentContext {
             agent_config: self.agent_config,
@@ -291,6 +306,7 @@ impl AgentContextBuilder {
                 .unwrap_or_else(|| Arc::new(crate::utils::uuid::SystemUuidGenerator)),
             extensions: self.extensions,
             start_turn: self.start_turn,
+            compression_policy: self.compression_policy,
         }
     }
 }
