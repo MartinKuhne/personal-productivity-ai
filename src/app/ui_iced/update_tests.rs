@@ -2225,6 +2225,131 @@ fn test_big_eight_column_table_end_to_end_scroll_and_strategy_switching() {
 }
 
 #[test]
+fn test_big_tall_table_sticky_scrollbar_is_draggable_in_live_view_when_bottom_is_offscreen() {
+    use crate::ui_iced::layout::apply_pane_widths;
+    use crate::ui_iced::panels::center::DOCUMENT_VIEWER_SCROLLABLE_ID;
+    use crate::ui_iced::render::sticky_scroll::SCROLLBAR_HEIGHT;
+    use iced::mouse;
+    use iced_test::selector::Candidate;
+    use std::sync::Mutex;
+
+    // Build a tall (20-row), wide (8-column) table whose bottom extends far
+    // below the 700px window height while also requiring horizontal scroll.
+    let mut md = String::from(
+        "# Large Matrix\n\n\
+         | ID | Service | Owner | Region | Summary | Architecture | Failure Modes | Runbook |\n\
+         |---|---|---|---|---|---|---|---|\n",
+    );
+    for i in 1..=20 {
+        md.push_str(&format!(
+            "| S{i:02} | ServiceName{i} | PlatformTeam | us-east-1 | Handles multi tenant traffic routing and validation | Stateless edge proxies with strict key rotation windows | Upstream IdP timeouts and revoked session bursts | Verify JWKS cache freshness then drain affected pods |\n"
+        ));
+    }
+
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(900.0, 500.0);
+    state.app.layout.set_width(Some(200.0));
+    state.app.layout.set_right_width(Some(150.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 900.0);
+
+    let doc_path = PathBuf::from("/notes/tall-matrix.md");
+    state.app.tabs_mut().open_tab(doc_path.clone());
+    state.app.selection_mut().selected_file = Some(doc_path);
+    state.app.orchestrator.tabs.current_markdown = md;
+    state.rebuild_view_models();
+
+    let viewer_id = iced::widget::Id::from(DOCUMENT_VIEWER_SCROLLABLE_ID);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        state.viewport,
+        crate::ui_iced::view::view(&state),
+    );
+
+    let viewer_bounds = ui
+        .find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Scrollable {
+                id: Some(found),
+                bounds,
+                ..
+            } if *found == viewer_id => Some(bounds),
+            _ => None,
+        })
+        .expect("document viewer scrollable must be mounted");
+
+    // Verify the table's bottom is genuinely off-screen below the viewer.
+    let table_scroll: Arc<Mutex<Option<(Rectangle, Rectangle)>>> = Arc::new(Mutex::new(None));
+    let ts_sink = Arc::clone(&table_scroll);
+    let _ = ui.find(move |candidate: Candidate<'_>| {
+        if let Candidate::Scrollable {
+            id: None,
+            bounds,
+            content_bounds,
+            ..
+        } = candidate
+            && content_bounds.width > bounds.width + 1.0
+            && bounds.y >= viewer_bounds.y - 1.0
+            && let Ok(mut slot) = ts_sink.lock()
+        {
+            *slot = Some((bounds, content_bounds));
+        }
+        None::<()>
+    });
+    let (table_bounds, content_bounds) = table_scroll
+        .lock()
+        .expect("table scroll lock")
+        .expect("horizontal table scroll must be mounted");
+    assert!(
+        table_bounds.y + table_bounds.height > viewer_bounds.y + viewer_bounds.height + 100.0,
+        "fixture must extend well below the viewer bottom ({:.1} <= {:.1})",
+        table_bounds.y + table_bounds.height,
+        viewer_bounds.y + viewer_bounds.height
+    );
+    assert!(content_bounds.width > table_bounds.width + 1.0);
+
+    // Drag the sticky scrollbar at the bottom edge of the visible viewer pane.
+    let bar_y = viewer_bounds.y + viewer_bounds.height - SCROLLBAR_HEIGHT / 2.0;
+    let start_x = table_bounds.x + 20.0;
+    let end_x = table_bounds.x + table_bounds.width * 0.6;
+    ui.point_at(Point::new(start_x, bar_y));
+    let _ = ui.simulate([iced::Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    ))]);
+    ui.point_at(Point::new(end_x, bar_y));
+    let _ = ui.simulate([
+        iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(end_x, bar_y),
+        }),
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ]);
+
+    let scrolled_x: Arc<Mutex<f32>> = Arc::new(Mutex::new(0.0));
+    let sx_sink = Arc::clone(&scrolled_x);
+    let _ = ui.find(move |candidate: Candidate<'_>| {
+        if let Candidate::Scrollable {
+            id: None,
+            bounds,
+            content_bounds,
+            translation,
+            ..
+        } = candidate
+            && content_bounds.width > bounds.width + 1.0
+            && bounds.y >= viewer_bounds.y - 1.0
+            && let Ok(mut slot) = sx_sink.lock()
+        {
+            *slot = translation.x;
+        }
+        None::<()>
+    });
+
+    let final_x = *scrolled_x.lock().expect("scrolled_x lock");
+    assert!(
+        final_x > 20.0,
+        "dragging the sticky scrollbar in the live view must scroll horizontally even \
+         when the 20-row table's bottom is off-screen (got translation.x = {final_x:.1})"
+    );
+}
+
+#[test]
 fn test_menu_opening_dismisses_a_live_context_menu() {
     let (mut state, _storage) = fresh_state();
     seed_rows(&mut state, vec![file_row("/notes/a.md")]);

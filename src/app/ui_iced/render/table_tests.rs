@@ -877,3 +877,135 @@ fn test_deficit_strategies_produce_distinct_column_widths_with_fira_sans() {
         prop.column_widths
     );
 }
+
+#[test]
+fn test_tall_wide_table_exposes_interactive_horizontal_scrollbar_within_viewport() {
+    use crate::ui_iced::table_width::fira_sans_width;
+    use iced::mouse;
+    use iced::widget::scrollable;
+    use iced::{Event, Point};
+
+    let cells = table_cells(&wiki("test/wiki/Travel/long-table-row.md"));
+    let fira = IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD);
+    let model = table_model(
+        &cells,
+        360.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding::ZERO,
+        &fira,
+        palette(),
+    );
+    assert!(
+        model.needs_horizontal_scroll,
+        "long-table-row.md must require horizontal scroll at 360px"
+    );
+
+    // Mount inside a vertical scrollable whose height (220px) is much shorter
+    // than the wrapped table (>500px), so the bottom of the table is off-screen.
+    let viewport = Size::new(360.0, 220.0);
+    let host: Element<'static, Message> = scrollable(table_widget(&model))
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into();
+
+    let mut ui =
+        iced_test::Simulator::with_size(iced_test::core::Settings::default(), viewport, host);
+
+    // Drag along the bottom edge of the VISIBLE viewport (y = 214), even though
+    // the table's own bottom edge is far below y = 220.
+    let bar_y = viewport.height - 6.0;
+    ui.point_at(Point::new(40.0, bar_y));
+    let _ = ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    ))]);
+    ui.point_at(Point::new(180.0, bar_y));
+    let _ = ui.simulate([
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(180.0, bar_y),
+        }),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ]);
+
+    let translations: Arc<Mutex<Vec<iced::Vector>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&translations);
+    let _ = ui.find(move |candidate: iced_test::selector::Candidate<'_>| {
+        if let iced_test::selector::Candidate::Scrollable {
+            content_bounds,
+            bounds,
+            translation,
+            ..
+        } = candidate
+            && content_bounds.width > bounds.width + 1.0
+            && let Ok(mut list) = sink.lock()
+        {
+            list.push(translation);
+        }
+        None::<()>
+    });
+
+    let found = translations.lock().expect("translation lock").clone();
+    assert!(
+        found.iter().any(|t| t.x > 10.0),
+        "dragging the horizontal scrollbar at the bottom of the visible viewport \
+         must scroll the tall table even when the table's bottom is off-screen; \
+         got translations {found:?}"
+    );
+}
+
+#[test]
+fn test_tall_wide_table_paints_visible_sticky_scrollbar_pixels_in_viewport() {
+    use crate::ui_iced::render::sticky_scroll::SCROLLBAR_HEIGHT;
+    use crate::ui_iced::table_width::fira_sans_width;
+    use hoarfrost::test_helpers::screenshot;
+    use iced::widget::scrollable;
+
+    let cells = table_cells(&wiki("test/wiki/Travel/long-table-row.md"));
+    let fira = IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD);
+    let pal = palette();
+    let model = table_model(
+        &cells,
+        360.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding::ZERO,
+        &fira,
+        pal,
+    );
+    assert!(model.needs_horizontal_scroll);
+
+    let viewport = Size::new(360.0, 220.0);
+    let host: Element<'static, Message> = scrollable(table_widget(&model))
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into();
+
+    let rgba = screenshot(viewport, 1.0, pal.surface, host);
+    let width = viewport.width as usize;
+    let height = viewport.height as usize;
+    let bar_top = (viewport.height - SCROLLBAR_HEIGHT).round() as usize;
+
+    // Count pixels in the sticky scrollbar band at the bottom of the 220px
+    // viewport whose colour matches `palette.text_muted` (the idle thumb fill).
+    let target_r = (pal.text_muted.r * 255.0).round() as i32;
+    let target_g = (pal.text_muted.g * 255.0).round() as i32;
+    let target_b = (pal.text_muted.b * 255.0).round() as i32;
+
+    let mut thumb_pixels = 0usize;
+    for y in bar_top..height {
+        for x in 0..width {
+            let idx = (y * width + x) * 4;
+            let dr = (rgba[idx] as i32 - target_r).abs();
+            let dg = (rgba[idx + 1] as i32 - target_g).abs();
+            let db = (rgba[idx + 2] as i32 - target_b).abs();
+            if dr <= 3 && dg <= 3 && db <= 3 {
+                thumb_pixels += 1;
+            }
+        }
+    }
+
+    assert!(
+        thumb_pixels >= 100,
+        "expected visible sticky horizontal scrollbar thumb pixels in the bottom \
+         {SCROLLBAR_HEIGHT}px of the 220px viewport (table bottom is off-screen), \
+         found only {thumb_pixels} matching pixels"
+    );
+}

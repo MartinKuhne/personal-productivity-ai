@@ -54,6 +54,7 @@
 pub mod code;
 pub mod heading;
 pub mod inline;
+pub mod sticky_scroll;
 pub mod table;
 pub mod yaml;
 
