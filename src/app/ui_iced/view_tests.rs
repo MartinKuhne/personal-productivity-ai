@@ -324,27 +324,121 @@ fn test_document_width_never_collapses_below_the_floor() {
 
 #[test]
 fn test_document_width_excludes_both_side_panels_when_the_toc_shows() {
+    use crate::ui_iced::layout::{PANE_SPACING_PIXELS, apply_pane_widths};
+    use crate::ui_iced::panels::center::VIEWER_PADDING;
+    use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
+
     let mut state = fresh_state();
     state.viewport = iced::Size::new(1000.0, 700.0);
     state.app.layout.set_width(Some(300.0));
     state.app.layout.set_right_width(Some(200.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 1000.0);
     state.app.orchestrator.tabs.toc = vec![crate::markdown::ToCEntry::new("Intro", 1, "Intro")];
     state.app.selection_mut().selected_file = Some(PathBuf::from("/notes/a.md"));
 
-    assert_eq!(document_width(&state), 500.0);
+    // 1000 - 300 - 200 - 2*gutter(4) = 496 center pane; minus 2*VIEWER_PADDING(16)
+    // and 2*TABLE_PERIMETER_WIDTH(2) = 478.
+    let expected = 1000.0
+        - 300.0
+        - 200.0
+        - 2.0 * PANE_SPACING_PIXELS
+        - 2.0 * VIEWER_PADDING
+        - 2.0 * TABLE_PERIMETER_WIDTH;
+    assert!(
+        (document_width(&state) - expected).abs() <= 0.5,
+        "expected {expected}, got {}",
+        document_width(&state)
+    );
 }
 
 #[test]
-fn test_document_width_ignores_the_right_pane_when_the_toc_is_hidden() {
+fn test_document_width_tracks_right_split_even_when_toc_is_hidden() {
+    use crate::ui_iced::layout::{PANE_SPACING_PIXELS, apply_pane_widths};
+    use crate::ui_iced::panels::center::VIEWER_PADDING;
+    use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
+
     let mut state = fresh_state();
     state.viewport = iced::Size::new(1000.0, 700.0);
     state.app.layout.set_width(Some(300.0));
     state.app.layout.set_right_width(Some(200.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 1000.0);
 
-    assert_eq!(
-        document_width(&state),
-        700.0,
-        "no ToC â†’ the right pane is not mounted, so it takes no width"
+    // Even when the ToC body is empty, PaneKind::Right still owns its split in
+    // PaneGrid, so the center pane's actual width is still ~496px, not 700px.
+    let expected = 1000.0
+        - 300.0
+        - 200.0
+        - 2.0 * PANE_SPACING_PIXELS
+        - 2.0 * VIEWER_PADDING
+        - 2.0 * TABLE_PERIMETER_WIDTH;
+    assert!(
+        (document_width(&state) - expected).abs() <= 0.5,
+        "hidden ToC still leaves PaneKind::Right in the grid: expected {expected}, got {}",
+        document_width(&state)
+    );
+}
+
+#[test]
+fn test_document_width_matches_actual_center_pane_inner_width() {
+    use crate::ui_iced::layout::PANE_SPACING_PIXELS;
+    use crate::ui_iced::panels::center::VIEWER_PADDING;
+    use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
+
+    // Fresh state has default pane ratios (0.25 / 0.5) and no ToC, yet
+    // PaneGrid still allocates the right pane's split area on screen.
+    let mut state = fresh_state();
+    state.viewport = iced::Size::new(1000.0, 700.0);
+
+    let regions = state
+        .panes
+        .layout()
+        .pane_regions(PANE_SPACING_PIXELS, 50.0, state.viewport);
+    let expected =
+        regions[&state.band.center].width - 2.0 * VIEWER_PADDING - 2.0 * TABLE_PERIMETER_WIDTH;
+    let actual = document_width(&state);
+    assert!(
+        (actual - expected).abs() <= 0.5,
+        "document_width ({actual}) must match actual center pane inner width ({expected})"
+    );
+}
+
+#[test]
+fn test_document_body_uses_fira_sans_metrics_instead_of_uniform_heuristic() {
+    use std::sync::Mutex;
+
+    let mut state = fresh_state();
+    state.viewport = iced::Size::new(1600.0, 700.0);
+    state.app.orchestrator.tabs.current_markdown =
+        "| A | B |\n| --- | --- |\n| iiiiiiiiii | MMMMMMMMMM |\n".to_string();
+
+    let containers: Arc<Mutex<Vec<iced::Rectangle>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&containers);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(1600.0, 700.0),
+        document_body(&state),
+    );
+    let _ = ui.find(move |candidate: Candidate<'_>| {
+        if let Candidate::Container { bounds, .. } = candidate
+            && let Ok(mut hits) = sink.lock()
+        {
+            hits.push(bounds);
+        }
+        None::<()>
+    });
+
+    let hits = containers.lock().expect("collector lock").clone();
+    assert!(
+        hits.len() >= 4,
+        "expected table cell containers in rendered document_body, got {hits:?}"
+    );
+    let col0_width = hits[hits.len() - 2].width;
+    let col1_width = hits[hits.len() - 1].width;
+    assert!(
+        col1_width > col0_width + 25.0,
+        "document_body must measure tables with fira_sans_width so 'MMMMMMMMMM' \
+         ({col1_width:.1}px) gets a strictly wider column than 'iiiiiiiiii' \
+         ({col0_width:.1}px)"
     );
 }
 

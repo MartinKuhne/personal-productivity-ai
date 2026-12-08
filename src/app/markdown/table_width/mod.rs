@@ -587,25 +587,17 @@ fn b2_breakpoint_water_fill(
     // Min-heap by marginal cost (use Reverse for min ordering).
     let mut heap: BinaryHeap<Reverse<ShrinkStep>> = BinaryHeap::new();
 
-    // Seed the heap with the first (highest-width) breakpoint for each column.
+    // Seed the heap with the first shrink step for each wrap-set column.
     for (si, &j) in wrap_set.iter().enumerate() {
-        if let Some(bp) = next_breakpoint_below(&breakpoints[j], &mut bp_idx[si], max_content[j]) {
-            let delta_w = max_content[j] - bp.width;
-            let delta_l = bp.extra_lines - current_extra[si];
-            if delta_w > 0.0 {
-                let cost = if delta_l > 0 {
-                    delta_l as f32 / delta_w
-                } else {
-                    0.0
-                };
-                heap.push(Reverse(ShrinkStep {
-                    cost,
-                    col: si,
-                    target_width: bp.width,
-                    delta_lines: delta_l,
-                }));
-            }
-        }
+        push_next_water_fill_step(
+            &mut heap,
+            si,
+            &breakpoints[j],
+            &mut bp_idx[si],
+            max_content[j],
+            min_content[j],
+            current_extra[si],
+        );
     }
 
     let mut remaining = deficit;
@@ -632,26 +624,15 @@ fn b2_breakpoint_water_fill(
         // If we fully crossed this breakpoint, update extra_lines and push next.
         if can_shrink >= delta_w - 1e-6 {
             current_extra[si] += step.delta_lines;
-            // Push the next breakpoint for this column.
-            if let Some(bp) =
-                next_breakpoint_below(&breakpoints[j], &mut bp_idx[si], step.target_width)
-            {
-                let next_delta_w = step.target_width - bp.width;
-                let next_delta_l = bp.extra_lines - current_extra[si];
-                if next_delta_w > 0.0 {
-                    let cost = if next_delta_l > 0 {
-                        next_delta_l as f32 / next_delta_w
-                    } else {
-                        0.0
-                    };
-                    heap.push(Reverse(ShrinkStep {
-                        cost,
-                        col: si,
-                        target_width: bp.width,
-                        delta_lines: next_delta_l,
-                    }));
-                }
-            }
+            push_next_water_fill_step(
+                &mut heap,
+                si,
+                &breakpoints[j],
+                &mut bp_idx[si],
+                step.target_width,
+                min_content[j],
+                current_extra[si],
+            );
         }
     }
 
@@ -660,6 +641,63 @@ fn b2_breakpoint_water_fill(
         if widths[j] < min_content[j] {
             widths[j] = min_content[j];
         }
+    }
+}
+
+/// Enqueue the next downward shrink step for wrap-set slot `si`, moving from
+/// `from_width` toward `min_w`.
+///
+/// Consumes the next breakpoint strictly inside `(min_w, from_width)`; once no
+/// such breakpoint remains, enqueues a final step to `min_w` so columns whose
+/// breakpoints sit at `max_content` or stop above `min_content` can still
+/// absorb deficit all the way to their token floor.
+fn push_next_water_fill_step(
+    heap: &mut BinaryHeap<Reverse<ShrinkStep>>,
+    si: usize,
+    bps: &[Breakpoint],
+    bp_idx: &mut usize,
+    from_width: f32,
+    min_w: f32,
+    current_extra: i32,
+) {
+    while let Some(bp) = next_breakpoint_below(bps, bp_idx, from_width) {
+        if bp.width <= min_w + 1e-6 {
+            *bp_idx = bps.len();
+            break;
+        }
+        let delta_w = from_width - bp.width;
+        let delta_l = (bp.extra_lines - current_extra).max(0);
+        if delta_w > 0.0 {
+            let cost = if delta_l > 0 {
+                delta_l as f32 / delta_w
+            } else {
+                0.0
+            };
+            heap.push(Reverse(ShrinkStep {
+                cost,
+                col: si,
+                target_width: bp.width,
+                delta_lines: delta_l,
+            }));
+            return;
+        }
+    }
+
+    let delta_w = from_width - min_w;
+    if delta_w > 1e-6 {
+        let floor_extra = extra_lines_at_width(bps, min_w);
+        let delta_l = (floor_extra - current_extra).max(0);
+        let cost = if delta_l > 0 {
+            delta_l as f32 / delta_w
+        } else {
+            0.0
+        };
+        heap.push(Reverse(ShrinkStep {
+            cost,
+            col: si,
+            target_width: min_w,
+            delta_lines: delta_l,
+        }));
     }
 }
 
@@ -829,17 +867,20 @@ pub(crate) fn greedy_line_count(token_widths: &[f32], space_width: f32, col_widt
     lines
 }
 
-/// Look up the extra_lines for a given width in a breakpoint list.
+/// Look up the extra_lines incurred immediately below width `w` in a sorted
+/// breakpoint list.
 ///
-/// The breakpoint list is sorted by width ascending. For a given width `w`,
-/// the extra_lines is the extra_lines of the breakpoint with the largest
-/// width <= w. If w is larger than all breakpoints, extra_lines = 0.
+/// Each `Breakpoint { width, extra_lines }` emitted by [`cell_breakpoints`]
+/// records the transition width below which `extra_lines` applies (sorted by
+/// width ascending, with `extra_lines` descending). Therefore the active cost
+/// just below `w` is the narrowest breakpoint with `bp.width >= w`, or `0`
+/// when `w` exceeds all breakpoints.
 fn extra_lines_at_width(bps: &[Breakpoint], w: f32) -> i32 {
-    let idx = bps.partition_point(|bp| bp.width <= w + 1e-6);
-    if idx == 0 {
-        0
+    let idx = bps.partition_point(|bp| bp.width < w - 1e-6);
+    if idx < bps.len() {
+        bps[idx].extra_lines
     } else {
-        bps[idx - 1].extra_lines
+        0
     }
 }
 
@@ -1279,17 +1320,22 @@ pub fn solve_hybrid(
     // Step 2: per-column "first-wrap boundary" target.
     let mut targets = vec![0.0_f32; n];
     for j in 0..n {
-        // For a column with breakpoints, the largest breakpoint width
-        // is the threshold where the column first starts wrapping.
-        // Picking it as the target leaves the column with 1 wrap (or
-        // `bps.last().extra_lines` wraps, which is the smallest wrap
-        // count in the column) and gives the residual water-fill the
-        // maximum headroom to work with. For a column with no
-        // breakpoints, the column never wraps → target = max_j.
-        targets[j] = breakpoints[j]
-            .last()
-            .map(|bp| bp.width)
-            .unwrap_or(max_content[j]);
+        // `cell_breakpoints` records the outermost 1->2 line transition at
+        // `max_content[j]` itself, so the first *wrapped* column width is the
+        // widest breakpoint strictly below `max_content[j]` (falling back to
+        // `min_content[j]` for a 2-token column whose only breakpoint sits at
+        // `max_content[j]`). Non-wrapping columns (no breakpoints) keep
+        // `max_content[j]`.
+        targets[j] = if breakpoints[j].is_empty() {
+            max_content[j]
+        } else {
+            breakpoints[j]
+                .iter()
+                .rev()
+                .find(|bp| bp.width < max_content[j] - 1e-6)
+                .map(|bp| bp.width)
+                .unwrap_or(min_content[j])
+        };
         // Clamp into [min_j, max_j] just in case the breakpoints list
         // contains a value outside that range (defensive: should never
         // happen given the breakpoint construction in `cell_breakpoints`).

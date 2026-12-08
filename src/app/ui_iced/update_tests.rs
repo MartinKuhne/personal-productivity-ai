@@ -227,6 +227,40 @@ fn test_update_window_resized_ignores_zero_minimized_size() {
 }
 
 #[test]
+fn test_update_window_resized_replays_remembered_pane_widths_into_grid() {
+    use crate::ui_iced::layout::{PANE_SPACING_PIXELS, apply_pane_widths};
+
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(1000.0, 700.0);
+    state.app.layout.set_width(Some(250.0));
+    state.app.layout.set_right_width(Some(180.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 1000.0);
+
+    let _ = update(
+        &mut state,
+        Message::Window(WindowMessage::Resized {
+            id: iced::window::Id::unique(),
+            size: Size::new(1600.0, 900.0),
+        }),
+    );
+
+    let regions = state
+        .panes
+        .layout()
+        .pane_regions(PANE_SPACING_PIXELS, 50.0, state.viewport);
+    let left_w = regions[&state.band.left].width;
+    let right_w = regions[&state.band.right].width;
+    assert!(
+        (left_w - 250.0).abs() <= 1.0,
+        "resizing the window must preserve the remembered 250px left pane, got {left_w}"
+    );
+    assert!(
+        (right_w - 180.0).abs() <= 1.0,
+        "resizing the window must preserve the remembered 180px right pane, got {right_w}"
+    );
+}
+
+#[test]
 fn test_update_scale_baseline_stores_os_scale() {
     let (mut state, _storage) = fresh_state();
     assert!(state.os_scale.is_none());
@@ -1623,6 +1657,774 @@ fn test_menu_toggle_routes_its_new_value_and_stays_open() {
         "the cascade committed the new checked value into its own model copy"
     );
     assert!(drained(&spy).contains(&UserCommand::ToggleBackgroundLogs(true)));
+}
+
+#[test]
+fn test_hamburger_table_wrap_radio_switches_strategy_and_updates_rendered_table() {
+    use crate::markdown::table_width::DeficitStrategy;
+    use crate::ui_iced::hamburger::{HAMBURGER_MENU_ID, KEY_TABLE_WRAP, strategy_key};
+    use crate::ui_iced::layout::apply_pane_widths;
+    use hoarfrost::surface::menu::model::{MenuId, submenu_id};
+    use std::sync::Mutex;
+
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(1000.0, 700.0);
+    state.app.layout.set_width(Some(200.0));
+    state.app.layout.set_right_width(Some(150.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 1000.0);
+
+    // Multi-column asymmetric prose table where at least two prose columns must
+    // wrap simultaneously inside the ~628px inner center pane width so every
+    // FTWA strategy faces a genuine multi-column deficit trade-off.
+    state
+        .app
+        .tabs_mut()
+        .open_tab(PathBuf::from("/notes/table.md"));
+    state.app.selection_mut().selected_file = Some(PathBuf::from("/notes/table.md"));
+    state.app.orchestrator.tabs.current_markdown = "\
+| Code | Summary | Detailed Description | Implementation Notes |\n\
+| --- | --- | --- | --- |\n\
+| A1 | Short summary with several words to wrap cleanly | This column carries a much longer multi word description that wraps cleanly across several lines when compressed | Extra technical remarks covering layout details and edge cases |\n\
+| B2 | Another medium length summary entry for comparison | Second row with additional words so column breakpoints differ between columns in the deficit regime | Additional implementation remarks with distinct word lengths |\n"
+        .to_string();
+    state.rebuild_view_models();
+
+    let root = MenuId::new(HAMBURGER_MENU_ID);
+    let submenu_card = submenu_id(&root, KEY_TABLE_WRAP);
+    let strategies = [
+        DeficitStrategy::ProportionalToSlack,
+        DeficitStrategy::BreakpointWaterFill,
+        DeficitStrategy::WaterFillRatio,
+        DeficitStrategy::LagrangePenalty,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+    ];
+
+    let mut measured_widths: Vec<(DeficitStrategy, Vec<f32>)> = Vec::new();
+    for strategy in strategies {
+        // Open hamburger menu and step into the Table wrap algorithm submenu
+        // (picking a radio row closes the menu).
+        let _ = update(&mut state, Message::Menu(MenuMessage::Opened));
+        let table_wrap_row = state
+            .overlay
+            .hamburger_cascade
+            .card_menu(&root)
+            .expect("root hamburger card is open")
+            .rows()
+            .iter()
+            .position(|row| row.key() == KEY_TABLE_WRAP)
+            .expect("Table wrap algorithm row lives in the root card");
+        let _ = update(
+            &mut state,
+            Message::Menu(MenuMessage::RowPicked {
+                card: root.clone(),
+                row: table_wrap_row,
+            }),
+        );
+
+        let key = strategy_key(strategy);
+        let row = state
+            .overlay
+            .hamburger_cascade
+            .card_menu(&submenu_card)
+            .expect("Table wrap algorithm submenu opens")
+            .rows()
+            .iter()
+            .position(|r| r.key() == key)
+            .unwrap_or_else(|| panic!("missing radio row for {strategy:?}"));
+
+        let _ = update(
+            &mut state,
+            Message::Menu(MenuMessage::RowPicked {
+                card: submenu_card.clone(),
+                row,
+            }),
+        );
+
+        assert!(
+            !state.overlay.hamburger_open,
+            "picking a strategy radio row must close the hamburger menu"
+        );
+        assert_eq!(
+            state.app.orchestrator.config.deficit_strategy(),
+            strategy,
+            "picking {strategy:?} must update live config"
+        );
+        assert_eq!(
+            state.models.top.current_strategy, strategy,
+            "picking {strategy:?} must update top bar view model"
+        );
+
+        // Measure the 4 body cells of the first body row from the live view.
+        let containers: Arc<Mutex<Vec<Rectangle>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&containers);
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            state.viewport,
+            crate::ui_iced::view::view(&state),
+        );
+        let _ = ui.find(move |candidate: iced_test::selector::Candidate<'_>| {
+            if let iced_test::selector::Candidate::Container { bounds, .. } = candidate
+                && let Ok(mut hits) = sink.lock()
+            {
+                hits.push(bounds);
+            }
+            None::<()>
+        });
+
+        let rects = containers.lock().expect("collector lock");
+        // Filter to containers aligned on the same row with 4 siblings (our 4-col table).
+        let mut row_widths: Option<Vec<f32>> = None;
+        for window in rects.windows(4) {
+            let same_y = window.iter().all(|r| (r.y - window[0].y).abs() < 0.5);
+            let strictly_increasing_x = window.windows(2).all(|p| p[1].x > p[0].x + 1.0);
+            let positive = window.iter().all(|r| r.width > 10.0 && r.height > 10.0);
+            if same_y && strictly_increasing_x && positive {
+                row_widths = Some(window.iter().map(|r| r.width).collect());
+                break;
+            }
+        }
+        let widths = row_widths.unwrap_or_else(|| {
+            panic!("expected 4-column table row containers in live view for {strategy:?}")
+        });
+        measured_widths.push((strategy, widths));
+    }
+
+    // Switching strategies through the hamburger radio submenu must produce
+    // genuinely different column widths on the live rendered table.
+    let prop = &measured_widths[0].1;
+    let water = &measured_widths[1].1;
+    let ratio = &measured_widths[2].1;
+    let lagrange = &measured_widths[3].1;
+    let hybrid = &measured_widths[4].1;
+    let differs = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 2.0);
+    assert!(
+        differs(prop, water),
+        "BreakpointWaterFill ({water:?}) must differ from ProportionalToSlack ({prop:?})"
+    );
+    assert!(
+        differs(prop, ratio),
+        "WaterFillRatio ({ratio:?}) must differ from ProportionalToSlack ({prop:?})"
+    );
+    assert!(
+        differs(prop, lagrange),
+        "LagrangePenalty ({lagrange:?}) must differ from ProportionalToSlack ({prop:?})"
+    );
+    assert!(
+        differs(prop, hybrid),
+        "HybridMinPenaltyWaterFill ({hybrid:?}) must differ from ProportionalToSlack ({prop:?})"
+    );
+}
+
+/// Measured geometry of a rendered markdown table inside the live full-window
+/// [`crate::ui_iced::view::view`] tree.
+struct LiveTableSnapshot {
+    viewer_bounds: Rectangle,
+    horizontal_scrollables: Vec<(Rectangle, Rectangle)>,
+    body_rows: Vec<Vec<Rectangle>>,
+}
+
+/// Renders the full live `view(&state)` headless at `state.viewport` and
+/// extracts the document-viewer bounds, any nested horizontal table scrollables
+/// inside the viewer, and every `n_cols`-wide body row of the rendered table.
+fn inspect_live_table(state: &AppState, n_cols: usize) -> LiveTableSnapshot {
+    use crate::ui_iced::panels::center::DOCUMENT_VIEWER_SCROLLABLE_ID;
+    use iced_test::selector::Candidate;
+    use std::sync::Mutex;
+
+    let viewer_id = iced::widget::Id::from(DOCUMENT_VIEWER_SCROLLABLE_ID);
+    let viewer_bounds: Arc<Mutex<Option<Rectangle>>> = Arc::new(Mutex::new(None));
+    let anonymous_scrollables: Arc<Mutex<Vec<(Rectangle, Rectangle)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let containers: Arc<Mutex<Vec<Rectangle>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let vb_sink = Arc::clone(&viewer_bounds);
+    let sc_sink = Arc::clone(&anonymous_scrollables);
+    let ct_sink = Arc::clone(&containers);
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        state.viewport,
+        crate::ui_iced::view::view(state),
+    );
+    let _ = ui.find(move |candidate: Candidate<'_>| {
+        match candidate {
+            Candidate::Scrollable {
+                id: Some(found),
+                bounds,
+                ..
+            } if *found == viewer_id => {
+                if let Ok(mut slot) = vb_sink.lock() {
+                    *slot = Some(bounds);
+                }
+            }
+            Candidate::Scrollable {
+                id: None,
+                bounds,
+                content_bounds,
+                ..
+            } => {
+                if let Ok(mut list) = sc_sink.lock() {
+                    list.push((bounds, content_bounds));
+                }
+            }
+            Candidate::Container { bounds, .. } => {
+                if let Ok(mut list) = ct_sink.lock() {
+                    list.push(bounds);
+                }
+            }
+            _ => {}
+        }
+        None::<()>
+    });
+
+    let viewer = viewer_bounds
+        .lock()
+        .expect("viewer lock")
+        .expect("document viewer scrollable must be mounted in live view");
+
+    let horizontal_scrollables = anonymous_scrollables
+        .lock()
+        .expect("scrollables lock")
+        .iter()
+        .copied()
+        .filter(|(bounds, _)| {
+            bounds.x >= viewer.x - 1.0
+                && bounds.y >= viewer.y - 1.0
+                && bounds.x < viewer.x + viewer.width
+                && bounds.y < viewer.y + viewer.height
+        })
+        .collect();
+
+    let all_containers = containers.lock().expect("containers lock").clone();
+    let mut rows: Vec<Vec<Rectangle>> = Vec::new();
+    let mut i = 0;
+    while i + n_cols <= all_containers.len() {
+        let slice = &all_containers[i..i + n_cols];
+        let in_viewer = slice[0].x >= viewer.x - 1.0
+            && slice[0].x < viewer.x + viewer.width
+            && slice[0].y >= viewer.y - 1.0;
+        let same_y = slice.iter().all(|r| (r.y - slice[0].y).abs() < 0.5);
+        let strictly_increasing_x = slice.windows(2).all(|pair| pair[1].x > pair[0].x + 1.0);
+        let positive = slice.iter().all(|r| r.width > 5.0 && r.height > 5.0);
+        if in_viewer && same_y && strictly_increasing_x && positive {
+            rows.push(slice.to_vec());
+            i += n_cols;
+        } else {
+            i += 1;
+        }
+    }
+
+    let body_rows = if rows.len() > 1 {
+        rows.split_off(1)
+    } else {
+        Vec::new()
+    };
+
+    LiveTableSnapshot {
+        viewer_bounds: viewer,
+        horizontal_scrollables,
+        body_rows,
+    }
+}
+
+/// Opens the hamburger `Table wrap algorithm` submenu and picks `strategy`.
+fn pick_table_wrap_strategy(
+    state: &mut AppState,
+    strategy: crate::markdown::table_width::DeficitStrategy,
+) {
+    use crate::ui_iced::hamburger::{HAMBURGER_MENU_ID, KEY_TABLE_WRAP, strategy_key};
+    use hoarfrost::surface::menu::model::{MenuId, submenu_id};
+
+    let root = MenuId::new(HAMBURGER_MENU_ID);
+    let submenu_card = submenu_id(&root, KEY_TABLE_WRAP);
+
+    let _ = update(state, Message::Menu(MenuMessage::Opened));
+    let table_wrap_row = state
+        .overlay
+        .hamburger_cascade
+        .card_menu(&root)
+        .expect("root hamburger card is open")
+        .rows()
+        .iter()
+        .position(|row| row.key() == KEY_TABLE_WRAP)
+        .expect("Table wrap algorithm row lives in the root card");
+    let _ = update(
+        state,
+        Message::Menu(MenuMessage::RowPicked {
+            card: root,
+            row: table_wrap_row,
+        }),
+    );
+
+    let key = strategy_key(strategy);
+    let row = state
+        .overlay
+        .hamburger_cascade
+        .card_menu(&submenu_card)
+        .expect("Table wrap algorithm submenu opens")
+        .rows()
+        .iter()
+        .position(|r| r.key() == key)
+        .unwrap_or_else(|| panic!("missing radio row for {strategy:?}"));
+    let _ = update(
+        state,
+        Message::Menu(MenuMessage::RowPicked {
+            card: submenu_card,
+            row,
+        }),
+    );
+}
+
+#[test]
+fn test_big_table_end_to_end_scroll_and_no_scroll_across_resizes() {
+    use crate::markdown::table_width::DeficitStrategy;
+    use crate::ui_iced::layout::apply_pane_widths;
+    use crate::ui_iced::table_width::TextMetrics;
+
+    let fixture_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test/wiki/Travel/long-table-row.md");
+    let markdown = std::fs::read_to_string(&fixture_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", fixture_path.display()));
+
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(800.0, 700.0);
+    state.app.layout.set_width(Some(220.0));
+    state.app.layout.set_right_width(Some(180.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 800.0);
+
+    let doc_path = PathBuf::from("/wiki/Travel/long-table-row.md");
+    state.app.tabs_mut().open_tab(doc_path.clone());
+    state.app.selection_mut().selected_file = Some(doc_path);
+    state.app.orchestrator.tabs.current_markdown = markdown;
+    state.rebuild_view_models();
+
+    let window_id = iced::window::Id::unique();
+    let line_h = TextMetrics::FASTMD.line_height;
+
+    // ── Phase 1: available < sum_min → MUST scroll horizontally (all 5 strategies) ──
+    for strategy in [
+        DeficitStrategy::ProportionalToSlack,
+        DeficitStrategy::BreakpointWaterFill,
+        DeficitStrategy::WaterFillRatio,
+        DeficitStrategy::LagrangePenalty,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+    ] {
+        pick_table_wrap_strategy(&mut state, strategy);
+        let snap = inspect_live_table(&state, 6);
+        assert_eq!(
+            snap.horizontal_scrollables.len(),
+            1,
+            "{strategy:?}: available < sum_min must mount a horizontal table scrollable"
+        );
+        let (scroll_bounds, content_bounds) = snap.horizontal_scrollables[0];
+        assert!(
+            content_bounds.width > scroll_bounds.width + 1.0,
+            "{strategy:?}: horizontal scrollable must overflow viewport so it actually scrolls \
+             (content {:.1}px <= viewport {:.1}px)",
+            content_bounds.width,
+            scroll_bounds.width
+        );
+        assert!(
+            scroll_bounds.x + scroll_bounds.width
+                <= snap.viewer_bounds.x + snap.viewer_bounds.width + 1.0,
+            "{strategy:?}: table scrollable must stay inside center pane bounds"
+        );
+        assert_eq!(
+            snap.body_rows.len(),
+            3,
+            "{strategy:?}: all 3 body rows of long-table-row.md must render"
+        );
+        let tallest_wrapped = snap
+            .body_rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|r| r.height)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            tallest_wrapped > 2.0 * line_h,
+            "{strategy:?}: multi-word prose columns must still wrap inside horizontal scroll \
+             (tallest body cell {tallest_wrapped:.1}px)"
+        );
+        let max_cell_right = snap
+            .body_rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|r| r.x + r.width)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_cell_right <= content_bounds.x + content_bounds.width + 1.0,
+            "{strategy:?}: every column must be reachable within scrollable content bounds \
+             (cell right {max_cell_right:.1}px > content right {:.1}px)",
+            content_bounds.x + content_bounds.width
+        );
+    }
+
+    // ── Phase 2: sum_min <= available < sum_max → NO scroll, columns wrap in pane ──
+    let _ = update(
+        &mut state,
+        Message::Window(WindowMessage::Resized {
+            id: window_id,
+            size: Size::new(1150.0, 900.0),
+        }),
+    );
+    let medium = inspect_live_table(&state, 6);
+    assert!(
+        medium.horizontal_scrollables.is_empty(),
+        "when sum_min <= available < sum_max the table must fit without horizontal scroll, \
+         got {:?}",
+        medium.horizontal_scrollables
+    );
+    assert_eq!(medium.body_rows.len(), 3);
+    for (row_idx, row) in medium.body_rows.iter().enumerate() {
+        for (col_idx, cell) in row.iter().enumerate() {
+            assert!(
+                cell.x + cell.width <= medium.viewer_bounds.x + medium.viewer_bounds.width + 1.0,
+                "no-scroll deficit row {row_idx} col {col_idx} overflowed center pane \
+                 ({:.1}px > {:.1}px)",
+                cell.x + cell.width,
+                medium.viewer_bounds.x + medium.viewer_bounds.width
+            );
+        }
+    }
+    let medium_tallest = medium
+        .body_rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|r| r.height)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        medium_tallest > 2.0 * line_h,
+        "Cabin Notes must wrap onto multiple lines in the no-scroll deficit regime \
+         (got height {medium_tallest:.1}px)"
+    );
+
+    // ── Phase 3: available >= sum_max → NO scroll, single-line unwrapped surplus ──
+    let _ = update(
+        &mut state,
+        Message::Window(WindowMessage::Resized {
+            id: window_id,
+            size: Size::new(2400.0, 900.0),
+        }),
+    );
+    let wide = inspect_live_table(&state, 6);
+    assert!(
+        wide.horizontal_scrollables.is_empty(),
+        "surplus width must never mount a horizontal scrollable"
+    );
+    assert_eq!(wide.body_rows.len(), 3);
+    let wide_tallest = wide
+        .body_rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|r| r.height)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        wide_tallest < medium_tallest - line_h,
+        "surplus width must unwrap cells back to single-line height \
+         (wide {wide_tallest:.1}px vs wrapped {medium_tallest:.1}px)"
+    );
+}
+
+#[test]
+fn test_big_eight_column_table_end_to_end_scroll_and_strategy_switching() {
+    use crate::markdown::table_width::DeficitStrategy;
+    use crate::ui_iced::layout::apply_pane_widths;
+    use crate::ui_iced::table_width::TextMetrics;
+
+    let big_table_md = "\
+# Service Matrix\n\n\
+| ID | Service | Owner | Region | Summary | Architecture Notes | Failure Modes | Runbook Guidance |\n\
+|---|---|---|---|---|---|---|---|\n\
+| S1 | Auth Gateway | Platform | us-east-1 | Handles token issuance and OAuth callback validation across tenants | Stateless edge proxies fronting regional signing keys with strict rotation windows | Clock skew, upstream IdP timeouts, and revoked session bursts | Verify JWKS cache freshness then drain affected edge pods |\n\
+| S2 | Billing Ledger | Finance | eu-west-1 | Records immutable invoice entries and settlement adjustments daily | Append only journal backed by partitioned storage and async reconciliation jobs | Duplicate webhook retries, currency precision drift, and lag spikes | Pause settlement worker, inspect dead letter queue, replay idempotently |\n\
+| S3 | Search Indexer | Discovery | ap-south-1 | Streams document mutations into inverted and vector index shards | Sharded worker pool consuming change feeds with incremental segment merges | Corrupt tokenizer state, disk pressure during compaction, and hot shards | Freeze ingestion queue, rebalance cold segments, trigger shard rebuild |\n";
+
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(900.0, 800.0);
+    state.app.layout.set_width(Some(200.0));
+    state.app.layout.set_right_width(Some(150.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 900.0);
+
+    let doc_path = PathBuf::from("/notes/service-matrix.md");
+    state.app.tabs_mut().open_tab(doc_path.clone());
+    state.app.selection_mut().selected_file = Some(doc_path);
+    state.app.orchestrator.tabs.current_markdown = big_table_md.to_string();
+    state.rebuild_view_models();
+
+    let window_id = iced::window::Id::unique();
+    let line_h = TextMetrics::FASTMD.line_height;
+
+    // Narrow viewport (center inner ~528px < sum_min of 8 columns): must scroll + wrap.
+    let narrow = inspect_live_table(&state, 8);
+    assert_eq!(
+        narrow.horizontal_scrollables.len(),
+        1,
+        "8-column table narrower than sum_min must mount a horizontal scrollable"
+    );
+    let (scroll_bounds, content_bounds) = narrow.horizontal_scrollables[0];
+    assert!(
+        content_bounds.width > scroll_bounds.width + 1.0,
+        "8-column scroll content ({:.1}px) must exceed viewport ({:.1}px)",
+        content_bounds.width,
+        scroll_bounds.width
+    );
+    let narrow_tallest = narrow
+        .body_rows
+        .iter()
+        .flat_map(|row| row.iter())
+        .map(|r| r.height)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        narrow_tallest > 2.0 * line_h,
+        "prose columns in 8-column table must wrap inside horizontal scroll (got {narrow_tallest:.1}px)"
+    );
+
+    // Medium-wide viewport (center inner ~1128px, sum_min <= available < sum_max):
+    // must NOT scroll, must wrap inside center pane, and strategies must diverge.
+    let _ = update(
+        &mut state,
+        Message::Window(WindowMessage::Resized {
+            id: window_id,
+            size: Size::new(1500.0, 900.0),
+        }),
+    );
+
+    let strategies = [
+        DeficitStrategy::ProportionalToSlack,
+        DeficitStrategy::BreakpointWaterFill,
+        DeficitStrategy::WaterFillRatio,
+        DeficitStrategy::LagrangePenalty,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+    ];
+    let mut widths_by_strategy: Vec<(DeficitStrategy, Vec<f32>)> = Vec::new();
+    for strategy in strategies {
+        pick_table_wrap_strategy(&mut state, strategy);
+        let snap = inspect_live_table(&state, 8);
+        assert!(
+            snap.horizontal_scrollables.is_empty(),
+            "{strategy:?}: 8-column table at 1500px window must wrap without horizontal scroll"
+        );
+        assert_eq!(snap.body_rows.len(), 3);
+        let row0 = &snap.body_rows[0];
+        let last = row0.last().expect("8 columns");
+        assert!(
+            last.x + last.width <= snap.viewer_bounds.x + snap.viewer_bounds.width + 1.0,
+            "{strategy:?}: rightmost column must stay inside center pane without scroll"
+        );
+        widths_by_strategy.push((strategy, row0.iter().map(|r| r.width).collect()));
+    }
+
+    let prop = &widths_by_strategy[0].1;
+    let differs = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 2.0);
+    for (strategy, widths) in &widths_by_strategy[1..] {
+        assert!(
+            differs(prop, widths),
+            "{strategy:?} ({widths:?}) must produce distinct widths from ProportionalToSlack ({prop:?})"
+        );
+    }
+}
+
+#[test]
+fn test_big_tall_table_sticky_scrollbar_is_draggable_in_live_view_when_bottom_is_offscreen() {
+    use crate::ui_iced::layout::apply_pane_widths;
+    use crate::ui_iced::panels::center::DOCUMENT_VIEWER_SCROLLABLE_ID;
+    use crate::ui_iced::render::sticky_scroll::SCROLLBAR_HEIGHT;
+    use iced::mouse;
+    use iced_test::selector::Candidate;
+    use std::sync::Mutex;
+
+    // Build a tall (20-row), wide (8-column) table whose bottom extends far
+    // below the 700px window height while also requiring horizontal scroll.
+    let mut md = String::from(
+        "# Large Matrix\n\n\
+         | ID | Service | Owner | Region | Summary | Architecture | Failure Modes | Runbook |\n\
+         |---|---|---|---|---|---|---|---|\n",
+    );
+    for i in 1..=20 {
+        md.push_str(&format!(
+            "| S{i:02} | ServiceName{i} | PlatformTeam | us-east-1 | Handles multi tenant traffic routing and validation | Stateless edge proxies with strict key rotation windows | Upstream IdP timeouts and revoked session bursts | Verify JWKS cache freshness then drain affected pods |\n"
+        ));
+    }
+
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(900.0, 500.0);
+    state.app.layout.set_width(Some(200.0));
+    state.app.layout.set_right_width(Some(150.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 900.0);
+
+    let doc_path = PathBuf::from("/notes/tall-matrix.md");
+    state.app.tabs_mut().open_tab(doc_path.clone());
+    state.app.selection_mut().selected_file = Some(doc_path);
+    state.app.orchestrator.tabs.current_markdown = md;
+    state.rebuild_view_models();
+
+    let viewer_id = iced::widget::Id::from(DOCUMENT_VIEWER_SCROLLABLE_ID);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        state.viewport,
+        crate::ui_iced::view::view(&state),
+    );
+
+    let viewer_bounds = ui
+        .find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Scrollable {
+                id: Some(found),
+                bounds,
+                ..
+            } if *found == viewer_id => Some(bounds),
+            _ => None,
+        })
+        .expect("document viewer scrollable must be mounted");
+
+    // Verify the table's bottom is genuinely off-screen below the viewer.
+    let table_scroll: Arc<Mutex<Option<(Rectangle, Rectangle)>>> = Arc::new(Mutex::new(None));
+    let ts_sink = Arc::clone(&table_scroll);
+    let _ = ui.find(move |candidate: Candidate<'_>| {
+        if let Candidate::Scrollable {
+            id: None,
+            bounds,
+            content_bounds,
+            ..
+        } = candidate
+            && content_bounds.width > bounds.width + 1.0
+            && bounds.y >= viewer_bounds.y - 1.0
+            && let Ok(mut slot) = ts_sink.lock()
+        {
+            *slot = Some((bounds, content_bounds));
+        }
+        None::<()>
+    });
+    let (table_bounds, content_bounds) = table_scroll
+        .lock()
+        .expect("table scroll lock")
+        .expect("horizontal table scroll must be mounted");
+    assert!(
+        table_bounds.y + table_bounds.height > viewer_bounds.y + viewer_bounds.height + 100.0,
+        "fixture must extend well below the viewer bottom ({:.1} <= {:.1})",
+        table_bounds.y + table_bounds.height,
+        viewer_bounds.y + viewer_bounds.height
+    );
+    assert!(content_bounds.width > table_bounds.width + 1.0);
+
+    // Drag the sticky scrollbar at the bottom edge of the visible viewer pane.
+    let bar_y = viewer_bounds.y + viewer_bounds.height - SCROLLBAR_HEIGHT / 2.0;
+    let start_x = table_bounds.x + 20.0;
+    let end_x = table_bounds.x + table_bounds.width * 0.6;
+    ui.point_at(Point::new(start_x, bar_y));
+    let _ = ui.simulate([iced::Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    ))]);
+    ui.point_at(Point::new(end_x, bar_y));
+    let _ = ui.simulate([
+        iced::Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(end_x, bar_y),
+        }),
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ]);
+
+    let scrolled_x: Arc<Mutex<f32>> = Arc::new(Mutex::new(0.0));
+    let sx_sink = Arc::clone(&scrolled_x);
+    let _ = ui.find(move |candidate: Candidate<'_>| {
+        if let Candidate::Scrollable {
+            id: None,
+            bounds,
+            content_bounds,
+            translation,
+            ..
+        } = candidate
+            && content_bounds.width > bounds.width + 1.0
+            && bounds.y >= viewer_bounds.y - 1.0
+            && let Ok(mut slot) = sx_sink.lock()
+        {
+            *slot = translation.x;
+        }
+        None::<()>
+    });
+
+    let final_x = *scrolled_x.lock().expect("scrolled_x lock");
+    assert!(
+        final_x > 20.0,
+        "dragging the sticky scrollbar in the live view must scroll horizontally even \
+         when the 20-row table's bottom is off-screen (got translation.x = {final_x:.1})"
+    );
+}
+
+#[test]
+fn test_document_render_cache_skips_rebuilds_on_cursor_moved_and_invalidates_on_changes() {
+    use crate::markdown::table_width::DeficitStrategy;
+    use crate::ui_iced::layout::apply_pane_widths;
+
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(1000.0, 700.0);
+    state.app.layout.set_width(Some(220.0));
+    state.app.layout.set_right_width(Some(180.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 1000.0);
+
+    let doc_path = PathBuf::from("/notes/cached-table.md");
+    state.app.tabs_mut().open_tab(doc_path.clone());
+    state.app.selection_mut().selected_file = Some(doc_path);
+    state.app.orchestrator.tabs.current_markdown =
+        "| Col A | Col B |\n| --- | --- |\n| alpha beta | gamma delta |\n".to_string();
+    state.rebuild_view_models();
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        1,
+        "initial document build populates the render cache once"
+    );
+
+    // 50 pointer moves must never re-parse markdown or re-solve tables (TBL-044).
+    for i in 0..50 {
+        let _ = update(
+            &mut state,
+            Message::Layout(LayoutMessage::CursorMoved {
+                point: Point::new(100.0 + i as f32, 200.0 + i as f32),
+            }),
+        );
+    }
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        1,
+        "CursorMoved must not invalidate or rebuild the cached document layout"
+    );
+
+    // Resizing the window changes center pane width -> exactly 1 rebuild.
+    let _ = update(
+        &mut state,
+        Message::Window(WindowMessage::Resized {
+            id: iced::window::Id::unique(),
+            size: Size::new(1300.0, 700.0),
+        }),
+    );
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        2,
+        "WindowMessage::Resized must invalidate and rebuild the cached layout"
+    );
+
+    // Switching table wrap strategy -> exactly 1 rebuild.
+    let next_strategy = if state.app.orchestrator.config.deficit_strategy()
+        == DeficitStrategy::ProportionalToSlack
+    {
+        DeficitStrategy::BreakpointWaterFill
+    } else {
+        DeficitStrategy::ProportionalToSlack
+    };
+    pick_table_wrap_strategy(&mut state, next_strategy);
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        3,
+        "switching DeficitStrategy must invalidate and rebuild the cached layout"
+    );
+
+    // Changing markdown text -> exactly 1 rebuild.
+    state.app.orchestrator.tabs.current_markdown =
+        "| Col A | Col B |\n| --- | --- |\n| updated row | new words |\n".to_string();
+    state.rebuild_view_models();
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        4,
+        "changed markdown content must invalidate and rebuild the cached layout"
+    );
 }
 
 #[test]

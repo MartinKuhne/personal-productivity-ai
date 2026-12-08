@@ -185,6 +185,10 @@ pub struct AppState {
     /// Every panel and dialog view-model the view renders, rebuilt at the end
     /// of each `update` by [`AppState::rebuild_view_models`].
     pub models: ViewModels,
+    /// Cached pre-parsed and FTWA-solved document blocks (`TBL-044`), refreshed
+    /// only when document text, front matter, path, wrap strategy, or render
+    /// width changes.
+    pub document_cache: crate::ui_iced::render::DocumentRenderCache,
     /// Reducer-owned floating-window state.
     pub overlay: OverlayState,
 }
@@ -228,9 +232,29 @@ impl AppState {
     /// borrow over `&AppState`.
     pub fn rebuild_view_models(&mut self) {
         self.models = ViewModels::from_app(&self.app, &self.overlay);
+        self.refresh_document_cache();
         self.refresh_hamburger_rects();
         self.refresh_context_rects();
         self.sync_movable_hosts();
+    }
+
+    /// Refreshes [`Self::document_cache`] when the visible document's inputs
+    /// have changed (`TBL-044`), skipping parsing and FTWA layout on cache
+    /// hits and whenever the agent session or empty state owns the center pane.
+    fn refresh_document_cache(&mut self) {
+        if !self.models.center.has_tabs() || self.models.center.show_agent_session {
+            return;
+        }
+        let width = crate::ui_iced::view::document_width(self);
+        let ctx = crate::ui_iced::view::document_render_context(self);
+        let tabs = &self.app.orchestrator.tabs;
+        self.document_cache.refresh(
+            &tabs.current_markdown,
+            tabs.current_yaml.as_ref(),
+            tabs.loaded_path.as_ref(),
+            width,
+            &ctx,
+        );
     }
 
     /// Reconcile the two Band-1 movable hosts with the visibility the
@@ -2078,6 +2102,7 @@ pub fn build_state(
         panes,
         band,
         models,
+        document_cache: crate::ui_iced::render::DocumentRenderCache::default(),
         overlay,
     }
 }
