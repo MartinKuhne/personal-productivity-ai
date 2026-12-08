@@ -904,6 +904,28 @@ pub const PDF_BACKED_ERROR: &str = "Cannot modify this file. The system generate
 /// for a file like `report.pdf.md`.
 pub const TREE_PDF_BADGE: &str = "[PDF]";
 
+// Find in Document Dialog
+/// Title of the in-document find dialog window.
+pub const FIND_DIALOG_TITLE: &str = "Find in Document";
+
+/// Placeholder hint text for the search input field.
+pub const FIND_INPUT_HINT: &str = "Search...";
+
+/// Button label for jumping to the next search occurrence.
+pub const FIND_NEXT_BUTTON: &str = "Next";
+
+/// Button label for jumping to the previous search occurrence.
+pub const FIND_PREV_BUTTON: &str = "Prev";
+
+/// Status label when no matches are found in the document.
+pub const FIND_NO_MATCHES: &str = "No matches";
+
+/// Status label when no document is currently open.
+pub const FIND_NO_DOCUMENT: &str = "No document open";
+
+/// Format string for displaying current match index and total matches.
+pub const FIND_MATCH_STATUS_FORMAT: &str = "{} of {}";
+
 /// Status-bar text in the inline editor showing the cursor position
 /// (UI-038), e.g. `Line: 3 | Col: 12`.
 pub fn build_editor_status_text(line: usize, column: usize) -> String {

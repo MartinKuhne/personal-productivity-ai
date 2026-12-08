@@ -151,7 +151,12 @@ fn document_body(state: &AppState) -> iced::Element<'static, Message> {
     let tabs = &state.app.orchestrator.tabs;
     let strategy = state.app.orchestrator.config.deficit_strategy();
     let events = parse_markdown_to_events(&tabs.current_markdown);
-    let ctx = RenderContext::new(strategy, tabs.loaded_path.clone());
+    let mut ctx = RenderContext::new(strategy, tabs.loaded_path.clone());
+    if let Some(term) = state.models.find.active_search_term() {
+        ctx = ctx
+            .with_search(term)
+            .with_active_match(state.models.find.match_index);
+    }
     render_document(
         &events,
         tabs.current_yaml.as_ref(),
@@ -422,6 +427,9 @@ fn overlay_element(layer: OverlayLayer, state: &AppState) -> iced::Element<'_, M
         OverlayLayer::AgentDebug => movable_overlay_layer(MovableCard::AgentDebug, state, |host| {
             crate::ui_iced::agent_debug::agent_debug_movable_card(host, &state.models.debug)
         }),
+        OverlayLayer::FindDialog => {
+            crate::ui_iced::find_dialog::find_dialog_overlay(&state.models.find)
+        }
         OverlayLayer::Tools => crate::ui_iced::tools_dialog::tools_modal(
             &state.models.tools,
             state.viewport,

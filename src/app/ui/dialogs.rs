@@ -57,6 +57,16 @@ pub struct Dialogs {
     // About dialog
     pub about_dialog_open: bool,
 
+    // Find dialog (Ctrl+F)
+    /// Whether the in-document find dialog is open.
+    pub find_dialog_open: bool,
+    /// Current search query in the in-document find dialog.
+    pub find_query: String,
+    /// Zero-based index of the currently active match in the document.
+    pub find_match_index: usize,
+    /// Whether the find input should request focus on the next frame.
+    pub find_focus_requested: bool,
+
     // OAuth in-flight state (MCP-021)
     /// Per-server OAuth flow status. Present (InProgress) while the
     /// background thread running `McpClients::authenticate` is
@@ -91,6 +101,11 @@ impl Dialogs {
 
             tools_dialog_open: false,
             about_dialog_open: false,
+
+            find_dialog_open: false,
+            find_query: String::new(),
+            find_match_index: 0,
+            find_focus_requested: false,
 
             oauth_status: HashMap::new(),
         }

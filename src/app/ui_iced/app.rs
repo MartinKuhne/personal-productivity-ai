@@ -81,6 +81,7 @@ use crate::ui_iced::batch_dialog::{BatchDialogState, BatchDialogViewModel, Batch
 use crate::ui_iced::context_menu::{self, ContextRow, ContextTarget};
 use crate::ui_iced::dialogs::{DialogKind, DialogState};
 use crate::ui_iced::editor::EditorViewModel;
+use crate::ui_iced::find_dialog::FindDialogViewModel;
 use crate::ui_iced::fonts;
 use crate::ui_iced::layout;
 use crate::ui_iced::logs::{BackgroundLogsViewModel, ScrollSnapshot};
@@ -228,6 +229,7 @@ impl AppState {
     /// borrow over `&AppState`.
     pub fn rebuild_view_models(&mut self) {
         self.models = ViewModels::from_app(&self.app, &self.overlay);
+        self.overlay.find_open = self.models.find.open;
         self.refresh_hamburger_rects();
         self.refresh_context_rects();
         self.sync_movable_hosts();
@@ -813,6 +815,10 @@ pub struct OverlayState {
     /// either: the `SURFACE_ID_LOGS` arm of `ClosableSurfaces::unwind`
     /// refuses the key.
     pub logs_visible: bool,
+    /// Mirror of [`crate::ui::Dialogs::find_dialog_open`] for z-band escape
+    /// unwinding so [`sync_surfaces`](Self::sync_surfaces) stays a pure
+    /// function of `OverlayState`.
+    pub find_open: bool,
     /// The [`FocusState`] the two Band-1 movable cards register their
     /// control rosters in.
     ///
@@ -855,6 +861,7 @@ impl Default for OverlayState {
             debug_movable: None,
             logs_movable: None,
             logs_visible: false,
+            find_open: false,
             utility_focus: FocusState::new(),
             search: SearchViewModel::new(),
             cursor: None,
@@ -1143,6 +1150,12 @@ impl OverlayState {
                 .as_ref()
                 .map_or_else(Vec::new, |host| vec![host.card()]),
         );
+        sync_surface(
+            &mut self.surfaces,
+            SURFACE_ID_FIND_DIALOG,
+            SurfaceKind::MovableCard,
+            self.find_open,
+        );
     }
 
     /// Closes the **top-most** open floating layer, one layer per call
@@ -1265,6 +1278,7 @@ impl OverlayState {
             about,
             batch,
             debug,
+            find_open,
             surfaces,
             pre_rank,
             ..
@@ -1284,6 +1298,7 @@ impl OverlayState {
             about,
             batch,
             debug,
+            find_open,
             closed: None,
         };
 
@@ -1325,6 +1340,7 @@ struct ClosableSurfaces<'a> {
     about: &'a mut AboutWindowState,
     batch: &'a mut BatchDialogState,
     debug: &'a mut AgentDebugWindowState,
+    find_open: &'a mut bool,
     /// The [`CLOSED_LAYER_*`](CLOSED_LAYER_BATCH) name of the surface that
     /// accepted the walk, once one has.
     closed: Option<&'static str>,
@@ -1390,6 +1406,7 @@ impl ClosableSurfaces<'_> {
             SURFACE_ID_ABOUT => (CLOSED_LAYER_ABOUT, self.about.close()),
             SURFACE_ID_BATCH => (CLOSED_LAYER_BATCH, self.batch.close()),
             SURFACE_ID_AGENT_DEBUG => (CLOSED_LAYER_AGENT_DEBUG, self.debug.close()),
+            SURFACE_ID_FIND_DIALOG => (CLOSED_LAYER_FIND_DIALOG, std::mem::take(self.find_open)),
             // The Background Operations Log is registered for z-order and
             // click-promotion in Band 1, but is deliberately **not** in the
             // `Esc` stack: its visibility is application state owned by
@@ -1486,6 +1503,8 @@ pub enum OverlayLayer {
     Logs,
     /// The agent debug window.
     AgentDebug,
+    /// The modeless in-document find bar (Ctrl+F).
+    FindDialog,
     /// The tools dialog.
     Tools,
     /// The About window, third-party credits list included.
@@ -1509,6 +1528,10 @@ pub const CLOSED_LAYER_TOOLS: &str = "tools";
 /// Layer name [`OverlayState::close_topmost`] reports for the agent debug
 /// window ([UI-056], UI-048).
 pub const CLOSED_LAYER_AGENT_DEBUG: &str = "agent_debug";
+
+/// Layer name [`OverlayState::close_topmost`] reports for the in-document find
+/// overlay (Ctrl+F).
+pub const CLOSED_LAYER_FIND_DIALOG: &str = "find_dialog";
 
 /// Layer name [`OverlayState::close_topmost`] reports for the small
 /// name-entry / move / delete-confirmation dialog ([UI-056]).
@@ -1577,6 +1600,9 @@ pub const SURFACE_ID_AGENT_DEBUG: &str = "overlay.agent_debug";
 /// `ClosableSurfaces::unwind` arm for this id, which declines the key.
 pub const SURFACE_ID_LOGS: &str = "overlay.logs";
 
+/// Registry id of the modeless in-document find overlay (Ctrl+F).
+pub const SURFACE_ID_FIND_DIALOG: &str = "overlay.find_dialog";
+
 /// The z-ordered set of showing layers, bottom-most first.
 ///
 /// The order is the draw order: the context menu sits above the panels, the
@@ -1601,6 +1627,9 @@ pub fn mounted_layers(overlay: &OverlayState, models: &ViewModels) -> Vec<Overla
     }
     if models.debug.visible {
         layers.push(OverlayLayer::AgentDebug);
+    }
+    if models.find.open {
+        layers.push(OverlayLayer::FindDialog);
     }
     if overlay.tools.is_open() {
         layers.push(OverlayLayer::Tools);
@@ -1644,6 +1673,8 @@ pub struct ViewModels {
     pub about: AboutViewModel,
     /// Third-party attributions card.
     pub attributions: AttributionsViewModel,
+    /// In-document find overlay (Ctrl+F).
+    pub find: FindDialogViewModel,
 }
 
 impl ViewModels {
@@ -1742,6 +1773,7 @@ impl ViewModels {
             batch,
             about: AboutViewModel::from_build(),
             attributions: AttributionsViewModel::from_catalog(),
+            find: FindDialogViewModel::from_app(app, overlay.modifiers.shift()),
         }
     }
 }

@@ -215,8 +215,11 @@ pub struct RenderContext<'a> {
     pub table_padding: TablePadding,
     /// Text measurer the solver runs against.
     pub measurer: IcedTextMeasurer<'a>,
-    /// Active content-search term; marks the first matching block.
+    /// Active content-search term; highlights matches and marks the active match block.
     pub search_term: Option<&'a str>,
+    /// Zero-based matching-block ordinal that is the active find target
+    /// (`scroll_to_me = true` and active-match highlight colour).
+    pub active_match_index: usize,
 }
 
 impl RenderContext<'static> {
@@ -231,6 +234,7 @@ impl RenderContext<'static> {
             table_padding: TablePadding::ZERO,
             measurer: IcedTextMeasurer::heuristic(TextMetrics::FASTMD),
             search_term: None,
+            active_match_index: 0,
         }
     }
 }
@@ -256,6 +260,14 @@ impl<'a> RenderContext<'a> {
         self.search_term = Some(term);
         self
     }
+
+    /// Sets the zero-based matching-block ordinal that receives active-match
+    /// emphasis and `scroll_to_me = true`.
+    #[must_use]
+    pub fn with_active_match(mut self, index: usize) -> Self {
+        self.active_match_index = index;
+        self
+    }
 }
 
 /// Whether one inline element's text carries `term_lower`.
@@ -263,27 +275,13 @@ impl<'a> RenderContext<'a> {
 /// Images are excluded because their placeholder is not searchable text.
 #[must_use]
 pub fn inline_elems_contain(elems: &[InlineElem], term_lower: &str) -> bool {
-    elems.iter().any(|elem| match elem {
-        InlineElem::Text(text, _) => text.to_lowercase().contains(term_lower),
-        InlineElem::Link(_, label) => label.to_lowercase().contains(term_lower),
-        InlineElem::Html(html) => html.to_lowercase().contains(term_lower),
-        InlineElem::Image(_) | InlineElem::SoftBreak => false,
-    })
+    crate::ui::find_dialog::inline_elems_contain(elems, term_lower)
 }
 
 /// Whether an event's rendered content contains `term_lower`.
 #[must_use]
 pub fn event_contains(event: &RenderEvent, term_lower: &str) -> bool {
-    match event {
-        RenderEvent::FlushInline { elems, .. } => inline_elems_contain(elems, term_lower),
-        RenderEvent::CodeBlock { content, .. } => content.to_lowercase().contains(term_lower),
-        RenderEvent::Heading { elems, .. } => inline_elems_contain(elems, term_lower),
-        RenderEvent::Table(rows) => rows.iter().any(|row| {
-            row.iter()
-                .any(|cell| inline_elems_contain(cell, term_lower))
-        }),
-        RenderEvent::Space(_) | RenderEvent::Separator => false,
-    }
+    crate::ui::find_dialog::render_event_contains_query(event, term_lower)
 }
 
 /// Maps the parser's event stream onto render blocks.
@@ -297,12 +295,34 @@ pub fn blocks_from_events(
     available_width: f32,
     ctx: &RenderContext<'_>,
 ) -> Vec<RenderBlock> {
-    let term = ctx.search_term.map(|term| term.to_lowercase());
+    let term = ctx
+        .search_term
+        .filter(|term| !term.trim().is_empty())
+        .map(str::to_lowercase);
     let mut blocks = Vec::with_capacity(events.len());
     let mut task_index = 0usize;
-    let mut search_matched = false;
+    let mut match_ordinal = 0usize;
 
     for event in events {
+        if let RenderEvent::Heading { elems, .. } = event
+            && heading::is_blank_heading(elems)
+        {
+            continue;
+        }
+
+        let is_match = term
+            .as_deref()
+            .is_some_and(|term| event_contains(event, term));
+        let scroll_to_me = if is_match {
+            let is_target = match_ordinal == ctx.active_match_index;
+            match_ordinal += 1;
+            is_target
+        } else {
+            false
+        };
+
+        let active_term = if is_match { term.as_deref() } else { None };
+
         let kind = match event {
             RenderEvent::FlushInline {
                 elems,
@@ -311,8 +331,12 @@ pub fn blocks_from_events(
                 indent,
                 list_ordinal,
             } => {
+                let mut spans = inline::spans_from_inline(elems, inline::BODY_SIZE, ctx.palette);
+                if let Some(q) = active_term {
+                    spans = inline::highlight_spans(spans, q, scroll_to_me, ctx.palette);
+                }
                 let block = BlockKind::Paragraph {
-                    spans: inline::spans_from_inline(elems, inline::BODY_SIZE, ctx.palette),
+                    spans,
                     indent: *indent,
                     marker: needs_bullet.then(|| match list_ordinal {
                         Some(ordinal) => ListMarker::Ordinal(*ordinal),
@@ -329,35 +353,48 @@ pub fn blocks_from_events(
                 block
             }
             RenderEvent::CodeBlock { language, content } => {
-                BlockKind::Code(code::code_block_model(language.as_deref(), content))
+                BlockKind::Code(code::code_block_model_with_search(
+                    language.as_deref(),
+                    content,
+                    active_term,
+                    scroll_to_me,
+                    ctx.palette,
+                ))
             }
             RenderEvent::Heading { level, elems } => {
-                if heading::is_blank_heading(elems) {
-                    continue;
+                let mut spans = heading::heading_spans(elems, *level, ctx.palette);
+                if let Some(q) = active_term {
+                    spans = inline::highlight_spans(spans, q, scroll_to_me, ctx.palette);
                 }
                 BlockKind::Heading {
                     level: *level,
-                    spans: heading::heading_spans(elems, *level, ctx.palette),
+                    spans,
                 }
             }
-            RenderEvent::Table(cells) => BlockKind::Table(table::table_model(
-                cells,
-                available_width,
-                ctx.strategy,
-                ctx.table_padding,
-                &ctx.measurer,
-                ctx.palette,
-            )),
+            RenderEvent::Table(cells) => {
+                let mut model = table::table_model(
+                    cells,
+                    available_width,
+                    ctx.strategy,
+                    ctx.table_padding,
+                    &ctx.measurer,
+                    ctx.palette,
+                );
+                if let Some(q) = active_term {
+                    for row in &mut model.rows {
+                        for cell in row {
+                            let existing = std::mem::take(&mut cell.spans);
+                            cell.spans =
+                                inline::highlight_spans(existing, q, scroll_to_me, ctx.palette);
+                        }
+                    }
+                }
+                BlockKind::Table(model)
+            }
             RenderEvent::Space(amount) => BlockKind::Spacer(*amount),
             RenderEvent::Separator => BlockKind::Separator,
         };
 
-        let scroll_to_me = term
-            .as_deref()
-            .is_some_and(|term| !search_matched && event_contains(event, term));
-        if scroll_to_me {
-            search_matched = true;
-        }
         blocks.push(RenderBlock { kind, scroll_to_me });
     }
 

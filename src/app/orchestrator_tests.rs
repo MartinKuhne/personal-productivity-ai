@@ -2629,7 +2629,7 @@ fn file_loaded_err_clears_the_document_when_that_file_is_the_loaded_one() {
     orch.tabs.current_markdown = "# Gone\n\nBody".to_string();
     orch.tabs.toc = crate::markdown::build_toc(&orch.tabs.current_markdown);
     orch.tabs.scroll_to_header_id = Some("Gone".to_string());
-    orch.tabs.scroll_to_search = Some("needle".to_string());
+    orch.tabs.scroll_to_search = Some(crate::ui::SearchJump::from("needle"));
     orch.pending_file_load = Some(path.clone());
     assert!(
         !orch.tabs.toc.is_empty(),
