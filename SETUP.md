@@ -72,9 +72,9 @@ docker compose -f deploy/docker-compose.yml up -d
 ```
 
 - **Qdrant Web Dashboard**: [http://localhost:6333/dashboard](http://localhost:6333/dashboard) (gRPC API on port `6334`)
-- **SearXNG Search Web UI & API**: [http://localhost:3001](http://localhost:3001)
+- **SearXNG Search Web UI & API**: [http://localhost:3001](http://localhost:3001) (bound to `127.0.0.1` by default; matches FastMD's default `searxng_url`)
 
-An environment template is provided at [`deploy/.env.example`](file:///C:/Users/mkuhn/src/ppai.dev2/deploy/.env.example).
+Optional environment overrides (ports, `SEARXNG_SECRET`, `SEARXNG_CONTACT_URL`) are documented in [`deploy/.env.example`](deploy/.env.example). Copy it to `deploy/.env` only if you want to customize the defaults.
 
 ---
 
@@ -122,16 +122,16 @@ models:
     model: "qwen/qwen-2.5-32b-instruct"
     api_url: "http://localhost:1234/v1"
     api_key: "lm-studio"
-    cost: 0.0
-    use_cases:
+    cost: 0
+    use_case:
       - chat
 
   embed-model:
     model: "qwen3-embedding-4b" # or text-embedding-3-small
     api_url: "http://localhost:1234/v1"
     api_key: "lm-studio"
-    cost: 0.0
-    use_cases:
+    cost: 0
+    use_case:
       - embeddings
 ```
 
@@ -158,10 +158,21 @@ qdrant_collection: "fastmd_chunks"
 
 ### Web Search (SearXNG)
 
-FastMD supports SearXNG to perform web searches via its JSON API.
+FastMD supports SearXNG to perform web searches via its JSON API (`/search?q=...&format=json`).
+
+The included [`deploy/docker-compose.yml`](deploy/docker-compose.yml) and [`deploy/searxng-config/settings.yml`](deploy/searxng-config/settings.yml) pre-configure a local SearXNG + Valkey stack with JSON output enabled and a verified set of general-web and reference engines (`google cse`, `bing`, `brave`, `yahoo`, `duckduckgo`, `wikipedia`, `wikidata`) listening on `http://localhost:3001`.
+
+Because FastMD defaults `searxng_url` to `http://localhost:3001`, no `config.yaml` changes are required when using the default Docker Compose setup. To point at a different host or port (or set `null` to disable web search):
 
 ```yaml
 searxng_url: "http://localhost:3001"
+```
+
+Verify that SearXNG is healthy and returning JSON results:
+
+```bash
+curl -s http://localhost:3001/healthz
+curl -s "http://localhost:3001/search?q=rust+programming&format=json"
 ```
 
 ### Email (JMAP)
@@ -221,7 +232,7 @@ The `config.yaml` file supports the following top-level options:
 | `system_prompt_extension` | String (Optional) | `null` | Additional text to append to the AI system prompt. |
 | `inline_editor_enabled` | Boolean | `false` | Enable the built-in inline text editor. |
 | `csv_db_path` | String (Optional) | `null` | Override the default storage location for CSV databases. |
-| `searxng_url` | String (Optional) | `http://localhost:8090` | Endpoint for the SearXNG web search engine. |
+| `searxng_url` | String (Optional) | `http://localhost:3001` | Endpoint for the SearXNG web search engine. |
 | `qdrant_url` | String (Optional) | `http://localhost:6334` | gRPC endpoint for the Qdrant vector database. |
 | `qdrant_collection` | String (Optional) | `fastmd_chunks` | Collection name for vector embeddings. |
 | `qdrant_api_key` | String (Optional) | `null` | Optional API key for authenticated Qdrant instances. |

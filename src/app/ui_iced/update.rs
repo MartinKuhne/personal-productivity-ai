@@ -935,13 +935,21 @@ fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> 
         }
         WindowMessage::Resized { size, .. } => {
             // Keep the logical viewport current, ignoring 0×0 / non-finite
-            // minimize events that would collapse pane-resize math.
+            // minimize events that would collapse pane-resize math. Replay any
+            // remembered side-panel widths so the center pane absorbs window
+            // width changes instead of stretching the side panes by ratio.
             if size.width.is_finite()
                 && size.height.is_finite()
                 && size.width > 0.0
                 && size.height > 0.0
             {
                 state.viewport = size;
+                crate::ui_iced::layout::apply_pane_widths(
+                    &mut state.panes,
+                    &state.band,
+                    &state.app.layout,
+                    size.width,
+                );
             }
             Task::none()
         }
@@ -1433,20 +1441,6 @@ fn reduce_tab(state: &mut AppState, message: TabMessage) {
         }
         TabMessage::ContextMenuClosed => {
             close_context_menu(state);
-        }
-        TabMessage::Entered { path } => {
-            state.overlay.hovered_tab = Some(path);
-        }
-        TabMessage::Left { path } => {
-            // Conditional clear, the same shape INT-10 uses for tree rows.
-            // Tab-to-tab movement publishes both halves in one iced event
-            // pass in tree order, so moving toward the end of the strip
-            // delivers the later tab's `Entered` before this tab's
-            // `Left`. Clearing unconditionally would erase the highlight
-            // that just arrived, in the same tick it appeared.
-            if state.overlay.hovered_tab.as_deref() == Some(path.as_path()) {
-                state.overlay.hovered_tab = None;
-            }
         }
     }
 }

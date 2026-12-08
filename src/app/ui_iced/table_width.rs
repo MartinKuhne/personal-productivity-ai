@@ -229,13 +229,73 @@ const FIRA_SANS_FAMILY_NAME: &str = "Fira Sans";
 /// `Sync` — the `static` below would not compile without it. A poisoned
 /// lock is treated as "no measurement available" and degrades to
 /// [`heuristic_width`] rather than reusing a possibly half-finished cache.
-fn fira_sans_font_system() -> &'static Mutex<cosmic_text::FontSystem> {
-    static FONT_SYSTEM: OnceLock<Mutex<cosmic_text::FontSystem>> = OnceLock::new();
-    FONT_SYSTEM.get_or_init(|| {
-        Mutex::new(cosmic_text::FontSystem::new_with_fonts([
-            cosmic_text::fontdb::Source::Binary(Arc::new(iced_graphics::text::FIRA_SANS_REGULAR)),
-        ]))
-    })
+/// Maximum total entries held in the Fira Sans width cache before clearing to
+/// bound memory usage across long sessions.
+const FIRA_SANS_WIDTH_CACHE_CAPACITY: usize = 8192;
+
+/// Shared `cosmic-text` engine paired with a bounded `(size_bits -> text -> width)`
+/// memoization table so repeated cell tokens avoid re-running HarfBuzz shaping.
+struct FiraSansShaper {
+    font_system: cosmic_text::FontSystem,
+    width_cache: std::collections::HashMap<u32, std::collections::HashMap<String, f32>>,
+    cached_entries: usize,
+}
+
+impl FiraSansShaper {
+    fn new() -> Self {
+        Self {
+            font_system: cosmic_text::FontSystem::new_with_fonts([
+                cosmic_text::fontdb::Source::Binary(Arc::new(
+                    iced_graphics::text::FIRA_SANS_REGULAR,
+                )),
+            ]),
+            width_cache: std::collections::HashMap::new(),
+            cached_entries: 0,
+        }
+    }
+
+    fn measure(&mut self, text: &str, size: f32) -> f32 {
+        let size_bits = size.to_bits();
+        if let Some(&cached) = self
+            .width_cache
+            .get(&size_bits)
+            .and_then(|by_text| by_text.get(text))
+        {
+            return cached;
+        }
+
+        // `Buffer::new_empty` leaves the wrap width unset, so nothing is
+        // wrapped: every paragraph stays on one line and `shape_until_scroll`
+        // shapes the whole buffer rather than a viewport slice.
+        let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(size, size));
+        let attrs =
+            cosmic_text::Attrs::new().family(cosmic_text::Family::Name(FIRA_SANS_FAMILY_NAME));
+        buffer.set_text(
+            &mut self.font_system,
+            text,
+            &attrs,
+            cosmic_text::Shaping::Advanced,
+            None,
+        );
+        let width = buffer.layout_runs().map(|run| run.line_w).sum::<f32>();
+
+        if self.cached_entries >= FIRA_SANS_WIDTH_CACHE_CAPACITY {
+            self.width_cache.clear();
+            self.cached_entries = 0;
+        }
+        self.width_cache
+            .entry(size_bits)
+            .or_default()
+            .insert(text.to_owned(), width);
+        self.cached_entries += 1;
+
+        width
+    }
+}
+
+fn fira_sans_shaper() -> &'static Mutex<FiraSansShaper> {
+    static FONT_SYSTEM: OnceLock<Mutex<FiraSansShaper>> = OnceLock::new();
+    FONT_SYSTEM.get_or_init(|| Mutex::new(FiraSansShaper::new()))
 }
 
 /// Whether the Fira Sans face this module measures with is loaded and
@@ -247,10 +307,11 @@ fn fira_sans_font_system() -> &'static Mutex<cosmic_text::FontSystem> {
 /// [`heuristic_width`] rather than real metrics.
 #[must_use]
 pub fn fira_sans_available() -> bool {
-    let Ok(system) = fira_sans_font_system().lock() else {
+    let Ok(shaper) = fira_sans_shaper().lock() else {
         return false;
     };
-    system
+    shaper
+        .font_system
         .db()
         .query(&cosmic_text::fontdb::Query {
             families: &[cosmic_text::fontdb::Family::Name(FIRA_SANS_FAMILY_NAME)],
@@ -274,31 +335,17 @@ fn usable_width(measured: f32, fallback: f32) -> f32 {
 }
 
 /// Shape `text` in Fira Sans and return the summed advance of every laid
-/// out line.
+/// out line (memoized by `(size.to_bits(), text)`).
 ///
 /// `size` must already be finite and positive — `cosmic-text` asserts a
 /// non-zero line height, so [`fira_sans_width`] validates it first. The
 /// return value is raw: it may be `0.0` (nothing shaped, or a poisoned
 /// lock) or non-finite, and callers must pass it through [`usable_width`].
 fn measured_fira_sans_width(text: &str, size: f32) -> f32 {
-    let Ok(mut font_system) = fira_sans_font_system().lock() else {
+    let Ok(mut shaper) = fira_sans_shaper().lock() else {
         return 0.0;
     };
-
-    // `Buffer::new_empty` leaves the wrap width unset, so nothing is
-    // wrapped: every paragraph stays on one line and `shape_until_scroll`
-    // shapes the whole buffer rather than a viewport slice.
-    let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(size, size));
-    let attrs = cosmic_text::Attrs::new().family(cosmic_text::Family::Name(FIRA_SANS_FAMILY_NAME));
-    buffer.set_text(
-        &mut font_system,
-        text,
-        &attrs,
-        cosmic_text::Shaping::Advanced,
-        None,
-    );
-
-    buffer.layout_runs().map(|run| run.line_w).sum::<f32>()
+    shaper.measure(text, size)
 }
 
 /// Real, renderer-matching single-line text width for the proportional UI

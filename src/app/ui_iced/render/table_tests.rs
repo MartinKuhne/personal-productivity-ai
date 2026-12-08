@@ -762,3 +762,250 @@ fn test_an_empty_model_lays_out_as_an_empty_frame_instead_of_panicking() {
         "a table with no columns renders its frame and nothing else"
     );
 }
+
+#[test]
+fn test_wide_table_scroll_fallback_wraps_long_prose_columns_to_multiple_lines() {
+    use crate::ui_iced::table_width::fira_sans_width;
+
+    let cells = table_cells(&wiki("test/wiki/Travel/long-table-row.md"));
+    let fira = IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD);
+    let model = table_model(
+        &cells,
+        400.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding::ZERO,
+        &fira,
+        palette(),
+    );
+
+    assert!(
+        model.needs_horizontal_scroll,
+        "long-table-row.md should enter horizontal scroll at 400px"
+    );
+
+    // Every multi-word column must stay wrapped near its min_content (longest
+    // token), NOT expand to its unwrapped multi-hundred-pixel single-line width.
+    for (col, &w) in model.column_widths.iter().enumerate() {
+        assert!(
+            w < 250.0,
+            "column {col} expanded to {w:.1}px instead of wrapping in horizontal-scroll fallback"
+        );
+    }
+
+    // Rendered layout must wrap long prose cells onto multiple lines.
+    let rects = measure_cells(&model, Size::new(400.0, 900.0));
+    let tallest_body_cell = rects
+        .iter()
+        .skip(1)
+        .flat_map(|row| row.iter())
+        .map(|r| r.height)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        tallest_body_cell > 2.0 * TextMetrics::FASTMD.line_height,
+        "prose cells in horizontal-scroll fallback must wrap onto multiple lines, got height {tallest_body_cell:.1}px"
+    );
+}
+
+#[test]
+fn test_deficit_strategies_produce_distinct_column_widths_with_fira_sans() {
+    use crate::ui_iced::table_width::fira_sans_width;
+
+    // Three multi-word prose columns so at least two columns enter the wrap set
+    // simultaneously at 520px and every FTWA strategy makes a distinct trade-off.
+    let md = "\
+| ID | Summary | Detailed Description | Implementation Notes |\n\
+| --- | --- | --- | --- |\n\
+| 1 | Short summary with several words to wrap cleanly | This column holds a long prose explanation that wraps gracefully across multiple lines | Extra technical remarks covering layout details and edge cases |\n\
+| 2 | Another medium length summary entry for testing | Second row with several words so the wrap breakpoints differ across columns | Additional implementation remarks with distinct word lengths |\n";
+    let cells = table_cells(md);
+    let fira = IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD);
+
+    let solve_for = |strategy: DeficitStrategy| {
+        table_model(
+            &cells,
+            520.0,
+            strategy,
+            TablePadding::ZERO,
+            &fira,
+            palette(),
+        )
+    };
+
+    let prop = solve_for(DeficitStrategy::ProportionalToSlack);
+    let water = solve_for(DeficitStrategy::BreakpointWaterFill);
+    let ratio = solve_for(DeficitStrategy::WaterFillRatio);
+    let lagrange = solve_for(DeficitStrategy::LagrangePenalty);
+    let hybrid = solve_for(DeficitStrategy::HybridMinPenaltyWaterFill);
+
+    for (name, m) in [
+        ("Proportional", &prop),
+        ("BreakpointWaterFill", &water),
+        ("WaterFillRatio", &ratio),
+        ("LagrangePenalty", &lagrange),
+        ("Hybrid", &hybrid),
+    ] {
+        assert!(
+            !m.needs_horizontal_scroll,
+            "{name} should stay in the deficit regime at 520px, got widths {:?}",
+            m.column_widths
+        );
+    }
+
+    let differs = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 2.0);
+    assert!(
+        differs(&prop.column_widths, &water.column_widths),
+        "BreakpointWaterFill ({:?}) must differ from Proportional ({:?})",
+        water.column_widths,
+        prop.column_widths
+    );
+    assert!(
+        differs(&prop.column_widths, &ratio.column_widths),
+        "WaterFillRatio ({:?}) must differ from Proportional ({:?})",
+        ratio.column_widths,
+        prop.column_widths
+    );
+    assert!(
+        differs(&prop.column_widths, &lagrange.column_widths),
+        "LagrangePenalty ({:?}) must differ from Proportional ({:?})",
+        lagrange.column_widths,
+        prop.column_widths
+    );
+    assert!(
+        differs(&prop.column_widths, &hybrid.column_widths),
+        "Hybrid ({:?}) must differ from Proportional ({:?})",
+        hybrid.column_widths,
+        prop.column_widths
+    );
+}
+
+#[test]
+fn test_tall_wide_table_exposes_interactive_horizontal_scrollbar_within_viewport() {
+    use crate::ui_iced::table_width::fira_sans_width;
+    use iced::mouse;
+    use iced::widget::scrollable;
+    use iced::{Event, Point};
+
+    let cells = table_cells(&wiki("test/wiki/Travel/long-table-row.md"));
+    let fira = IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD);
+    let model = table_model(
+        &cells,
+        360.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding::ZERO,
+        &fira,
+        palette(),
+    );
+    assert!(
+        model.needs_horizontal_scroll,
+        "long-table-row.md must require horizontal scroll at 360px"
+    );
+
+    // Mount inside a vertical scrollable whose height (220px) is much shorter
+    // than the wrapped table (>500px), so the bottom of the table is off-screen.
+    let viewport = Size::new(360.0, 220.0);
+    let host: Element<'static, Message> = scrollable(table_widget(&model))
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into();
+
+    let mut ui =
+        iced_test::Simulator::with_size(iced_test::core::Settings::default(), viewport, host);
+
+    // Drag along the bottom edge of the VISIBLE viewport (y = 214), even though
+    // the table's own bottom edge is far below y = 220.
+    let bar_y = viewport.height - 6.0;
+    ui.point_at(Point::new(40.0, bar_y));
+    let _ = ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    ))]);
+    ui.point_at(Point::new(180.0, bar_y));
+    let _ = ui.simulate([
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: Point::new(180.0, bar_y),
+        }),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ]);
+
+    let translations: Arc<Mutex<Vec<iced::Vector>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&translations);
+    let _ = ui.find(move |candidate: iced_test::selector::Candidate<'_>| {
+        if let iced_test::selector::Candidate::Scrollable {
+            content_bounds,
+            bounds,
+            translation,
+            ..
+        } = candidate
+            && content_bounds.width > bounds.width + 1.0
+            && let Ok(mut list) = sink.lock()
+        {
+            list.push(translation);
+        }
+        None::<()>
+    });
+
+    let found = translations.lock().expect("translation lock").clone();
+    assert!(
+        found.iter().any(|t| t.x > 10.0),
+        "dragging the horizontal scrollbar at the bottom of the visible viewport \
+         must scroll the tall table even when the table's bottom is off-screen; \
+         got translations {found:?}"
+    );
+}
+
+#[test]
+fn test_tall_wide_table_paints_visible_sticky_scrollbar_pixels_in_viewport() {
+    use crate::ui_iced::render::sticky_scroll::SCROLLBAR_HEIGHT;
+    use crate::ui_iced::table_width::fira_sans_width;
+    use hoarfrost::test_helpers::screenshot;
+    use iced::widget::scrollable;
+
+    let cells = table_cells(&wiki("test/wiki/Travel/long-table-row.md"));
+    let fira = IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD);
+    let pal = palette();
+    let model = table_model(
+        &cells,
+        360.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding::ZERO,
+        &fira,
+        pal,
+    );
+    assert!(model.needs_horizontal_scroll);
+
+    let viewport = Size::new(360.0, 220.0);
+    let host: Element<'static, Message> = scrollable(table_widget(&model))
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into();
+
+    let rgba = screenshot(viewport, 1.0, pal.surface, host);
+    let width = viewport.width as usize;
+    let height = viewport.height as usize;
+    let bar_top = (viewport.height - SCROLLBAR_HEIGHT).round() as usize;
+
+    // Count pixels in the sticky scrollbar band at the bottom of the 220px
+    // viewport whose colour matches `palette.text_muted` (the idle thumb fill).
+    let target_r = (pal.text_muted.r * 255.0).round() as i32;
+    let target_g = (pal.text_muted.g * 255.0).round() as i32;
+    let target_b = (pal.text_muted.b * 255.0).round() as i32;
+
+    let mut thumb_pixels = 0usize;
+    for y in bar_top..height {
+        for x in 0..width {
+            let idx = (y * width + x) * 4;
+            let dr = (rgba[idx] as i32 - target_r).abs();
+            let dg = (rgba[idx + 1] as i32 - target_g).abs();
+            let db = (rgba[idx + 2] as i32 - target_b).abs();
+            if dr <= 3 && dg <= 3 && db <= 3 {
+                thumb_pixels += 1;
+            }
+        }
+    }
+
+    assert!(
+        thumb_pixels >= 100,
+        "expected visible sticky horizontal scrollbar thumb pixels in the bottom \
+         {SCROLLBAR_HEIGHT}px of the 220px viewport (table bottom is off-screen), \
+         found only {thumb_pixels} matching pixels"
+    );
+}

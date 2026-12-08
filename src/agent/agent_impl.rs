@@ -63,6 +63,8 @@ fn run_agent_inner(ctx: AgentContext) -> (Vec<serde_json::Value>, usize) {
 
     let mut turn_number: usize = ctx.start_turn;
     let mut prev_messages_len: usize = 0;
+    let compressor =
+        crate::context_compression::ContextCompressor::new(ctx.compression_policy.clone());
     loop {
         if ctx.cancel_flag.load(Ordering::SeqCst) {
             break;
@@ -73,6 +75,7 @@ fn run_agent_inner(ctx: AgentContext) -> (Vec<serde_json::Value>, usize) {
             &mut messages,
             &tools_json,
             &executor,
+            &compressor,
             &mut turn_number,
             &mut prev_messages_len,
         ) {
@@ -98,12 +101,14 @@ enum Turn {
     Failed,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_turn(
     llm: &LLMClient,
     ctx: &AgentContext,
     messages: &mut Vec<serde_json::Value>,
     tools_json: &serde_json::Value,
     executor: &ToolExecutor,
+    compressor: &crate::context_compression::ContextCompressor,
     turn_number: &mut usize,
     prev_messages_len: &mut usize,
 ) -> Turn {
@@ -112,30 +117,64 @@ fn process_turn(
 
     ctx.observer.on_status(AgentStatus::AwaitingLlm);
 
+    let compressed = compressor.compress(messages);
+    let compression_report = compressed.report;
+    if compression_report.compressed_messages > 0 {
+        tracing::info!(
+            name = "agent.context.compressed",
+            turn = turn,
+            compressed_messages = compression_report.compressed_messages,
+            bytes_before = compression_report.bytes_before,
+            bytes_after = compression_report.bytes_after,
+            bytes_saved = compression_report.bytes_saved(),
+            "Compressed previous-turn tool results before LLM request."
+        );
+    }
+
     let tool_count = tools_json.as_array().map(|a| a.len()).unwrap_or(0);
     let delta: Vec<serde_json::Value> = messages[*prev_messages_len..].to_vec();
+    let mut summary = format!(
+        "Turn {} — Outgoing (+{} messages, {} tools)",
+        turn,
+        delta.len(),
+        tool_count
+    );
+    let mut outgoing_payload = serde_json::json!({
+        "model": llm.model_name(),
+        "max_tokens": llm.max_tokens(),
+        "tools": tools_json,
+        "new_messages": delta,
+    });
+    if compression_report.compressed_messages > 0 {
+        summary.push_str(&format!(
+            " (compressed {} tool result(s), saved {} B)",
+            compression_report.compressed_messages,
+            compression_report.bytes_saved()
+        ));
+        if let Some(obj) = outgoing_payload.as_object_mut() {
+            obj.insert(
+                "context_compression".to_string(),
+                serde_json::json!({
+                    "compressed_messages": compression_report.compressed_messages,
+                    "bytes_before": compression_report.bytes_before,
+                    "bytes_after": compression_report.bytes_after,
+                    "bytes_saved": compression_report.bytes_saved(),
+                }),
+            );
+        }
+    }
     let outgoing_entry = AgentDebugEntry {
         turn,
         timestamp: chrono::Local::now(),
         kind: DebugEntryKind::Outgoing,
-        summary: format!(
-            "Turn {} — Outgoing (+{} messages, {} tools)",
-            turn,
-            delta.len(),
-            tool_count
-        ),
-        content: Some(serde_json::json!({
-            "model": llm.model_name(),
-            "max_tokens": llm.max_tokens(),
-            "tools": tools_json,
-            "new_messages": delta,
-        })),
+        summary,
+        content: Some(outgoing_payload),
         row_type: DebugEntryRow::Entry,
     };
     publish_debug(&*ctx.observer, outgoing_entry);
     *prev_messages_len = messages.len();
 
-    let resp_val = match llm.chat_completion(messages, tools_json) {
+    let resp_val = match llm.chat_completion(compressed.messages.as_ref(), tools_json) {
         Ok(v) => v,
         Err(e) => {
             ctx.observer.on_failed(e.user_message());

@@ -45,6 +45,13 @@ This module owns the Local LLM Interface, Tool-Call Agent Loop, and Agent Behavi
 * [AGENT-032] When the vector-search feature is enabled, the system SHALL produce vector embeddings for indexing and queries through the configured model with the `embeddings` use case (AGENT-005), preferring the lowest `cost` when multiple models are configured.
 * [AGENT-033] Where no model with the `embeddings` use case is configured, the system SHALL disable vector indexing and SHALL report the reason in the background log.
 
+### Context Compression
+
+* [AGENT-034] When sending a multi-turn or continuation conversation to the LLM, the agent SHALL compress `web_fetch` tool results from previous completed turns into concise, restorable summaries while leaving the current active turn's tool results verbatim so the model can process newly fetched pages in full.
+* [AGENT-035] When a previous-turn `web_fetch` result is compressed, the summary SHALL retain enough provenance and recovery context (such as the source URL, page heading when available, line counts, and any active pagination cursor) for the agent to re-fetch or continue reading the page on demand, and SHALL preserve external-data boundary markers.
+* [AGENT-036] Context compression SHALL leave tool error responses, non-`web_fetch` tool results, and results that would not shrink verbatim, and SHALL be applied without mutating the canonical session conversation history or conversation logs.
+* [AGENT-037] The web research delegate (`web_delegate`) SHALL apply the same previous-turn `web_fetch` context compression across its internal tool-use rounds, and the system SHALL record compression metrics in structured logs and agent debug entries without logging raw URLs or page content.
+
 ### Agent sessions
 
 * [AGENT-100] When the user first enters an agent prompt, the system SHALL start a new agent session.

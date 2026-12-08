@@ -78,7 +78,7 @@ use crate::ui_iced::hamburger::{
 };
 use crate::ui_iced::message::{
     AgentMessage, BatchDialogMessage, DialogMessage, EditorMessage, LayoutMessage, MenuMessage,
-    Message, SearchMessage, TreeMessage,
+    Message, SearchMessage, TabMessage, TreeMessage,
 };
 use crate::ui_iced::panels::center::{center_panel, tab_select_command};
 use crate::ui_iced::panels::left::{
@@ -750,7 +750,7 @@ fn test_tab_strip_close_button_emits_close_tab() {
     assert_eq!(state.models.center.tabs.len(), 2);
 
     let mut ui = sim(center_panel(&state.models.center));
-    let _ = ui.click(strings::ICON_X);
+    let _ = ui.click(strings::ICON_CLOSE);
 
     assert_eq!(
         messages(ui),
@@ -777,7 +777,7 @@ fn test_second_tab_close_button_emits_close_tab_one() {
     state.rebuild_view_models();
 
     let mut ui = sim(center_panel(&state.models.center));
-    let _ = ui.click(nth_text(strings::ICON_X, 1));
+    let _ = ui.click(nth_text(strings::ICON_CLOSE, 1));
 
     assert_eq!(
         messages(ui),
@@ -845,6 +845,39 @@ fn test_tab_middle_click_closes_that_tab() {
         &messages(ui),
         &Message::Command(crate::bus::events::user_command::UserCommand::CloseTab(1)),
         "a middle click on the second tab must close index 1",
+    );
+}
+
+/// A right click on a tab opens its context menu (UI-026).
+#[test]
+fn test_tab_right_click_opens_context_menu() {
+    let mut state = test_app_state();
+    state
+        .app
+        .tabs_mut()
+        .open_tab(PathBuf::from("/notes/alpha.md"));
+    state
+        .app
+        .tabs_mut()
+        .open_tab(PathBuf::from("/notes/beta.md"));
+    state.rebuild_view_models();
+
+    let mut ui = sim(center_panel(&state.models.center));
+    let bounds = ui
+        .find("beta.md")
+        .expect("beta tab")
+        .visible_bounds()
+        .expect("visible beta tab");
+    ui.point_at(bounds.center());
+    let _ = ui.simulate([
+        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+    ]);
+
+    assert_emitted(
+        &messages(ui),
+        &Message::Tab(TabMessage::ContextMenuOpened { index: 1 }),
+        "right-clicking the second tab must open the context menu for index 1",
     );
 }
 

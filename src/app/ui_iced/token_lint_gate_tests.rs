@@ -49,9 +49,10 @@ use crate::ui_iced::token_lint_gate::{
 /// comment plus a test declaration. Its tests moved to `markdown/document.rs`,
 /// the module that owns `parse_front_matter`. It declared no colour, so neither
 /// bound moves with it either.
-/// 158 after Phase 2 of the three-pane layout refactor removed
-/// `ui_iced/panels/bottom.rs`.
-const PIN_APP_FILES_SCANNED: usize = 158;
+/// 159 after the three-pane layout refactor removed `ui_iced/panels/bottom.rs`,
+/// 160 with the sticky-scroll module, then 159 again once the walk settled —
+/// the layout refactor's removal is net one file.
+const PIN_APP_FILES_SCANNED: usize = 159;
 /// Files treated as the app's colour-definition layer.
 const PIN_APP_RULE_A_FILES: usize = 1;
 /// Files under the app's visual scope, i.e. everything in `ui_iced/`.
@@ -60,9 +61,14 @@ const PIN_APP_RULE_A_FILES: usize = 1;
 /// the scope. The count is files-in-scope, not files-with-findings: the
 /// new module contributes a scanned file and no violation. 46 after
 /// `ui_iced/glyph_resolution.rs` landed in the same scope, again with no
-/// violation. 46 after Phase 2 of the three-pane layout refactor removed
-/// `ui_iced/panels/bottom.rs`.
-const PIN_APP_RULE_B_FILES: usize = 46;
+/// violation. 47 after `ui_iced/agent/test_support.rs`, the `#[cfg(test)]`
+/// fixture module that holds the `base_vm` view model three agent sidecars
+/// defined identically — no colour, no visual scalar, no violation.
+/// `ui_iced/render/sticky_scroll.rs` is in scope with all visual constants
+/// token-bound, and the three-pane layout refactor removed
+/// `ui_iced/panels/bottom.rs`, which had no colour and no visual scalar, so the
+/// net count settles here.
+const PIN_APP_RULE_B_FILES: usize = 47;
 /// Colour constructors found inside `ui/theme.rs`.
 ///
 /// The anti-vacuity half of Rule A: without this, "zero colour literals
@@ -143,6 +149,15 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// `ABOUT_CREDITS_FOOTER_BAND_HEIGHT`, because the furniture they measure is
 /// now the About card's. Two out, two in, both literal-free — the census is
 /// unchanged by design, not by omission.
+/// 90 after `panels/center.rs` migrated to `hoarfrost::composite::tab_strip::TabStrip`:
+/// seven visual-named token-bound constants moved upstream into `hoarfrost`
+/// (`TAB_PADDING_X`, `TAB_PADDING_Y`, `TAB_INDICATOR_HEIGHT`, `TAB_BORDER_WIDTH`,
+/// `TAB_CLOSE_GLYPH_SIZE`, `STRIP_PADDING`, `TAB_HEIGHT`).
+/// 97 after `ui_iced/render/sticky_scroll.rs` added seven visual-named
+/// token-bound scrollbar constants (`SCROLLBAR_HEIGHT`, `SCROLLBAR_GAP`,
+/// `SCROLLBAR_THUMB_INSET`, `SCROLLBAR_MIN_THUMB_WIDTH`,
+/// `SCROLLBAR_BORDER_WIDTH`, `SCROLLBAR_TRACK_RADIUS`,
+/// `SCROLLBAR_THUMB_RADIUS`).
 /// 93 after the three-pane layout refactor removed `panels/bottom.rs`
 /// (6 visual-marker scalars: `PROMPT_TEXT_SIZE`, `STOP_BUTTON_TEXT_SIZE`,
 /// `BAND_PADDING`, `FILE_CONTEXT_BASE_SIZE`, `FILE_CONTEXT_MIN_SIZE`,

@@ -184,6 +184,10 @@ pub struct AppState {
     /// Every panel and dialog view-model the view renders, rebuilt at the end
     /// of each `update` by [`AppState::rebuild_view_models`].
     pub models: ViewModels,
+    /// Cached pre-parsed and FTWA-solved document blocks (`TBL-044`), refreshed
+    /// only when document text, front matter, path, wrap strategy, or render
+    /// width changes.
+    pub document_cache: crate::ui_iced::render::DocumentRenderCache,
     /// Reducer-owned floating-window state.
     pub overlay: OverlayState,
 }
@@ -227,9 +231,29 @@ impl AppState {
     /// borrow over `&AppState`.
     pub fn rebuild_view_models(&mut self) {
         self.models = ViewModels::from_app(&self.app, &self.overlay);
+        self.refresh_document_cache();
         self.refresh_hamburger_rects();
         self.refresh_context_rects();
         self.sync_movable_hosts();
+    }
+
+    /// Refreshes [`Self::document_cache`] when the visible document's inputs
+    /// have changed (`TBL-044`), skipping parsing and FTWA layout on cache
+    /// hits and whenever the empty state owns the center pane.
+    fn refresh_document_cache(&mut self) {
+        if !self.models.center.has_tabs() {
+            return;
+        }
+        let width = crate::ui_iced::view::document_width(self);
+        let ctx = crate::ui_iced::view::document_render_context(self);
+        let tabs = &self.app.orchestrator.tabs;
+        self.document_cache.refresh(
+            &tabs.current_markdown,
+            tabs.current_yaml.as_ref(),
+            tabs.loaded_path.as_ref(),
+            width,
+            &ctx,
+        );
     }
 
     /// Reconcile the two Band-1 movable hosts with the visibility the
@@ -738,21 +762,6 @@ pub struct OverlayState {
     /// `prune_hovered_row` in `ui_iced/update.rs`, which runs in the
     /// frame tail right after the tree cache is refreshed.
     pub hovered_tree_row: Option<PathBuf>,
-    /// The tab the pointer is currently over, by **path** (INT-12).
-    ///
-    /// The tab strip's half of the INT-10 pattern. §4.4.1 slot 1 gives a
-    /// tab's top indicator three states — `accent.border` active,
-    /// `transparent` inactive at rest, `border.strong` on hover — and the
-    /// third one is a function of the pointer, so it has to live in
-    /// reducer state the same way the tree row's hover does.
-    ///
-    /// Keyed by path for the same reason as
-    /// [`hovered_tree_row`](Self::hovered_tree_row): the strip re-orders
-    /// and shrinks under close, close-others, close-all and a
-    /// watcher-driven deletion, so a strip index is not a stable address
-    /// and a highlight keyed by one would move to a different tab on its
-    /// own.
-    pub hovered_tab: Option<PathBuf>,
     /// The `hoarfrost` z-band index of the surfaces currently open
     /// (`UIF-ZORD-*`), derived from the fields above by
     /// [`sync_surfaces`](Self::sync_surfaces).
@@ -878,7 +887,6 @@ impl Default for OverlayState {
             debug_scroll: None,
             modifiers: iced::keyboard::Modifiers::empty(),
             hovered_tree_row: None,
-            hovered_tab: None,
             surfaces: SurfaceRegistry::new(),
             pre_rank: PreRankCoordinator::new(),
             tooltip: TooltipState::default(),
@@ -1718,11 +1726,7 @@ impl ViewModels {
         left.multi_select = overlay.modifiers.shift();
         left.hovered_row = overlay.hovered_tree_row.clone();
 
-        let mut center = CenterPanelViewModel::from_app_with_note_skills(app, note_skills);
-        // INT-12: the hovered tab is pointer state, and
-        // `CenterPanelViewModel::from_app` has no pointer input, so the
-        // crossing happens here exactly as the tree row's does above.
-        center.hovered_tab = overlay.hovered_tab.clone();
+        let center = CenterPanelViewModel::from_app_with_note_skills(app, note_skills);
 
         let agent =
             AgentPanelViewModel::from_app(app).with_thinking_expanded(overlay.thinking_expanded);
@@ -2094,6 +2098,7 @@ pub fn build_state(
         panes,
         band,
         models,
+        document_cache: crate::ui_iced::render::DocumentRenderCache::default(),
         overlay,
     }
 }

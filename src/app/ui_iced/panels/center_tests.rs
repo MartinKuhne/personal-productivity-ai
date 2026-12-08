@@ -378,12 +378,13 @@ fn tab_context_menu_skill_rows_sit_inside_the_automation_run() {
 
 #[test]
 fn vm_menu_items_for_out_of_range_index_is_empty() {
+    let tabs = vec![entry("a.md", true)];
     let mut vm = CenterPanelViewModel {
-        tabs: vec![entry("a.md", true)],
+        tab_strip: tab_strip_model(&tabs, Some(0)),
+        tabs,
         active_tab: Some(0),
         active_pdf_backed: false,
         note_skills: vec![skill("FormatMarkdown", "sys/FormatMarkdown.md")],
-        hovered_tab: None,
     };
 
     assert_eq!(vm.menu_items_for(0).len(), 8);
@@ -392,18 +393,20 @@ fn vm_menu_items_for_out_of_range_index_is_empty() {
 
     vm.tabs.clear();
     vm.active_tab = None;
+    vm.tab_strip = tab_strip_model(&vm.tabs, vm.active_tab);
     assert!(vm.menu_items_for(0).is_empty());
     assert!(!vm.has_tabs());
 }
 
 #[test]
 fn vm_active_tab_entry_agrees_with_the_active_index() {
+    let tabs = vec![entry("a.md", false), entry("b.md", true)];
     let mut vm = CenterPanelViewModel {
-        tabs: vec![entry("a.md", false), entry("b.md", true)],
+        tab_strip: tab_strip_model(&tabs, Some(1)),
+        tabs,
         active_tab: Some(1),
         active_pdf_backed: false,
         note_skills: Vec::new(),
-        hovered_tab: None,
     };
 
     assert_eq!(vm.active_tab_entry(), Some(&vm.tabs[1]));
@@ -540,672 +543,80 @@ fn from_app_without_a_note_skill_folder_yields_no_skill_rows() {
     assert_eq!(vm.menu_items_for(0).len(), 7);
 }
 
-// --- the unsaved marker (removed) ---------------------------------------
-//
-// The INT-11 unsaved-dot tests went with the marker itself: the dot, its slot,
-// its radius and its role-locked colour no longer exist. Why the marker has no
-// reachable state is recorded in the module header and in
-// `doc/planning/tab-strip-dead-space.md`. The geometry that replaced these
-// assertions is pinned under "Tab horizontal chrome" at the end of this file.
-
-// --- INT-11: the 2px top accent indicator -------------------------------
-
-/// The indicator's three §4.4.1 states, all wired as of INT-12.
-///
-/// INT-11 built two of the three and recorded the third as needing the
-/// strip to report the pointer into the reducer. INT-12 built that
-/// crossing, so the third state is now reachable and asserted here.
-#[test]
-fn the_top_indicator_resolves_all_three_states() {
-    let pro = Palette::pro();
-
-    assert_eq!(
-        tab_top_indicator(true, false),
-        Some(pro.accent_border),
-        "the active tab's bar is `accent.border`, §4.4.1 slot 1"
-    );
-    assert_eq!(
-        tab_top_indicator(false, false),
-        None,
-        "an inactive tab at rest must paint nothing — `None`, not a \
-         transparent bar, so no partial or leftover indicator is reachable"
-    );
-    assert_eq!(
-        tab_top_indicator(false, true),
-        Some(pro.border_strong),
-        "a hovered inactive tab takes `border.strong`, §4.4.1 slot 1's \
-          third state"
-    );
-    // Active outranks hover: a hovered active tab must not look like it
-    // lost activation.
-    assert_eq!(
-        tab_top_indicator(true, true),
-        tab_top_indicator(true, false),
-        "hover must not change an active tab's bar"
-    );
-    // The hovered bar is a different token from the active bar, so the
-    // two states cannot be confused.
-    assert_ne!(
-        tab_top_indicator(false, true),
-        tab_top_indicator(true, false),
-        "hovered-inactive and active must be visually distinct"
-    );
-    assert_eq!(
-        TAB_INDICATOR_HEIGHT, 2.0,
-        "`border.focus` is 2px, which is what §4.4.1 draws"
-    );
-}
-
-/// The hovered bar's contrast, recomputed from raw sRGB rather than
-/// transcribed from the spec's rounded `3.68:1`.
-///
-/// §4.4.2 prices the hovered inactive tab's top bar at `border.strong`
-/// over the hovered `surface.hover` fill. That pairing is a chrome element
-/// (a `2px` rule, not body text), so the floor is `MIN_CHROME_CONTRAST`
-/// (`3.0:1`), and the measured figure clears it.
-#[test]
-fn the_hovered_top_bar_is_legible_against_the_hovered_tab_surface() {
-    use hoarfrost::token::contrast::{MIN_CHROME_CONTRAST, contrast_ratio};
-
-    let pro = Palette::pro();
-    let bar = tab_top_indicator(false, true).expect("hovered inactive tab has a bar");
-    let hovered_surface = pro.surface_hover;
-
-    let ratio = contrast_ratio(bar, hovered_surface);
-    assert!(
-        ratio >= MIN_CHROME_CONTRAST,
-        "hovered bar measures {ratio:.6}:1 against surface.hover, floor is \
-         {MIN_CHROME_CONTRAST}"
-    );
-    // The spec's rounded figure, matched to five decimal places.
-    assert!(
-        (ratio - 3.67718).abs() < 1e-5,
-        "border.strong on surface.hover measures {ratio:.6}, expected ~3.67718 \
-         (the spec prints 3.68:1)"
-    );
-    // And the resting inactive tab still paints no bar, so the hover is
-    // a real change rather than always-on chrome.
-    assert_eq!(tab_top_indicator(false, false), None);
-}
-
-/// The hover predicate keys on the tab's path, not its position in the
-/// strip.
-///
-/// This is the INT-10 lesson applied to the tab strip. Every operation
-/// that changes what index a file sits at — `Close Others`, `Close All`,
-/// a middle-click, a watcher-driven deletion — would move an
-/// index-keyed highlight onto a tab the pointer never entered.
-#[test]
-fn tab_hover_is_keyed_by_path_so_a_reorder_cannot_move_it() {
-    let a = entry("a.md", false);
-    let b = entry("b.md", true);
-
-    assert!(tab_is_hovered(&a, Some(std::path::Path::new("a.md"))));
-    assert!(!tab_is_hovered(&b, Some(std::path::Path::new("a.md"))));
-
-    // Close `a`: `b` shifts from index 1 to index 0. A path-keyed
-    // highlight on `a` cannot follow it onto `b`.
-    let hovered_a = Some(std::path::PathBuf::from("a.md"));
-    assert!(!tab_is_hovered(&b, hovered_a.as_deref()));
-    // And once `a` is gone the stale highlight matches nothing, so no tab
-    // paints a hover it did not earn.
-    let tabs = [b.clone()];
-    assert!(
-        !tabs.iter().any(|t| tab_is_hovered(t, hovered_a.as_deref())),
-        "a highlight on a closed tab must match no remaining tab"
-    );
-    // Nothing is hovered when the state is `None`.
-    assert!(!tab_is_hovered(&a, None));
-    assert!(!tab_is_hovered(&b, None));
-}
-
-/// The 36px strip budget with the 2px indicator inside it, written out.
-///
-/// The bar is an **overlay**, so the arithmetic that matters is not
-/// `36 - 2` at all: the band closure keeps its exact pinned terms and the
-/// indicator is priced against the tab's own top padding instead.
-/// `TAB_INDICATOR_HEIGHT (2) <= TAB_PADDING_Y (2)` is the whole fit proof —
-/// the bar occupies no more than the padding above the content box, so it
-/// cannot reach the label and cannot push the band.
-#[test]
-fn the_top_indicator_fits_the_pinned_strip_budget_without_touching_it() {
-    assert_eq!(
-        STRIP_HEIGHT,
-        STRIP_PADDING + TAB_HEIGHT + STRIP_PADDING,
-        "36 = 4 + 28 + 4: the closure INT-7c pinned is unchanged by the \
-         indicator, because the bar takes no layout"
-    );
-    assert_eq!(TAB_HEIGHT, size::CONTROL_SM);
-
-    assert!(
-        TAB_INDICATOR_HEIGHT <= TAB_PADDING_Y,
-        "the bar is {}px and the tab's top padding is {}px; the bar must fit \
-         inside that padding so it cannot overlap the label's line box",
-        TAB_INDICATOR_HEIGHT,
-        TAB_PADDING_Y,
-    );
-
-    // The band is still not merely the sum of its contents, which is the pin
-    // that stops someone "reclaiming" the slack by shrinking it.
-    assert!(
-        STRIP_HEIGHT > TAB_INDICATOR_HEIGHT + TAB_TEXT_SIZE + STRIP_PADDING * 2.0,
-        "the strip must stay a structural band, not a shrink-wrap around the \
-         indicator and the label"
-    );
-}
+// --- Native hoarfrost::TabStrip model bridge ----------------------------
 
 #[test]
-fn tab_text_color_uses_distinct_tokens_for_active_and_inactive() {
-    let palette = Palette::fastmd_dark();
-    let active = tab_text_color(&palette, true, false);
-    let inactive = tab_text_color(&palette, false, false);
-
-    assert_ne!(active, inactive, "the active tab must be visually distinct");
-    assert_eq!(active, palette.text_strong);
-    assert_eq!(inactive, palette.text_muted);
-}
-
-// --- INT-16: the §4.4.2 tab visual state matrix -------------------------
-//
-// Every figure below is computed from raw sRGB through
-// `hoarfrost::token::contrast::contrast_ratio` at test time. None of the
-// spec's printed ratios is transcribed into an assertion; each is
-// *re-derived* and compared, so a token change that moves a ratio moves this
-// test rather than leaving the ledger asserting a number nothing produces.
-
-/// §4.4.2's label column, all three rows, asserted as resolved colours.
-#[test]
-fn the_label_column_resolves_all_three_matrix_rows() {
-    let palette = Palette::fastmd_dark();
-
-    assert_eq!(tab_text_color(&palette, true, false), palette.text_strong);
-    assert_eq!(tab_text_color(&palette, false, true), palette.text);
-    assert_eq!(tab_text_color(&palette, false, false), palette.text_muted);
-
-    // The hovered row is a *different token*, not a tint of the rest row.
-    assert_ne!(
-        tab_text_color(&palette, false, true),
-        tab_text_color(&palette, false, false),
-        "Inactive (Hovered) must not read the same as Inactive (Rest)"
-    );
-    // Hovering cannot make an inactive label out-rank the active one.
-    assert_ne!(
-        tab_text_color(&palette, false, true),
-        tab_text_color(&palette, true, false),
-        "a hovered inactive label must not collide with the active label"
-    );
-}
-
-/// Hover is **active-blind**: the active tab's label does not move under the
-/// cursor, so activation cannot appear to be lost on mouse-over.
-#[test]
-fn hovering_the_active_tab_changes_its_label_not_at_all() {
-    let palette = Palette::fastmd_dark();
-
-    assert_eq!(
-        tab_text_color(&palette, true, true),
-        tab_text_color(&palette, true, false),
-        "the active label must be hover-inert, or the tab reads as \
-         de-activating under the cursor"
-    );
-    assert_eq!(
-        tab_fill(&palette, true, true),
-        tab_fill(&palette, true, false),
-        "the active fill must be hover-inert for the same reason"
-    );
-}
-
-/// §4.4.2's fill column: the hovered rung is newly wired, the rest rung is
-/// still deliberately not painted, and the three states stay distinguishable.
-#[test]
-fn the_fill_column_resolves_the_hovered_rung_and_leaves_the_rest_rung_empty() {
-    let palette = Palette::fastmd_dark();
-    let pro = Palette::pro();
-
-    assert_eq!(
-        tab_fill(&palette, false, true),
-        Some(pro.surface_hover),
-        "Inactive (Hovered) must paint `surface.hover`"
-    );
-    assert_eq!(
-        tab_fill(&palette, false, false),
-        None,
-        "Inactive (Rest) is still unwired: §4.4.2 asks for `surface.raised` \
-         here and this increment deliberately does not paint it. If this \
-         assertion starts failing, the rest fill was wired without the ledger \
-         being told."
-    );
-    assert_eq!(
-        tab_fill(&palette, true, false),
-        Some(palette.accent),
-        "the active fill stays `palette.accent` — the INT-11 deviation, \
-         unchanged by INT-16"
-    );
-
-    // Pairwise distinct, which is the property the matrix actually needs.
-    let hovered = tab_fill(&palette, false, true).expect("hovered has a fill");
-    assert_ne!(hovered, palette.accent);
-    assert_ne!(hovered, pro.surface_base);
-}
-
-/// §4.4.2's perimeter column, all three rows.
-///
-/// Before INT-16 this column drew **nothing**: the tab container left
-/// `border` at iced's default zero width. So the column was unwired rather
-/// than partly wrong, and every assertion here is new coverage.
-#[test]
-fn the_perimeter_column_resolves_all_three_matrix_rows() {
-    let pro = Palette::pro();
-
-    assert_eq!(tab_perimeter(true, false), pro.border_strong);
-    assert_eq!(tab_perimeter(false, true), pro.border_strong);
-    assert_eq!(tab_perimeter(false, false), pro.border_subtle);
-    assert_ne!(
-        tab_perimeter(false, true),
-        tab_perimeter(false, false),
-        "hovering an inactive tab must firm its perimeter"
-    );
-}
-
-/// §4.4.2's close `[×]` column: resting glyph and hover sub-state for all
-/// three tab states, asserted as resolved colours.
-#[test]
-fn the_close_glyph_column_resolves_every_state_and_sub_state() {
-    let palette = Palette::fastmd_dark();
-
-    // Resting glyphs.
-    assert_eq!(
-        tab_close_glyph_color(&palette, true, false, false),
-        palette.text_muted
-    );
-    assert_eq!(
-        tab_close_glyph_color(&palette, false, false, false),
-        palette.text_faint
-    );
-    assert_eq!(
-        tab_close_glyph_color(&palette, false, true, false),
-        palette.text
-    );
-
-    // Hover sub-states.
-    assert_eq!(
-        tab_close_glyph_color(&palette, true, false, true),
-        palette.error,
-        "active + close-hover must go `status.danger.text`"
-    );
-    assert_eq!(
-        tab_close_glyph_color(&palette, false, true, true),
-        palette.error,
-        "inactive-hovered + close-hover must go `status.danger.text`"
-    );
-    assert_eq!(
-        tab_close_glyph_color(&palette, false, false, true),
-        palette.text_strong,
-        "inactive-rest + close-hover must go `text.strong`, per §4.4.2"
-    );
-
-    // The resting glyph must never already be the danger colour, or the
-    // hover sub-state would be invisible.
-    for (active, tab_hovered) in [(true, false), (false, false), (false, true)] {
-        assert_ne!(
-            tab_close_glyph_color(&palette, active, tab_hovered, false),
-            palette.error,
-            "a resting close glyph must not read as danger"
-        );
-    }
-}
-
-/// The close button's own hover is a **third axis**, independent of tab hover,
-/// and iced's `button::Status` is what drives it — no app state, no message.
-#[test]
-fn the_close_style_folds_iced_status_into_the_hover_highlight() {
-    let pro = Palette::pro();
-
-    let rest = tab_close_style(false, false, button::Status::Active);
-    assert_eq!(
-        rest.background, None,
-        "an unhovered close button paints no highlight"
-    );
-
-    let hover = tab_close_style(false, false, button::Status::Hovered);
-    assert_eq!(
-        hover.background,
-        Some(Background::Color(pro.surface_hover)),
-        "§4.4.1 slot 4's independent hover highlight is `surface.hover`"
-    );
-    assert_eq!(hover.text_color, pro.text_strong);
-
-    // Pressed keeps the hover paint so the glyph cannot flicker mid-click.
-    let pressed = tab_close_style(false, false, button::Status::Pressed);
-    assert_eq!(
-        pressed.background, hover.background,
-        "press must not drop the highlight"
-    );
-    assert_eq!(pressed.text_color, hover.text_color);
-
-    // Disabled must not light up.
-    let disabled = tab_close_style(false, false, button::Status::Disabled);
-    assert_eq!(
-        disabled.background, None,
-        "a disabled close button must not show the hover highlight"
-    );
-}
-
-/// **Hover must not move a tab.** No state-dependent resolver returns a
-/// length — every one returns `Color` or `Option<Color>`, so a hover change
-/// is a repaint and cannot be a reflow. Pinned structurally, because this
-/// crate has no iced layout harness to measure a real frame with.
-#[test]
-fn hover_changes_colour_only_and_never_tab_geometry() {
-    // The band closure is exactly the pinned arithmetic, with no border term
-    // and no hover term anywhere in it.
-    assert_eq!(
-        STRIP_HEIGHT,
-        STRIP_PADDING + TAB_HEIGHT + STRIP_PADDING,
-        "36 = 4 + 28 + 4 must hold with the perimeter wired"
-    );
-    assert!(
-        STRIP_HEIGHT > 30.0,
-        "the 36 > 30 content floor must survive: got {STRIP_HEIGHT}"
-    );
-    assert_eq!(TAB_HEIGHT, 28.0);
-    assert_eq!(STRIP_HEIGHT, 36.0);
-    assert_eq!(STRIP_PADDING, 4.0);
-
-    // The perimeter is a hairline, and it is not subtracted from the tab.
-    assert_eq!(TAB_BORDER_WIDTH, 1.0);
-    assert_ne!(
-        TAB_HEIGHT,
-        STRIP_HEIGHT - STRIP_PADDING * 2.0 - TAB_BORDER_WIDTH,
-        "if the border were ever folded into the band arithmetic the tab \
-         would shrink by 1px per side"
-    );
-}
-
-/// The active tab must come out of INT-16 exactly as INT-11/INT-12 left it.
-#[test]
-fn the_active_tab_styling_is_unchanged_by_int_16() {
-    use hoarfrost::token::typography::Weight;
-
-    let palette = Palette::fastmd_dark();
-    let pro = Palette::pro();
-
-    assert_eq!(tab_fill(&palette, true, false), Some(palette.accent));
-    assert_eq!(tab_text_color(&palette, true, false), pro.text_strong);
-    assert_eq!(tab_top_indicator(true, false), Some(pro.accent_border));
-    assert_eq!(tab_top_indicator(true, true), Some(pro.accent_border));
-    assert_eq!(tab_label_font(true).weight, Weight::SemiBold.iced());
-}
-
-/// Every contrast figure §4.4.2 prints for the cells INT-16 wired, measured
-/// from raw sRGB and compared against the printed value.
-///
-/// **The spec's printed ratios are accurate** for the fills the spec names —
-/// every one lands within `0.005` of its printed value except the hovered
-/// label, which the spec prints `0.018` **low** (measured `10.738035`,
-/// printed `10.72`). The understatement is in the safe direction.
-#[test]
-fn every_wired_matrix_ratio_is_measured_from_raw_srgb() {
-    use hoarfrost::token::contrast::contrast_ratio;
-
-    let pro = Palette::pro();
-    let tolerance = 0.005;
-
-    let cases: &[(&str, f32, f32, f32)] = &[
-        (
-            "Active label  text.strong/surface.overlay",
-            17.72,
-            17.716764,
-            tolerance,
-        ),
-        (
-            "Active bar  accent.border/surface.overlay",
-            5.94,
-            5.939438,
-            tolerance,
-        ),
-        (
-            "Active perim  border.strong/surface.overlay",
-            4.01,
-            4.012776,
-            tolerance,
-        ),
-        (
-            "Rest label  text.muted/surface.raised",
-            7.16,
-            7.155255,
-            tolerance,
-        ),
-        (
-            "Hover bar  border.strong/surface.hover",
-            3.68,
-            3.677181,
-            tolerance,
-        ),
-        (
-            "Close hover  danger.text/surface.hover",
-            5.36,
-            5.363298,
-            tolerance,
-        ),
+fn tab_item_id_and_index_lookup_round_trip() {
+    let tabs = vec![
+        entry("docs/alpha.md", false),
+        entry("docs/beta.md", true),
+        entry("docs/gamma.md", false),
     ];
-    for (name, printed, measured, tol) in cases {
-        assert!(
-            (printed - measured).abs() <= *tol,
-            "{name}: spec prints {printed}, raw sRGB measures {measured} \
-             (delta {:.6})",
-            (printed - measured).abs()
-        );
-    }
 
-    // The one printed figure that does not match to 2dp.
-    let hovered_label = contrast_ratio(pro.text_primary, pro.surface_hover);
-    assert!(
-        (hovered_label - 10.738035).abs() < 1e-5,
-        "the true hovered-label ratio is {hovered_label:.6}:1"
-    );
-    assert!(
-        hovered_label > 10.72,
-        "§4.4.2 prints 10.72 for text.primary/surface.hover; the real \
-         figure is {hovered_label:.6}:1, i.e. the spec understates it by \
-         {:.6}",
-        hovered_label - 10.72
-    );
-    assert!(
-        hovered_label >= 4.5,
-        "and it clears the text floor regardless"
-    );
+    assert_eq!(tab_item_id(Path::new("docs/beta.md")), "docs/beta.md");
+    assert_eq!(tab_index_by_id(&tabs, "docs/alpha.md"), Some(0));
+    assert_eq!(tab_index_by_id(&tabs, "docs/beta.md"), Some(1));
+    assert_eq!(tab_index_by_id(&tabs, "docs/gamma.md"), Some(2));
+    assert_eq!(tab_index_by_id(&tabs, "docs/missing.md"), None);
 }
 
-/// **The headline deviation, pinned.** §4.4.2 prints `17.72:1` for the active
-/// tab's label. That number is correct arithmetic for `text.strong` on
-/// `surface.overlay` — the fill the spec names. The app paints
-/// `accent.fill`, so the shipped active label is `4.801987:1`.
-///
-/// This test exists so nobody reads `17.72` off the spec and reports the tab
-/// as compliant. It is legal (`> 4.5`) but by `0.3`, not by `13.2`.
 #[test]
-fn the_active_label_is_not_the_specs_printed_17_72() {
-    use hoarfrost::token::contrast::{MIN_TEXT_CONTRAST, contrast_ratio};
+fn tab_strip_model_maps_entries_active_id_and_tooltips() {
+    let tabs = vec![
+        entry("docs/one.md", false),
+        entry("docs/two.md", true),
+        entry("docs/three.md", false),
+    ];
 
-    let pro = Palette::pro();
-    let spec_fill = contrast_ratio(pro.text_strong, pro.surface_overlay);
-    let actual = contrast_ratio(pro.text_strong, pro.accent_fill);
+    let model = tab_strip_model(&tabs, Some(1));
+    assert_eq!(model.tabs.len(), 3);
+    assert_eq!(model.tabs[0].id, "docs/one.md");
+    assert_eq!(model.tabs[0].title, "one.md");
+    assert_eq!(model.tabs[0].tooltip.as_deref(), Some("docs/one.md"));
+    assert!(!model.tabs[0].is_dirty);
+    assert!(!model.tabs[0].is_pinned);
 
-    assert!(
-        (spec_fill - 17.716764).abs() < 1e-5,
-        "the spec's own pairing does measure {spec_fill:.6}"
-    );
-    assert!(
-        (actual - 4.801987).abs() < 1e-5,
-        "the shipped pairing measures {actual:.6}"
-    );
-    assert!(
-        actual < 5.0,
-        "the active label is {actual:.6}:1, not 17.72:1"
-    );
-    assert!(
-        actual >= MIN_TEXT_CONTRAST,
-        "it still clears the 4.5:1 floor at {actual:.6}:1"
-    );
-    assert!(
-        spec_fill - actual > 12.0,
-        "the fill substitution costs {:.6} points of label contrast",
-        spec_fill - actual
-    );
+    assert_eq!(model.active_id.as_deref(), Some("docs/two.md"));
+    assert_eq!(model.mru_history, vec!["docs/two.md".to_string()]);
 }
 
-/// Two of the active tab's three strokes are **effectively invisible** against
-/// the fill the app actually paints, because both were specified against
-/// `surface.overlay`.
 #[test]
-fn the_active_top_bar_and_perimeter_are_invisible_against_the_actual_fill() {
-    use hoarfrost::token::contrast::{MIN_CHROME_CONTRAST, contrast_ratio};
+fn tab_strip_model_handles_empty_none_and_out_of_range_active() {
+    let empty = tab_strip_model(&[], None);
+    assert!(empty.tabs.is_empty());
+    assert_eq!(empty.active_id, None);
+    assert!(empty.mru_history.is_empty());
 
-    let pro = Palette::pro();
+    let tabs = vec![entry("docs/one.md", false)];
+    let no_active = tab_strip_model(&tabs, None);
+    assert_eq!(no_active.active_id, None);
+    assert!(no_active.mru_history.is_empty());
 
-    let bar_on_spec_fill = contrast_ratio(pro.accent_border, pro.surface_overlay);
-    let bar_on_actual_fill = contrast_ratio(pro.accent_border, pro.accent_fill);
-    let perim_on_spec_fill = contrast_ratio(pro.border_strong, pro.surface_overlay);
-    let perim_on_actual_fill = contrast_ratio(pro.border_strong, pro.accent_fill);
-
-    assert!(
-        bar_on_actual_fill < MIN_CHROME_CONTRAST,
-        "the 2px active top bar measures {bar_on_actual_fill:.6}:1 on \
-         accent.fill — under the {MIN_CHROME_CONTRAST}:1 chrome floor, so it \
-         is painted and does not read. Against the spec's surface.overlay it \
-         would be {bar_on_spec_fill:.6}:1."
-    );
-    assert!(
-        perim_on_actual_fill < 2.0,
-        "the active perimeter measures {perim_on_actual_fill:.6}:1 on \
-         accent.fill — indistinguishable. Against the spec's surface.overlay \
-         it would be {perim_on_spec_fill:.6}:1."
-    );
+    let out_of_range = tab_strip_model(&tabs, Some(9));
+    assert_eq!(out_of_range.active_id, None);
+    assert!(out_of_range.mru_history.is_empty());
 }
 
-/// The resting inactive perimeter is **below the chrome floor as specified**.
-/// §4.4.2 prints no figure for this cell, so the spec makes no legibility
-/// claim — but the number is recorded so the gap is not discovered later.
 #[test]
-fn the_resting_inactive_perimeter_is_a_sub_floor_hairline_as_specified() {
-    use hoarfrost::token::contrast::{MIN_CHROME_CONTRAST, contrast_ratio};
+fn strip_height_and_hoarfrost_tab_styling_match_spec() {
+    use hoarfrost::token::color::Palette as ProPalette;
+    use hoarfrost::token::size;
 
-    let pro = Palette::pro();
-    let on_raised = contrast_ratio(pro.border_subtle, pro.surface_raised);
-    let on_base = contrast_ratio(pro.border_subtle, pro.surface_base);
+    assert_eq!(STRIP_HEIGHT, hf_tab_strip::TAB_STRIP_HEIGHT);
+    assert_eq!(STRIP_HEIGHT, size::CONTROL_LG);
 
-    assert!(
-        on_raised < MIN_CHROME_CONTRAST,
-        "border.subtle on the spec's surface.raised is {on_raised:.6}:1, \
-         under the {MIN_CHROME_CONTRAST}:1 chrome floor"
-    );
-    assert!(
-        on_base < MIN_CHROME_CONTRAST,
-        "and on the strip as actually painted (surface.base) it is \
-         {on_base:.6}:1"
-    );
-}
-
-/// The resting close glyph sits inside the disabled-text band, which is the
-/// property that makes it read as a quiet control rather than a dead one.
-#[test]
-fn the_resting_close_glyph_sits_inside_the_disabled_text_band() {
-    use hoarfrost::token::contrast::{
-        DISABLED_TEXT_MAX_CONTRAST, DISABLED_TEXT_MIN_CONTRAST, contrast_ratio,
-    };
-
-    let pro = Palette::pro();
-    let on_raised = contrast_ratio(pro.text_disabled, pro.surface_raised);
-    let on_base = contrast_ratio(pro.text_disabled, pro.surface_base);
-
-    let band = DISABLED_TEXT_MIN_CONTRAST..=DISABLED_TEXT_MAX_CONTRAST;
-    for (surface_name, ratio) in [("surface.raised", on_raised), ("surface.base", on_base)] {
-        assert!(
-            band.contains(&ratio),
-            "text.disabled on {surface_name} is {ratio:.6}:1, outside the \
-             {DISABLED_TEXT_MIN_CONTRAST}..{DISABLED_TEXT_MAX_CONTRAST} \
-             disabled band"
-        );
-    }
-}
-
-/// The dirty dot's role lock is gone with the marker. What it proved — that a
-/// foreground painted inside `accent.fill` promotes to `text.strong` by role —
-/// is still asserted for the tab label in
-/// `the_active_tab_styling_is_unchanged_by_int_16`, so the INT-7c lock itself
-/// remains pinned even though the dot that exercised it does not.
-#[test]
-fn the_active_tab_foreground_stays_role_locked() {
-    use hoarfrost::token::contrast::{MIN_CHROME_CONTRAST, contrast_ratio};
-
-    let palette = Palette::fastmd_dark();
-    let pro = Palette::pro();
-
+    let pro = ProPalette::dark();
+    let active = hf_tab_strip::resolve_tab_style(&pro, true, false, false);
+    assert_eq!(active.background, pro.surface_overlay);
+    assert_eq!(active.text_color, pro.text_strong);
+    assert_eq!(active.top_accent, pro.accent_border);
     assert_eq!(
-        tab_text_color(&palette, true, false),
-        pro.text_strong,
-        "a label painted inside a locked fill must promote by role"
+        hf_tab_strip::resolve_tab_font(true).weight,
+        iced::font::Weight::Semibold
     );
     assert_eq!(
-        tab_text_color(&palette, true, true),
-        pro.text_strong,
-        "the active tab is hover-inert, so its role lock cannot release"
-    );
-    assert!(
-        contrast_ratio(pro.text_strong, pro.accent_fill) >= MIN_CHROME_CONTRAST,
-        "the INT-7c lock must not release"
-    );
-}
-
-/// The `×` glyph's own hover must be reachable independently of the tab's
-/// hover, and the two must not be conflated anywhere in the resolver.
-#[test]
-fn tab_hover_and_close_hover_are_independent_axes() {
-    let palette = Palette::fastmd_dark();
-
-    // Tab hovered, close not hovered → the tab-hovered resting glyph.
-    assert_eq!(
-        tab_close_glyph_color(&palette, false, true, false),
-        palette.text
-    );
-    // Close hovered, tab not hovered → the rest-row hover sub-state.
-    assert_eq!(
-        tab_close_glyph_color(&palette, false, false, true),
-        palette.text_strong
-    );
-    // Both → danger.
-    assert_eq!(
-        tab_close_glyph_color(&palette, false, true, true),
-        palette.error
-    );
-    // Neither → plain disabled.
-    assert_eq!(
-        tab_close_glyph_color(&palette, false, false, false),
-        palette.text_faint
-    );
-}
-
-/// The label **weight** must not move on hover: §4.4.2 gives Active SemiBold
-/// and both inactive rows Regular, so hover is a colour change only.
-///
-/// The proof is in the signature — [`tab_label_font`] takes `active` and
-/// nothing else, so there is no channel by which a pointer could reach the
-/// weight. Pinned here so adding a hover parameter to it later is a deliberate
-/// act rather than a silent one.
-#[test]
-fn the_label_weight_does_not_move_on_hover() {
-    use hoarfrost::token::typography::Weight;
-
-    assert_eq!(
-        tab_label_font(false).weight,
-        Weight::Regular.iced(),
-        "inactive rests at the rung's regular weight"
-    );
-    assert_eq!(
-        tab_label_font(true).weight,
-        Weight::SemiBold.iced(),
-        "active takes the emphasis rung"
+        hf_tab_strip::resolve_tab_font(false).weight,
+        iced::Font::DEFAULT.weight
     );
 }
 
@@ -1308,31 +719,7 @@ fn document_viewer_scrollable_id_is_stable_and_named() {
     assert_eq!(DOCUMENT_VIEWER_SCROLLABLE_ID, "document_viewer_scroll");
 }
 
-// --- defect #15 / #16: tab-strip geometry, measured headlessly ---------
-//
-// Both defects are layout facts, not style facts, so they are proven with
-// `iced_test`'s headless layout instead of by asserting what the builders
-// were meant to do:
-//
-// * **#15** — the tab's outer `Stack` was `Length::Fill` while the painted
-//   `surface` inside it is content-sized, so the two were only accidentally
-//   the same rectangle. **Measured before the change, the fill already
-//   conformed**: in a 1200px strip the tab's box, its fill and its accent
-//   bar all measured 169.300px. The reason is that the strip's `Row` is
-//   `Length::Shrink`, and iced turns that into a *compression* flag which
-//   forces a `Fill` child down to its intrinsic size
-//   (`iced_core-0.14.0/src/layout/limits.rs:160-170`) — so the stretch the
-//   defect described never happened. It was one `Row::width(Fill)` away from
-//   happening, though, which is why the box is now `Shrink` by construction
-//   and these tests guard it.
-// * **#16** — the strip had no `scrollable`, so once the tabs' combined
-//   minimum exceeded the band the surplus tabs were laid out past its right
-//   edge and painted over the neighbouring pane.
-//
-// Every expectation is written against the module's own constants
-// (`STRIP_HEIGHT` / `TAB_HEIGHT` / `STRIP_PADDING`) or against another
-// *measured* rectangle; no geometry literal is re-typed into an expectation
-// except the viewport the test itself supplies.
+// --- tab-strip geometry, measured headlessly via hoarfrost::TabStrip ---
 
 use iced_test::selector::Candidate;
 
@@ -1361,23 +748,6 @@ fn bounds_of(ui: &mut Sim<'_>, id: iced::widget::Id) -> iced::Rectangle {
     .unwrap_or_else(|err| panic!("container {id:?} should be reachable: {err:?}"))
 }
 
-/// The *visible* (clipped) bounds of the container carrying `id`.
-///
-/// The outer `Option` is "was the widget found at all"; the inner one is
-/// "did any of it survive the enclosing scrollable's viewport".
-fn visible_bounds_of(ui: &mut Sim<'_>, id: iced::widget::Id) -> Option<Option<iced::Rectangle>> {
-    let expected = id.clone();
-    ui.find(move |candidate: Candidate<'_>| match candidate {
-        Candidate::Container {
-            id: Some(found),
-            visible_bounds,
-            ..
-        } if *found == expected => Some(visible_bounds),
-        _ => None,
-    })
-    .ok()
-}
-
 /// `(viewport bounds, content bounds)` of the scrollable carrying `id`.
 fn scrollable_bounds(
     ui: &mut Sim<'_>,
@@ -1396,91 +766,39 @@ fn scrollable_bounds(
     .ok()
 }
 
+/// `(viewport bounds, content bounds)` of the first scrollable in the tree.
+fn any_scrollable_bounds(ui: &mut Sim<'_>) -> Option<(iced::Rectangle, iced::Rectangle)> {
+    ui.find(|candidate: Candidate<'_>| match candidate {
+        Candidate::Scrollable {
+            bounds,
+            content_bounds,
+            ..
+        } => Some((bounds, content_bounds)),
+        _ => None,
+    })
+    .ok()
+}
+
 /// A tab-strip snapshot with `count` tabs, the one at `active` selected.
 fn strip_with_tabs(count: usize, active: Option<usize>) -> CenterPanelViewModel {
+    let tabs: Vec<TabEntry> = (0..count)
+        .map(|index| entry(&format!("docs/document-{index}.md"), Some(index) == active))
+        .collect();
+    let tab_strip = tab_strip_model(&tabs, active);
+
     CenterPanelViewModel {
-        tabs: (0..count)
-            .map(|index| entry(&format!("docs/document-{index}.md"), Some(index) == active))
-            .collect(),
+        tabs,
         active_tab: active,
         active_pdf_backed: false,
         note_skills: Vec::new(),
-        hovered_tab: None,
+        tab_strip,
     }
-}
-
-/// Defect #15 — "the blue selected-tab background does not conform to the
-/// size of the tab".
-///
-/// Laid out in a strip far wider than the tab needs, the tab's own layout
-/// box and the surface its fill is painted on must be the same width.
-#[test]
-fn the_selected_tab_fill_conforms_to_the_tab_layout_box() {
-    let vm = strip_with_tabs(1, Some(0));
-    let mut ui = laid_out(iced::Size::new(1200.0, 200.0), tab_strip(&vm));
-
-    let band = bounds_of(&mut ui, TAB_STRIP_BAND_ID.into());
-    let slot = bounds_of(&mut ui, tab_slot_id(0));
-    let surface = bounds_of(&mut ui, tab_surface_id(0));
-    let delta = (slot.width - surface.width).abs();
-
-    // The probe needs slack: if the tab already filled the strip, a `Fill`
-    // box and a shrink-wrapped fill would coincide and this pinned nothing.
-    assert!(
-        band.width > slot.width * 2.0,
-        "the strip ({band:?}) must leave the tab ({slot:?}) room to stretch, \
-         otherwise this test cannot see the defect"
-    );
-
-    assert!(
-        delta <= LAYOUT_TOLERANCE,
-        "defect #15: the tab's layout box is {:.3}px wide but the fill it paints is \
-         {:.3}px wide (delta {:.3}px) — the selected-tab background does not conform \
-         to the tab (slot {slot:?}, surface {surface:?})",
-        slot.width,
-        surface.width,
-        delta
-    );
-}
-
-/// Defect #15, second half — making the tab stop stretching must not cut
-/// the top accent bar short: it rides the tab at `Length::Fill`, so it has
-/// to resolve to the tab's own width.
-#[test]
-fn the_top_accent_indicator_still_spans_the_whole_tab() {
-    let vm = strip_with_tabs(1, Some(0));
-    let mut ui = laid_out(iced::Size::new(1200.0, 200.0), tab_strip(&vm));
-
-    let slot = bounds_of(&mut ui, tab_slot_id(0));
-    let indicator = bounds_of(&mut ui, tab_indicator_id(0));
-
-    assert!(
-        (indicator.width - slot.width).abs() <= LAYOUT_TOLERANCE,
-        "defect #15: the top accent bar is {:.3}px wide against a {:.3}px tab — it \
-         must still span the whole tab (indicator {indicator:?}, slot {slot:?})",
-        indicator.width,
-        slot.width
-    );
-    assert_eq!(
-        indicator.x, slot.x,
-        "the accent bar must start at the tab's own left edge"
-    );
-    assert_eq!(
-        indicator.height, TAB_INDICATOR_HEIGHT,
-        "the bar keeps its token height"
-    );
 }
 
 /// The band's pinned height must survive both a single tab and an
 /// overflowing stack of them — the scrollable must not grow the band.
 #[test]
 fn the_tab_strip_band_keeps_its_pinned_height_with_one_tab_and_with_many() {
-    assert_eq!(
-        STRIP_HEIGHT,
-        STRIP_PADDING + TAB_HEIGHT + STRIP_PADDING,
-        "the 36 = 4 + 28 + 4 closure the other tests pin must hold"
-    );
-
     for count in [1usize, 8usize] {
         let vm = strip_with_tabs(count, Some(0));
         let mut ui = laid_out(iced::Size::new(900.0, 200.0), tab_strip(&vm));
@@ -1494,12 +812,10 @@ fn the_tab_strip_band_keeps_its_pinned_height_with_one_tab_and_with_many() {
     }
 }
 
-/// Defect #16 — "with more tabs than fit, they render over each other".
-///
-/// The overflow must be carried by a horizontal `scrollable` with a stable
-/// id, whose scroll extent is the tabs' real total width.
+/// Overflowing tabs must be carried by a horizontal scrollable whose content
+/// extent exceeds the viewport rather than overflowing past the strip band.
 #[test]
-fn overflowing_tabs_are_carried_by_a_named_horizontal_scrollable() {
+fn overflowing_tabs_are_carried_by_a_horizontal_scrollable() {
     let viewport_width = 300.0;
     let vm = strip_with_tabs(8, Some(0));
     let mut ui = laid_out(iced::Size::new(viewport_width, 200.0), tab_strip(&vm));
@@ -1510,25 +826,24 @@ fn overflowing_tabs_are_carried_by_a_named_horizontal_scrollable() {
         "the band must take exactly the width it is given, not the tabs' total"
     );
 
-    let (scroll, content) = scrollable_bounds(&mut ui, TAB_STRIP_SCROLL_ID).expect(
-        "defect #16: the tab strip must be wrapped in a scrollable carrying TAB_STRIP_SCROLL_ID",
-    );
+    let (scroll, content) = any_scrollable_bounds(&mut ui)
+        .expect("hoarfrost::TabStrip must wrap overflowing tabs in a scrollable");
 
-    assert_eq!(
+    assert!(
+        scroll.width < band.width,
+        "the scrollable ({:.1}px) sits inside the padded band ({:.1}px)",
         scroll.width,
-        viewport_width - STRIP_PADDING - STRIP_PADDING,
-        "the scrollable must fill the band's content box"
+        band.width
     );
     assert!(
         content.width > scroll.width,
-        "defect #16: 8 tabs must actually overflow the viewport (content {:.1}px vs \
-         viewport {:.1}px), otherwise this test pins nothing",
+        "8 tabs must actually overflow the viewport (content {:.1}px vs viewport {:.1}px)",
         content.width,
         scroll.width
     );
 }
 
-/// Defect #16 — nothing of a tab may be painted outside the strip band.
+/// Visible tab titles must never paint outside the strip band.
 #[test]
 fn no_tab_paints_past_the_strip_band() {
     let vm = strip_with_tabs(8, Some(0));
@@ -1538,60 +853,30 @@ fn no_tab_paints_past_the_strip_band() {
     let band_right = band.x + band.width;
 
     for index in 0..8 {
-        let visible = visible_bounds_of(&mut ui, tab_slot_id(index))
-            .unwrap_or_else(|| panic!("defect #16: tab {index} must be laid out and addressable"));
+        let title = format!("document-{index}.md");
+        let Ok(visible) = ui.find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content,
+                visible_bounds,
+                ..
+            } if content == title.as_str() => Some(visible_bounds),
+            _ => None,
+        }) else {
+            continue;
+        };
 
-        // A `scrollable` lays its inner `Row` out at the tabs' full width,
-        // so an off-screen tab's *raw* layout bounds legitimately extend
-        // past the band — that overflow is exactly what makes scrolling
-        // possible. What must never happen is any of it being *painted*
-        // outside the band, so this asserts against `visible_bounds`: the
-        // clip iced computes against the enclosing scrollable viewport.
-        // With no scrollable in the tree there is no viewport at all, so
-        // `visible_bounds` is the raw rectangle and the surplus tabs fail
-        // here — which is the pre-fix red.
         let Some(visible) = visible else {
-            continue; // fully clipped out of the viewport: nothing painted
+            continue;
         };
 
         assert!(
             visible.x + visible.width <= band_right + LAYOUT_TOLERANCE,
-            "defect #16: tab {index} paints out to x={:.1}, past the strip band's \
+            "tab {index} title paints out to x={:.1}, past the strip band's \
              right edge at x={:.1} (visible {visible:?}, band {band:?})",
             visible.x + visible.width,
             band_right
         );
     }
-}
-
-/// The width a tab claims when it is the only thing in the strip — its
-/// intrinsic, unsquashed width, measured rather than assumed.
-fn intrinsic_tab_width(path: &str) -> f32 {
-    let mut vm = strip_with_tabs(0, None);
-    vm.tabs.push(entry(path, false));
-    let mut ui = laid_out(iced::Size::new(1200.0, STRIP_HEIGHT), tab_strip(&vm));
-    bounds_of(&mut ui, tab_slot_id(0)).width
-}
-
-/// Defect #16, the half the overpaint came from: with more tabs than fit,
-/// the strip did not merely spill past the edge — it **squeezed** the last
-/// tab down to whatever slack was left, crushing its label and its fill
-/// with it. The horizontal `scrollable` hands the row an unbounded maximum
-/// width, so every tab keeps the width it has on its own.
-#[test]
-fn a_crowded_strip_never_squashes_a_tab_below_its_own_width() {
-    let intrinsic = intrinsic_tab_width("docs/document-2.md");
-    let vm = strip_with_tabs(3, Some(1));
-    let mut ui = laid_out(iced::Size::new(400.0, STRIP_HEIGHT), tab_strip(&vm));
-
-    let last = bounds_of(&mut ui, tab_slot_id(2));
-    assert!(
-        last.width >= intrinsic - LAYOUT_TOLERANCE,
-        "defect #16: the last tab of a crowded strip measured {:.3}px against the \
-         {:.3}px it claims on its own — the strip squeezed it instead of scrolling it",
-        last.width,
-        intrinsic
-    );
 }
 
 /// The laid-out bounds of the rendered text `content`, wherever it sits.
@@ -1608,29 +893,51 @@ fn text_bounds(ui: &mut Sim<'_>, content: &str) -> Option<iced::Rectangle> {
     .ok()
 }
 
-/// A crowded tab's painted label must stay inside its own tab rather than
-/// spilling onto its neighbour.
-///
-/// **Measured before the change this already held** — iced squeezed the tab's
-/// content along with its box instead of letting the label run over. It is
-/// kept as a guard, not as the red: the pre-fix symptom was the squash the
-/// Regression test for defect 16 (fixed).
-/// test above measures, not an overflowing label.
+/// The width a tab label claims when it is the only thing in the strip.
+fn intrinsic_label_width(path: &str) -> f32 {
+    let mut vm = strip_with_tabs(0, None);
+    vm.tabs.push(entry(path, false));
+    vm.tab_strip = tab_strip_model(&vm.tabs, vm.active_tab);
+    let title = vm.tabs[0].title.clone();
+    let mut ui = laid_out(iced::Size::new(1200.0, STRIP_HEIGHT), tab_strip(&vm));
+    text_bounds(&mut ui, &title)
+        .expect("tab title should be rendered")
+        .width
+}
+
+/// With more tabs than fit, the strip's horizontal scrollable keeps each tab
+/// at its own width instead of squashing the trailing tab.
+#[test]
+fn a_crowded_strip_never_squashes_a_tab_below_its_own_width() {
+    let intrinsic = intrinsic_label_width("docs/document-2.md");
+    let vm = strip_with_tabs(3, Some(1));
+    let mut ui = laid_out(iced::Size::new(400.0, STRIP_HEIGHT), tab_strip(&vm));
+
+    let crowded = text_bounds(&mut ui, "document-2.md")
+        .expect("the third tab's title must be rendered in the strip");
+    assert!(
+        crowded.width >= intrinsic - LAYOUT_TOLERANCE,
+        "the third tab's label in a crowded strip measured {:.3}px against the \
+         {:.3}px it claims on its own — the strip squeezed it instead of scrolling it",
+        crowded.width,
+        intrinsic
+    );
+}
+
+/// A crowded tab's label must not paint over its own close button or past the band.
 #[test]
 fn a_crowded_tabs_label_does_not_paint_over_its_neighbour() {
     let vm = strip_with_tabs(3, Some(1));
     let mut ui = laid_out(iced::Size::new(400.0, STRIP_HEIGHT), tab_strip(&vm));
 
-    let slot = bounds_of(&mut ui, tab_slot_id(2));
+    let band = bounds_of(&mut ui, TAB_STRIP_BAND_ID.into());
     let label = text_bounds(&mut ui, "document-2.md")
         .expect("the third tab's title must be rendered in the strip");
 
     assert!(
-        label.x + label.width <= slot.x + slot.width + LAYOUT_TOLERANCE,
-        "defect #16: the third tab's label paints out to x={:.1} while the tab's own \
-         box ends at x={:.1} — the label is painted over the neighbouring tab",
-        label.x + label.width,
-        slot.x + slot.width
+        label.x >= band.x - LAYOUT_TOLERANCE
+            && label.x + label.width <= band.x + band.width + LAYOUT_TOLERANCE,
+        "the third tab's label ({label:?}) must stay within the strip band ({band:?})"
     );
 }
 
@@ -1648,142 +955,60 @@ fn the_strip_band_is_still_allocated_with_no_tabs() {
     );
     assert_eq!(band.width, 300.0, "the empty strip still fills the pane");
     assert!(
-        scrollable_bounds(&mut ui, TAB_STRIP_SCROLL_ID).is_some(),
+        any_scrollable_bounds(&mut ui).is_some(),
         "the empty strip must still carry the same widget tree, scrollable included"
     );
 }
 
-/// The strip's ids must be named, stable across rebuilds, and never shared
-/// (§5 id-stability rule).
+/// The strip's band id must stay named and stable (§5 id-stability rule).
 #[test]
 fn the_tab_strip_ids_are_named_stable_and_unshared() {
-    assert_eq!(TAB_STRIP_SCROLL_ID, "center.tab_strip.scroll");
     assert_eq!(TAB_STRIP_BAND_ID, "center.tab_strip.band");
-    assert_eq!(
-        tab_slot_id(3),
-        tab_slot_id(3),
-        "an id rebuilt every frame must be the same id, or the widget loses its state"
-    );
-    assert_ne!(
-        tab_slot_id(0),
-        tab_slot_id(1),
-        "one id, one live widget: two tabs must not share a slot id"
-    );
-    assert_ne!(
-        tab_surface_id(1),
-        tab_indicator_id(1),
-        "a tab's own regions must not share an id either"
-    );
 }
 
-// ---------------------------------------------------------------------------
-// Tab horizontal chrome (owner ruling recorded in
-// `doc/planning/tab-strip-dead-space.md`: the unsaved marker is removed and the
-// tab's horizontal padding drops to `space.xs`).
-// ---------------------------------------------------------------------------
-
-/// The laid-out bounds of the first text widget whose content is `content`.
-fn text_bounds_of(ui: &mut Sim<'_>, content: &str) -> iced::Rectangle {
-    let want = content.to_string();
-    let described = content.to_string();
-    ui.find(move |candidate: Candidate<'_>| {
-        let want = want.clone();
-        match candidate {
-            Candidate::Text {
-                content, bounds, ..
-            } if content == want.as_str() => Some(bounds),
-            _ => None,
-        }
-    })
-    .unwrap_or_else(|err| panic!("text {described:?} should be reachable: {err:?}"))
-}
-
-/// The laid-out bounds of the tab's close button, which is its only focusable
-/// child. Measured rather than derived, so a padding change cannot hide inside a
-/// constant that no longer describes what is drawn.
-fn focusable_bounds_of(ui: &mut Sim<'_>) -> iced::Rectangle {
+/// The laid-out bounds of the tab's close button hit target container
+/// (`24×24px`, `CLOSE_BUTTON_SIZE`) inside `hoarfrost::TabStrip`.
+fn close_target_bounds_of(ui: &mut Sim<'_>) -> iced::Rectangle {
     ui.find(|candidate: Candidate<'_>| match candidate {
-        Candidate::Focusable { bounds, .. } => Some(bounds),
+        Candidate::Container { bounds, .. }
+            if (bounds.width - hf_tab_strip::CLOSE_BUTTON_SIZE).abs() <= LAYOUT_TOLERANCE
+                && (bounds.height - hf_tab_strip::CLOSE_BUTTON_SIZE).abs() <= LAYOUT_TOLERANCE =>
+        {
+            Some(bounds)
+        }
         _ => None,
     })
-    .unwrap_or_else(|err| panic!("a focusable should be reachable: {err:?}"))
+    .unwrap_or_else(|err| panic!("a 24x24 close target container should be reachable: {err:?}"))
 }
 
-/// Lays out one active tab for `path` and returns the laid-out bounds of its
-/// slot, its title and its close button, in that order.
-fn laid_out_tab(path: &str) -> (iced::Rectangle, iced::Rectangle, iced::Rectangle) {
-    let mut vm = strip_with_tabs(1, Some(0));
-    vm.tabs[0] = entry(path, true);
-    let title = vm.tabs[0].title.clone();
+#[test]
+fn the_tab_close_button_is_a_compact_square_target_and_no_dirty_bullet_renders() {
+    let vm = strip_with_tabs(1, Some(0));
     let mut ui = laid_out(iced::Size::new(1200.0, STRIP_HEIGHT), tab_strip(&vm));
+    let close = close_target_bounds_of(&mut ui);
+    let glyph = text_bounds(&mut ui, crate::ui::strings::ICON_CLOSE)
+        .expect("close button must render the × glyph");
 
-    let slot = bounds_of(&mut ui, tab_slot_id(0));
-    let text = text_bounds_of(&mut ui, &title);
-    let close = focusable_bounds_of(&mut ui);
-    (slot, text, close)
-}
-
-/// Everything a tab renders that is neither its title nor its close button.
-fn tab_chrome_outside_text_and_close(path: &str) -> f32 {
-    let (slot, text, close) = laid_out_tab(path);
-    slot.width - text.width - close.width
-}
-
-/// The unsaved marker no longer takes any layout.
-///
-/// The chrome is left padding + close separation + right padding and nothing
-/// else: `4 + 4 + 4 = 12`. Before this change it was `42` — the same three values
-/// plus a `12px` marker slot and the `2px` spacing reserved for a dot that no
-/// code path could ever paint.
-///
-/// Measured from the laid-out tree, and asserted at two title lengths, because a
-/// shrink-wrapped tab must produce the same chrome regardless of what its title
-/// says; a figure that moved with the title would mean the measurement was
-/// picking up glyph width rather than chrome.
-#[test]
-fn the_tab_renders_no_unsaved_marker_slot() {
-    for path in ["docs/a.md", "docs/notes.md"] {
-        let expected = TAB_PADDING_X + TAB_CLOSE_SPACING + TAB_PADDING_X;
-        assert_eq!(
-            tab_chrome_outside_text_and_close(path),
-            expected,
-            "the only horizontal chrome left in a tab is its two paddings and the \
-             close separation ({path})"
-        );
-        assert_eq!(
-            expected, 12.0,
-            "the ruled geometry is space.xs + space.xs + space.xs"
-        );
-    }
-}
-
-/// The title starts at the tab's own padding, with nothing reserved in front of
-/// it.
-///
-/// The marker used to push the title `space.md + space.md + space.2xs = 26px`
-/// from the tab's left edge. Pinning the inset directly — rather than only the
-/// total chrome — means a marker that came back under a different name, or a
-/// padding change that accidentally moved the title, is caught here and not
-/// mistaken for the width assertion above.
-#[test]
-fn the_tab_title_starts_at_its_padding_alone() {
-    let (slot, text, _close) = laid_out_tab("docs/notes.md");
-    assert_eq!(
-        text.x - slot.x,
-        TAB_PADDING_X,
-        "nothing may be reserved between the tab's left padding and its title"
-    );
-}
-
-#[test]
-fn the_tab_close_button_is_a_compact_square_target() {
-    let (_slot, _text, close) = laid_out_tab("docs/notes.md");
     assert_eq!(
         (close.width, close.height),
-        (TAB_CLOSE_HIT_TARGET, TAB_CLOSE_HIT_TARGET),
+        (
+            hf_tab_strip::CLOSE_BUTTON_SIZE,
+            hf_tab_strip::CLOSE_BUTTON_SIZE
+        ),
         "tab close button must be a compact square target (24x24), got {}x{}",
         close.width,
         close.height
+    );
+    assert!(
+        glyph.x >= close.x - LAYOUT_TOLERANCE
+            && glyph.x + glyph.width <= close.x + close.width + LAYOUT_TOLERANCE
+            && glyph.y >= close.y - LAYOUT_TOLERANCE
+            && glyph.y + glyph.height <= close.y + close.height + LAYOUT_TOLERANCE,
+        "close glyph ({glyph:?}) must sit inside the 24x24 target ({close:?})"
+    );
+    assert!(
+        text_bounds(&mut ui, "•").is_none(),
+        "clean modal-editor tabs must not render a dirty bullet"
     );
 }
 

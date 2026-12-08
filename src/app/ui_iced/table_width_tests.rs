@@ -482,11 +482,11 @@ fn test_fira_sans_is_pinned_by_name_because_the_engine_also_holds_system_fonts()
     // face BY NAME is therefore not a nicety: it is the only thing that
     // pins the measurement to iced's Fira Sans instead of leaving it to
     // host-dependent generic-family resolution.
-    let guard = match fira_sans_font_system().lock() {
+    let guard = match fira_sans_shaper().lock() {
         Ok(guard) => guard,
         Err(_) => panic!("shared Fira Sans engine lock was poisoned"),
     };
-    let db = guard.db();
+    let db = guard.font_system.db();
 
     let fira = db
         .query(&cosmic_text::fontdb::Query {
@@ -1526,6 +1526,25 @@ fn test_measured_fira_sans_width_is_repeatable_across_calls() {
     assert!(
         first > 0.0 && first.is_finite(),
         "a real string must shape to a positive finite width, got {first}"
+    );
+}
+
+#[test]
+fn test_fira_sans_width_cache_distinguishes_sizes_and_stays_bounded() {
+    let small = measured_fira_sans_width("cache-key-probe", 13.0);
+    let medium = measured_fira_sans_width("cache-key-probe", 14.0);
+    let large = measured_fira_sans_width("cache-key-probe", 28.0);
+    assert!(
+        small < medium && medium < large,
+        "cache keys must separate distinct font sizes: 13pt={small}, 14pt={medium}, 28pt={large}"
+    );
+    assert_eq!(measured_fira_sans_width("cache-key-probe", 14.0), medium);
+
+    let shaper = fira_sans_shaper().lock().expect("shaper lock");
+    assert!(
+        shaper.cached_entries <= FIRA_SANS_WIDTH_CACHE_CAPACITY,
+        "width cache must stay bounded (got {})",
+        shaper.cached_entries
     );
 }
 

@@ -495,10 +495,8 @@ pub fn apply_pane_widths(
     // region below is the one iced actually hands the right split.
     let left_width = current_left_width(layout, viewport_width);
     if layout.left_panel_width.is_some() {
-        panes.resize(
-            band.left_split,
-            split_ratio_for_width(left_width, viewport_width, PANE_SPACING_PIXELS),
-        );
+        let ratio = split_ratio_for_width(left_width, viewport_width, PANE_SPACING_PIXELS);
+        panes.resize(band.left_split, ratio.clamp(0.0, 1.0));
     }
 
     let region = nested_region_width(viewport_width, left_width, PANE_SPACING_PIXELS);
@@ -510,6 +508,46 @@ pub fn apply_pane_widths(
         let ratio = 1.0 - split_ratio_for_width(width, region, PANE_SPACING_PIXELS);
         panes.resize(band.right_split, ratio.clamp(0.0, 1.0));
     }
+}
+
+/// Default minimum pane extent enforced by `iced_widget::PaneGrid`
+/// (`iced_widget-0.14.2/src/pane_grid.rs:203`).
+const ICED_PANE_GRID_DEFAULT_MIN_SIZE: f32 = 50.0;
+
+/// Exact width (in logical pixels) that `PaneGrid` lays out for
+/// [`PaneKind::Center`] given the live split state and viewport.
+///
+/// Queries [`pane_grid::Node::pane_regions`] with the same
+/// [`PANE_SPACING_PIXELS`] and default minimum pane size that
+/// [`middle_band`] passes to `PaneGrid`, so [`crate::ui_iced::view`] can
+/// hand the table solver the true center-pane geometry rather than an
+/// approximation from [`PanelLayout`].
+///
+/// Returns `0.0` when `viewport.width` is non-positive or non-finite.
+///
+/// [RUST-020]: pure.
+#[must_use]
+pub fn center_pane_width(
+    panes: &pane_grid::State<PaneKind>,
+    band: &MiddleBandPanes,
+    viewport: iced::Size,
+) -> f32 {
+    if !viewport.width.is_finite() || viewport.width <= 0.0 {
+        return 0.0;
+    }
+    let bounds = iced::Size::new(
+        viewport.width,
+        if viewport.height.is_finite() && viewport.height > 0.0 {
+            viewport.height
+        } else {
+            ICED_PANE_GRID_DEFAULT_MIN_SIZE
+        },
+    );
+    panes
+        .layout()
+        .pane_regions(PANE_SPACING_PIXELS, ICED_PANE_GRID_DEFAULT_MIN_SIZE, bounds)
+        .get(&band.center)
+        .map_or(0.0, |rect| rect.width.max(0.0))
 }
 
 /// Clamps a desired width to `min..=max`, with the minimum winning over the

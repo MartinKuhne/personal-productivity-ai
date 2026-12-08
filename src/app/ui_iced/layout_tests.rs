@@ -1302,3 +1302,54 @@ fn file_loaded_alone_does_not_resize_the_right_agent_pane() {
         "FileLoaded must not move the remembered right (agent) pane width"
     );
 }
+
+#[test]
+fn test_center_pane_width_matches_laid_out_pane_grid() {
+    for viewport_w in [1000.0_f32, 1600.0] {
+        let (mut panes, band) = middle_band_state();
+        let viewport = Size::new(viewport_w, 700.0);
+
+        // Default seeded ratios.
+        let expected_default = laid_out_grid_widths(&panes, viewport_w)[1];
+        let actual_default = center_pane_width(&panes, &band, viewport);
+        assert!(
+            (actual_default - expected_default).abs() <= 1.0,
+            "seeded ratios at {viewport_w}: center_pane_width={actual_default}, laid_out={expected_default}"
+        );
+
+        // After replaying remembered side-panel widths.
+        let mut layout = PanelLayout::new();
+        layout.set_width(Some(260.0));
+        layout.set_right_width(Some(190.0));
+        apply_pane_widths(&mut panes, &band, &layout, viewport_w);
+
+        let expected_replayed = laid_out_grid_widths(&panes, viewport_w)[1];
+        let actual_replayed = center_pane_width(&panes, &band, viewport);
+        assert!(
+            (actual_replayed - expected_replayed).abs() <= 1.0,
+            "replayed widths at {viewport_w}: center_pane_width={actual_replayed}, laid_out={expected_replayed}"
+        );
+    }
+}
+
+#[test]
+fn test_center_pane_width_handles_non_positive_and_non_finite_viewports() {
+    let (panes, band) = middle_band_state();
+    assert_eq!(center_pane_width(&panes, &band, Size::new(0.0, 700.0)), 0.0);
+    assert_eq!(
+        center_pane_width(&panes, &band, Size::new(-100.0, 700.0)),
+        0.0
+    );
+    assert_eq!(
+        center_pane_width(&panes, &band, Size::new(f32::NAN, 700.0)),
+        0.0
+    );
+    assert_eq!(
+        center_pane_width(&panes, &band, Size::new(f32::INFINITY, 700.0)),
+        0.0
+    );
+    assert!(
+        center_pane_width(&panes, &band, Size::new(1000.0, 0.0)) > 0.0,
+        "a zero height must still report the horizontal split width"
+    );
+}

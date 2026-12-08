@@ -65,7 +65,7 @@ C4Container
   }
 
   Container(agent_crate, "fastmd-agent", "Separate crate: agent turn loop, LLM client, tool registry + tool implementations")
-  Container_Ext(hoarfrost, "hoarfrost (external crate)", "External crates.io dependency v0.14.0, NOT a workspace member: UIF-* design tokens, contrast solver, focus model, menu engine, surface hosts. Since INT-3..INT-8 fastmd renders through its widgets and surfaces, not only its tokens")
+  Container_Ext(hoarfrost, "hoarfrost (external crate)", "External crates.io dependency v0.14.1, NOT a workspace member: UIF-* design tokens, contrast solver, focus model, menu engine, surface hosts. Since INT-3..INT-8 fastmd renders through its widgets and surfaces, not only its tokens")
   Container(iced_rt, "iced runtime", "winit + wgpu/tiny-skia + cosmic-text under the Elm loop")
 
   Rel(ui_iced, ui_free, "borrows view-models, strings, palette tokens")
@@ -124,6 +124,7 @@ modules under `src/app/ui_iced/` — not from an intention list.
 | `tools_dialog.rs`, `batch_dialog.rs` | composites and status atoms — `composite::list_tile`, `composite::form_field`, `widget::badge`, `widget::toggle`, `widget::progress` |
 | `attributions.rs` | `widget::hyperlink` (the credits list is a **region of the About card**, not a card of its own: it takes its frame from `about::modal_frame()` and its height from the host) |
 | `panels/left.rs` | `composite::tree_row` — row geometry, selection band and the role-based label fill-lock **only** (see *Known integration gaps*) |
+| `panels/center.rs` | `composite::tab_strip` — `TabStrip`, `TabStripModel`, `TabItem` for the document tab strip (recessed `surface.sunken` track, `surface.overlay` active tab fill, `2px` top accent bar, `[TAB_MIN_WIDTH, TAB_MAX_WIDTH]` width clamping, `24×24px` close targets, full-path tooltips, and horizontal scrolling) |
 | `app.rs`, `update.rs`, `message.rs` | `surface::zorder` band model + `SurfaceRegistry`, `focus::FocusState`, `bridge::focus_task`, `geometry::clamp::ResizeHandle` |
 | every converted surface | `token::{space, size, shape, typography, color, contrast}`, `state::{BaseState, VisualState}` |
 
@@ -543,7 +544,7 @@ to crates.io from <https://github.com/MartinKuhne/hoarfrost> and declared in the
 root `Cargo.toml` as
 
 ```toml
-hoarfrost = { version = "0.14.0", features = [ "badge", "button", "combo-box", … ] }
+hoarfrost = { version = "0.14.1", features = [ "badge", "button", "combo-box", … ] }
 ```
 
 Versions track iced's, so `0.14.0` is the same framework the in-tree crate called
