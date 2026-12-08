@@ -2350,6 +2350,84 @@ fn test_big_tall_table_sticky_scrollbar_is_draggable_in_live_view_when_bottom_is
 }
 
 #[test]
+fn test_document_render_cache_skips_rebuilds_on_cursor_moved_and_invalidates_on_changes() {
+    use crate::markdown::table_width::DeficitStrategy;
+    use crate::ui_iced::layout::apply_pane_widths;
+
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(1000.0, 700.0);
+    state.app.layout.set_width(Some(220.0));
+    state.app.layout.set_right_width(Some(180.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 1000.0);
+
+    let doc_path = PathBuf::from("/notes/cached-table.md");
+    state.app.tabs_mut().open_tab(doc_path.clone());
+    state.app.selection_mut().selected_file = Some(doc_path);
+    state.app.orchestrator.tabs.current_markdown =
+        "| Col A | Col B |\n| --- | --- |\n| alpha beta | gamma delta |\n".to_string();
+    state.rebuild_view_models();
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        1,
+        "initial document build populates the render cache once"
+    );
+
+    // 50 pointer moves must never re-parse markdown or re-solve tables (TBL-044).
+    for i in 0..50 {
+        let _ = update(
+            &mut state,
+            Message::Layout(LayoutMessage::CursorMoved {
+                point: Point::new(100.0 + i as f32, 200.0 + i as f32),
+            }),
+        );
+    }
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        1,
+        "CursorMoved must not invalidate or rebuild the cached document layout"
+    );
+
+    // Resizing the window changes center pane width -> exactly 1 rebuild.
+    let _ = update(
+        &mut state,
+        Message::Window(WindowMessage::Resized {
+            id: iced::window::Id::unique(),
+            size: Size::new(1300.0, 700.0),
+        }),
+    );
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        2,
+        "WindowMessage::Resized must invalidate and rebuild the cached layout"
+    );
+
+    // Switching table wrap strategy -> exactly 1 rebuild.
+    let next_strategy = if state.app.orchestrator.config.deficit_strategy()
+        == DeficitStrategy::ProportionalToSlack
+    {
+        DeficitStrategy::BreakpointWaterFill
+    } else {
+        DeficitStrategy::ProportionalToSlack
+    };
+    pick_table_wrap_strategy(&mut state, next_strategy);
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        3,
+        "switching DeficitStrategy must invalidate and rebuild the cached layout"
+    );
+
+    // Changing markdown text -> exactly 1 rebuild.
+    state.app.orchestrator.tabs.current_markdown =
+        "| Col A | Col B |\n| --- | --- |\n| updated row | new words |\n".to_string();
+    state.rebuild_view_models();
+    assert_eq!(
+        state.document_cache.rebuild_count(),
+        4,
+        "changed markdown content must invalidate and rebuild the cached layout"
+    );
+}
+
+#[test]
 fn test_menu_opening_dismisses_a_live_context_menu() {
     let (mut state, _storage) = fresh_state();
     seed_rows(&mut state, vec![file_row("/notes/a.md")]);

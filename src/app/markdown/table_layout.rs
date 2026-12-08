@@ -83,9 +83,12 @@ impl<'a, M: TextMeasurer> TableLayoutBuilder<'a, M> {
         let mut max_w = vec![0.0_f32; n_cols];
         let mut min_w = vec![0.0_f32; n_cols];
         let mut cell_tokens_per_col: Vec<Vec<CellTokens>> = vec![Vec::new(); n_cols];
+        let mut cell_tokens_per_row: Vec<Vec<Vec<f32>>> = Vec::with_capacity(ast.len());
 
-        // Measure all cells
+        // Measure all cells once; retain per-cell token widths by `(row, col)`
+        // so row-height layout reuses them instead of re-measuring every cell.
         for row in ast {
+            let mut row_tokens = Vec::with_capacity(row.len());
             for (j, cell) in row.iter().enumerate() {
                 let (cell_max, cell_min, tokens) = self.measurer.measure_cell(cell);
                 if cell_max > max_w[j] {
@@ -94,8 +97,10 @@ impl<'a, M: TextMeasurer> TableLayoutBuilder<'a, M> {
                 if cell_min > min_w[j] {
                     min_w[j] = cell_min;
                 }
+                row_tokens.push(tokens.token_widths.clone());
                 cell_tokens_per_col[j].push(tokens);
             }
+            cell_tokens_per_row.push(row_tokens);
         }
 
         for w in &mut max_w {
@@ -132,17 +137,17 @@ impl<'a, M: TextMeasurer> TableLayoutBuilder<'a, M> {
         let mut current_y = 0.0;
         let line_h = self.measurer.line_height();
 
-        for row in ast {
+        for (row_idx, row) in ast.iter().enumerate() {
             let mut current_x = 0.0;
             let mut row_max_h = line_h; // minimum 1 line height
 
-            // First pass: compute row height
-            for (j, cell) in row.iter().enumerate() {
+            // First pass: compute row height using the tokens already measured
+            // in Pass 1 (avoids re-invoking the text measurer a second time).
+            for (j, tokens) in cell_tokens_per_row[row_idx].iter().enumerate() {
                 let col_w = col_widths.get(j).copied().unwrap_or(0.0);
                 let inner_w = (col_w - self.padding_h).max(0.0);
 
-                let tokens = self.measurer.measure_cell(cell).2.token_widths;
-                let lines = greedy_line_count(&tokens, space_w, inner_w);
+                let lines = greedy_line_count(tokens, space_w, inner_w);
                 let cell_h = (lines as f32) * line_h + self.padding_v;
 
                 if cell_h > row_max_h {

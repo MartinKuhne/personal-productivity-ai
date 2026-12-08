@@ -51,7 +51,7 @@ use crate::ui_iced::panels::right::{
 };
 use crate::ui_iced::panels::top::top_bar;
 use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
-use crate::ui_iced::render::{RenderContext, render_document};
+use crate::ui_iced::render::{RenderContext, render_cached_document, render_document};
 use crate::ui_iced::table_width::{IcedTextMeasurer, TextMetrics, fira_sans_width};
 use hoarfrost::surface::tooltip::{TooltipAnchor, TooltipStyle};
 use hoarfrost::token::color::Palette as ProPalette;
@@ -148,7 +148,7 @@ fn center_body(state: &AppState) -> iced::Element<'_, Message> {
 
 /// Builds the [`RenderContext`] for the live document view, wiring the active
 /// table-wrap strategy and the real Fira Sans glyph measurer.
-fn document_render_context(state: &AppState) -> RenderContext<'static> {
+pub(crate) fn document_render_context(state: &AppState) -> RenderContext<'static> {
     let tabs = &state.app.orchestrator.tabs;
     let strategy = state.app.orchestrator.config.deficit_strategy();
     RenderContext::new(strategy, tabs.loaded_path.clone())
@@ -157,16 +157,26 @@ fn document_render_context(state: &AppState) -> RenderContext<'static> {
 
 /// The active document rendered through the markdown path
 /// (front-matter table above the body, FTWA table solve, task checkboxes).
+///
+/// Reuses [`AppState::document_cache`] whenever its key matches (`TBL-044`),
+/// avoiding markdown re-parsing and FTWA re-solving on every mouse movement.
 fn document_body(state: &AppState) -> iced::Element<'static, Message> {
     let tabs = &state.app.orchestrator.tabs;
-    let events = parse_markdown_to_events(&tabs.current_markdown);
+    let width = document_width(state);
+    let strategy = state.app.orchestrator.config.deficit_strategy();
     let ctx = document_render_context(state);
-    render_document(
-        &events,
+    if let Some((front_matter_rows, blocks)) = state.document_cache.get_if_matching(
+        &tabs.current_markdown,
         tabs.current_yaml.as_ref(),
-        document_width(state),
-        &ctx,
-    )
+        tabs.loaded_path.as_ref(),
+        strategy,
+        width,
+    ) {
+        return render_cached_document(front_matter_rows, blocks, &ctx);
+    }
+
+    let events = parse_markdown_to_events(&tabs.current_markdown);
+    render_document(&events, tabs.current_yaml.as_ref(), width, &ctx)
 }
 
 /// The width the document render solve gets: the exact laid-out width of
@@ -177,7 +187,7 @@ fn document_body(state: &AppState) -> iced::Element<'static, Message> {
 /// matches the pixels iced actually allocates to the center pane (including
 /// inter-pane gutters and the right pane's split area even when the ToC body
 /// is empty).
-fn document_width(state: &AppState) -> f32 {
+pub(crate) fn document_width(state: &AppState) -> f32 {
     let center = layout::center_pane_width(&state.panes, &state.band, state.viewport);
     let inner = center - 2.0 * VIEWER_PADDING - 2.0 * TABLE_PERIMETER_WIDTH;
     inner.max(MIN_DOCUMENT_WIDTH_PIXELS)

@@ -479,6 +479,30 @@ pub fn render_markdown(
         .into()
 }
 
+/// Renders pre-solved front-matter rows and document blocks without
+/// re-parsing markdown or re-running FTWA table layout (`TBL-044`).
+#[must_use]
+pub fn render_cached_document(
+    front_matter_rows: &[yaml::YamlRowModel],
+    blocks: &[RenderBlock],
+    ctx: &RenderContext<'_>,
+) -> Element<'static, Message> {
+    let mut children: Vec<Element<'static, Message>> = Vec::with_capacity(2);
+    if !front_matter_rows.is_empty() {
+        children.push(yaml::yaml_block(front_matter_rows));
+    }
+    children.push(
+        Column::with_children(blocks.iter().map(|block| render_block(block, ctx)))
+            .spacing(BLOCK_SPACING)
+            .width(Length::Fill)
+            .into(),
+    );
+
+    container(Column::with_children(children).spacing(DOCUMENT_SPACING))
+        .width(Length::Fill)
+        .into()
+}
+
 /// Renders a whole document: front-matter block (when present) above the
 /// markdown body.
 ///
@@ -495,16 +519,125 @@ pub fn render_document(
     let front_matter_rows = front_matter
         .map(|yaml| yaml::yaml_rows_from_value(yaml, available_width))
         .unwrap_or_default();
+    let blocks = blocks_from_events(events, available_width, ctx);
+    render_cached_document(&front_matter_rows, &blocks, ctx)
+}
 
-    let mut children: Vec<Element<'static, Message>> = Vec::with_capacity(2);
-    if !front_matter_rows.is_empty() {
-        children.push(yaml::yaml_block(&front_matter_rows));
+#[derive(Debug)]
+struct CachedDocumentEntry {
+    markdown: String,
+    front_matter: Option<serde_norway::Value>,
+    loaded_path: Option<PathBuf>,
+    strategy: DeficitStrategy,
+    available_width_bits: u32,
+    front_matter_rows: Vec<yaml::YamlRowModel>,
+    blocks: Vec<RenderBlock>,
+}
+
+impl CachedDocumentEntry {
+    fn matches(
+        &self,
+        markdown: &str,
+        front_matter: Option<&serde_norway::Value>,
+        loaded_path: Option<&PathBuf>,
+        strategy: DeficitStrategy,
+        available_width: f32,
+    ) -> bool {
+        self.available_width_bits == available_width.to_bits()
+            && self.strategy == strategy
+            && self.loaded_path.as_ref() == loaded_path
+            && self.front_matter.as_ref() == front_matter
+            && self.markdown == markdown
     }
-    children.push(render_markdown(events, available_width, ctx));
+}
 
-    container(Column::with_children(children).spacing(DOCUMENT_SPACING))
-        .width(Length::Fill)
-        .into()
+/// Cached pre-parsed and FTWA-solved document descriptors (`TBL-044`).
+///
+/// Retained on [`AppState`](crate::ui_iced::app::AppState) and refreshed in
+/// [`AppState::rebuild_view_models`](crate::ui_iced::app::AppState::rebuild_view_models)
+/// only when the document text, front matter, source path, table-wrap
+/// strategy, or available render width actually changes. Unrelated UI messages
+/// (`CursorMoved`, menu hover, tooltip ticks) therefore hit the cache without
+/// re-parsing markdown or re-shaping table cells.
+#[derive(Debug, Default)]
+pub struct DocumentRenderCache {
+    entry: Option<CachedDocumentEntry>,
+    rebuilds: u64,
+}
+
+impl DocumentRenderCache {
+    /// Refreshes the cached descriptors when any input differs from the last
+    /// build. Returns `true` if the cache was recomputed, `false` on a cache
+    /// hit.
+    pub fn refresh(
+        &mut self,
+        markdown: &str,
+        front_matter: Option<&serde_norway::Value>,
+        loaded_path: Option<&PathBuf>,
+        available_width: f32,
+        ctx: &RenderContext<'_>,
+    ) -> bool {
+        if self.entry.as_ref().is_some_and(|cached| {
+            cached.matches(
+                markdown,
+                front_matter,
+                loaded_path,
+                ctx.strategy,
+                available_width,
+            )
+        }) {
+            return false;
+        }
+
+        let events = crate::markdown::parse_markdown_to_events(markdown);
+        let front_matter_rows = front_matter
+            .map(|yaml| yaml::yaml_rows_from_value(yaml, available_width))
+            .unwrap_or_default();
+        let blocks = blocks_from_events(&events, available_width, ctx);
+
+        self.entry = Some(CachedDocumentEntry {
+            markdown: markdown.to_owned(),
+            front_matter: front_matter.cloned(),
+            loaded_path: loaded_path.cloned(),
+            strategy: ctx.strategy,
+            available_width_bits: available_width.to_bits(),
+            front_matter_rows,
+            blocks,
+        });
+        self.rebuilds += 1;
+        true
+    }
+
+    /// Borrows the cached `(front_matter_rows, blocks)` when every cache key
+    /// component matches the caller's live inputs.
+    #[must_use]
+    pub fn get_if_matching(
+        &self,
+        markdown: &str,
+        front_matter: Option<&serde_norway::Value>,
+        loaded_path: Option<&PathBuf>,
+        strategy: DeficitStrategy,
+        available_width: f32,
+    ) -> Option<(&[yaml::YamlRowModel], &[RenderBlock])> {
+        let cached = self.entry.as_ref()?;
+        if cached.matches(
+            markdown,
+            front_matter,
+            loaded_path,
+            strategy,
+            available_width,
+        ) {
+            Some((&cached.front_matter_rows, &cached.blocks))
+        } else {
+            None
+        }
+    }
+
+    /// Number of times this cache has parsed markdown and solved layouts.
+    #[must_use]
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuilds
+    }
 }
 
 #[cfg(test)]

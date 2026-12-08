@@ -260,3 +260,56 @@ fn test_table_layout_builder_zero_spacing_no_padding_between_columns() {
     assert_eq!(layout.rows[0][0].height, 20.0);
     assert_eq!(layout.total_height, 20.0);
 }
+
+#[test]
+fn test_table_layout_builder_measures_each_cell_only_once() {
+    use std::cell::Cell;
+
+    struct CountingMeasurer {
+        inner: MockMeasurer,
+        calls: Cell<usize>,
+    }
+
+    impl TextMeasurer for CountingMeasurer {
+        fn measure_cell(&self, cell: &[InlineElem]) -> (f32, f32, CellTokens) {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.measure_cell(cell)
+        }
+        fn space_width(&self) -> f32 {
+            self.inner.space_width()
+        }
+        fn line_height(&self) -> f32 {
+            self.inner.line_height()
+        }
+    }
+
+    let measurer = CountingMeasurer {
+        inner: MockMeasurer {
+            char_width: 10.0,
+            space_width: 10.0,
+            line_height: 20.0,
+        },
+        calls: Cell::new(0),
+    };
+
+    // 3 rows with 2 + 2 + 1 = 5 cells (includes a ragged row).
+    let ast = vec![
+        vec![vec![text_elem("Header A")], vec![text_elem("Header B")]],
+        vec![
+            vec![text_elem("short cell")],
+            vec![text_elem("longer multi word cell")],
+        ],
+        vec![vec![text_elem("only one col")]],
+    ];
+
+    let layout = TableLayoutBuilder::new(&measurer, 200.0, DeficitStrategy::ProportionalToSlack)
+        .with_spacing(10.0, 2.0)
+        .build(&ast);
+
+    assert_eq!(layout.rows.len(), 3);
+    assert_eq!(
+        measurer.calls.get(),
+        5,
+        "each of the 5 AST cells must be measured exactly once, not twice"
+    );
+}
