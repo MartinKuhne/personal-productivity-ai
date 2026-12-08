@@ -35,15 +35,26 @@ services:
     image: docker.io/searxng/searxng:${SEARXNG_VERSION:-latest}
     restart: unless-stopped
     ports:
-      # HTTP Web UI & JSON API (http://localhost:3001)
-      - "${SEARXNG_PORT:-3001}:8080"
+      # Bound to loopback by default so a local JSON-enabled instance is not
+      # exposed on the LAN. Matches FastMD's default searxng_url (http://localhost:3001).
+      - "${SEARXNG_BIND_IP:-127.0.0.1}:${SEARXNG_PORT:-3001}:8080"
     volumes:
-      - ./searxng-config/:/etc/searxng/:Z
-      - searxng-data:/var/cache/searxng/
+      - ./searxng-config:/etc/searxng:rw
+      - searxng-data:/var/cache/searxng
     environment:
       - SEARXNG_BASE_URL=${SEARXNG_BASE_URL:-http://localhost:3001/}
+      - SEARXNG_VALKEY_URL=${SEARXNG_VALKEY_URL:-valkey://valkey:6379/0}
+      - SEARXNG_SECRET=${SEARXNG_SECRET:-fastmd_local_searxng_secret_change_in_production}
+      - SEARXNG_CONTACT_URL=${SEARXNG_CONTACT_URL:-https://github.com/MartinKuhne/personal-productivity-ai}
     depends_on:
-      - valkey
+      valkey:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     networks:
       - fastmd-network
 
@@ -57,6 +68,12 @@ services:
     restart: unless-stopped
     volumes:
       - valkey-data:/data/
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     networks:
       - fastmd-network
 

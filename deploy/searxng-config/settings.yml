@@ -1,133 +1,70 @@
-use_default_settings: true
+# SearXNG configuration for FastMD (local, private instance).
+# Official docs: https://docs.searxng.org/admin/settings/settings.html
+#
+# Inherits SearXNG's built-in defaults via `use_default_settings`, restricted
+# to general-web and reference engines verified to return clean JSON results
+# without API keys or CAPTCHA walls.
+use_default_settings:
+  engines:
+    keep_only:
+      - google cse
+      - bing
+      - brave
+      - yahoo
+      - duckduckgo
+      - wikipedia
+      - wikidata
+
+general:
+  instance_name: "FastMD SearXNG"
+  # Required by Wikimedia engines (wikipedia, wikidata) per SearXNG docs.
+  # Override via SEARXNG_CONTACT_URL in deploy/.env if desired.
+  contact_url: "https://github.com/MartinKuhne/personal-productivity-ai"
+
 server:
-  secret_key: "fastmd_searxng_secret_key_change_in_production"
-  trusted_proxies:
-    - "127.0.0.0/8"
-    - "::1/128"
-    - "172.16.0.0/12"
-    - "192.168.0.0/16"
-    - "10.0.0.0/8"
+  # Override via SEARXNG_SECRET in deploy/.env for non-local deployments.
+  secret_key: "fastmd_local_searxng_secret_change_in_production"
+  # Disabled for a loopback-only local instance so programmatic JSON queries
+  # from FastMD's web_search tool are not rate-limited.
+  limiter: false
+  image_proxy: false
+
+valkey:
+  # Connects to the valkey service in deploy/docker-compose.yml.
+  # Overridden by SEARXNG_VALKEY_URL when set.
+  url: valkey://valkey:6379/0
 
 outgoing:
-  # User-Agent configuration
-  useragent_suffix: "fastmd_searxng_instance (contact: admin@localhost)"
+  request_timeout: 5.0
+  max_request_timeout: 10.0
+  useragent_suffix: "fastmd-searxng"
 
 search:
+  safe_search: 0
+  autocomplete: "duckduckgo"
+  default_lang: "auto"
   formats:
     - html
     - json
 
 engines:
+  - name: google cse
+    disabled: false
+
+  - name: bing
+    disabled: false
+
+  - name: brave
+    disabled: false
+
+  - name: yahoo
+    disabled: false
+
   - name: duckduckgo
-    engine: duckduckgo
-    shortcut: ddg
     disabled: false
 
-  - name: qwant
-    engine: qwant
-    qwant_categ: web
-    shortcut: qw
+  - name: wikipedia
     disabled: false
 
-  - name: qwant news
-    engine: qwant
-    qwant_categ: news
-    shortcut: qwn
-    disabled: false
-
-  - name: qwant images
-    engine: qwant
-    qwant_categ: images
-    shortcut: qwi
-    disabled: false
-
-  - name: qwant videos
-    engine: qwant
-    qwant_categ: videos
-    shortcut: qwv
-    disabled: false
-
-  - name: startpage
-    engine: startpage
-    startpage_categ: web
-    shortcut: sp
-    disabled: false
-
-  - name: startpage news
-    engine: startpage
-    startpage_categ: news
-    shortcut: spn
-    disabled: false
-
-  - name: startpage images
-    engine: startpage
-    startpage_categ: images
-    shortcut: spi
-    disabled: false
-
-  - name: mojeek
-    engine: mojeek
-    shortcut: mj
-    disabled: false
-
-  - name: mojeek images
-    engine: mojeek
-    search_type: images
-    shortcut: mji
-    disabled: false
-
-  - name: mojeek news
-    engine: mojeek
-    search_type: news
-    shortcut: mjn
-    disabled: false
-
-  - name: swisscows
-    engine: swisscows
-    swisscows_category: web
-    shortcut: sc
-    disabled: false
-
-  - name: swisscows images
-    engine: swisscows
-    swisscows_category: images
-    shortcut: sci
-    disabled: false
-
-  - name: swisscows videos
-    engine: swisscows
-    swisscows_category: videos
-    shortcut: scv
-    disabled: false
-
-  - name: seznam
-    engine: seznam
-    shortcut: sz
-    disabled: false
-
-  - name: tiger
-    engine: tiger
-    tiger_category: Websuche
-    shortcut: tgr
-    disabled: false
-
-  - name: tiger news
-    engine: tiger
-    tiger_category: News
-    shortcut: tgrn
-    disabled: false
-
-  - name: neosearch
-    engine: neosearch
-    shortcut: neo
-    disabled: false
-
-  - name: mwmbl
-    engine: mwmbl
-    shortcut: mwmbl
-    disabled: false
-
-  - name: ansa
-    engine: ansa
-    shortcut: ans
+  - name: wikidata
     disabled: false
