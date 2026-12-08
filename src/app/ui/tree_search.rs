@@ -170,11 +170,15 @@ pub fn extract_snippet(line: &str, term_lower: &str) -> String {
 
 /// Returns `true` if `path` begins with `root`, matching case-insensitively on Windows.
 pub fn path_starts_with_root(path: &Path, root: &Path) -> bool {
-    if path.starts_with(root) {
-        return true;
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
     }
     #[cfg(windows)]
     {
+        if path.starts_with(root) {
+            return true;
+        }
         use std::path::Component;
         let mut path_comps = path.components();
         for root_comp in root.components() {
@@ -197,10 +201,6 @@ pub fn path_starts_with_root(path: &Path, root: &Path) -> bool {
             }
         }
         true
-    }
-    #[cfg(not(windows))]
-    {
-        false
     }
 }
 

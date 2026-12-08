@@ -2056,6 +2056,7 @@ fn test_app_config_debug_lists_every_field() {
         "qdrant_url",
         "qdrant_api_key",
         "qdrant_collection",
+        "web_fetch_allow_private_networks",
     ] {
         assert!(
             rendered.contains(field),
@@ -2326,7 +2327,7 @@ fn test_empty_yaml_document_uses_the_serialised_defaults() {
 fn searxng_url_default_survives_deserialisation_when_the_key_is_absent() {
     assert_eq!(
         AppConfig::default().searxng_url.as_deref(),
-        Some("http://localhost:8090"),
+        Some("http://localhost:3001"),
         "a freshly built AppConfig ships with a local SearXNG endpoint"
     );
 
@@ -2339,7 +2340,7 @@ fn searxng_url_default_survives_deserialisation_when_the_key_is_absent() {
     );
     assert_eq!(
         from_file.searxng_url.as_deref(),
-        Some("http://localhost:8090"),
+        Some("http://localhost:3001"),
         "a file without `searxng_url` keeps the documented default"
     );
 }

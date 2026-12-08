@@ -209,6 +209,24 @@ fn test_update_window_resized_tracks_viewport() {
 }
 
 #[test]
+fn test_update_window_resized_ignores_zero_minimized_size() {
+    let (mut state, _storage) = fresh_state();
+    state.viewport = Size::new(1200.0, 700.0);
+    let _ = update(
+        &mut state,
+        Message::Window(WindowMessage::Resized {
+            id: iced::window::Id::unique(),
+            size: Size::new(0.0, 0.0),
+        }),
+    );
+    assert_eq!(
+        state.viewport,
+        Size::new(1200.0, 700.0),
+        "minimized 0x0 resize must not clobber the valid viewport"
+    );
+}
+
+#[test]
 fn test_update_scale_baseline_stores_os_scale() {
     let (mut state, _storage) = fresh_state();
     assert!(state.os_scale.is_none());
@@ -265,6 +283,7 @@ fn test_close_snapshot_persists_before_close_reduction() {
         Message::Window(WindowMessage::CloseSnapshotCaptured(
             crate::ui_iced::message::WindowSnapshot {
                 id: iced::window::Id::unique(),
+                minimized: false,
                 size: Size::new(1234.0, 567.0),
                 position: Some(Point::new(11.0, 22.0)),
             },
@@ -293,6 +312,7 @@ fn test_close_metrics_carry_over_expanded_dirs_and_about_stamp() {
         Message::Window(WindowMessage::CloseSnapshotCaptured(
             crate::ui_iced::message::WindowSnapshot {
                 id: iced::window::Id::unique(),
+                minimized: false,
                 size: Size::new(500.0, 400.0),
                 position: None,
             },
@@ -303,6 +323,53 @@ fn test_close_metrics_carry_over_expanded_dirs_and_about_stamp() {
     assert!(json.contains("notes/work"));
     assert!(json.contains("0.2.0"));
     assert!(json.contains("\"window_x\":null"), "saved payload: {json}");
+}
+
+#[test]
+fn test_close_snapshot_when_minimized_preserves_prior_window_geometry() {
+    let (mut state, storage) = fresh_state();
+    state.app.persisted_ui_state.window_width = Some(1200.0);
+    state.app.persisted_ui_state.window_height = Some(800.0);
+    state.app.persisted_ui_state.window_x = Some(100.0);
+    state.app.persisted_ui_state.window_y = Some(50.0);
+
+    let task = update(
+        &mut state,
+        Message::Window(WindowMessage::CloseSnapshotCaptured(
+            crate::ui_iced::message::WindowSnapshot {
+                id: iced::window::Id::unique(),
+                minimized: true,
+                size: Size::new(0.0, 0.0),
+                position: Some(Point::new(-25600.0, -25600.0)),
+            },
+        )),
+    );
+
+    assert!(task.units() >= 1, "close task must still be returned");
+    let json = storage.saved_json().expect("state must be persisted");
+    assert!(json.contains("1200"), "width preserved: {json}");
+    assert!(json.contains("800"), "height preserved: {json}");
+    assert!(json.contains("100"), "x preserved: {json}");
+    assert!(json.contains("50"), "y preserved: {json}");
+
+    // Even if the runtime reports a non-zero size while `minimized: true`,
+    // prior normal window geometry must still be preserved.
+    let task2 = update(
+        &mut state,
+        Message::Window(WindowMessage::CloseSnapshotCaptured(
+            crate::ui_iced::message::WindowSnapshot {
+                id: iced::window::Id::unique(),
+                minimized: true,
+                size: Size::new(900.0, 650.0),
+                position: Some(Point::new(10.0, 10.0)),
+            },
+        )),
+    );
+    assert!(task2.units() >= 1, "close task must still be returned");
+    assert_eq!(state.app.persisted_ui_state.window_width, Some(1200.0));
+    assert_eq!(state.app.persisted_ui_state.window_height, Some(800.0));
+    assert_eq!(state.app.persisted_ui_state.window_x, Some(100.0));
+    assert_eq!(state.app.persisted_ui_state.window_y, Some(50.0));
 }
 
 // ───────────────────────────── Layout ─────────────────────────────
@@ -4452,126 +4519,6 @@ fn hover_survives_a_re_select_because_it_is_not_selection_state() {
         state.models.left.selected_file,
         Some(PathBuf::from("/ws/alpha.md")),
         "and the selection did land"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// INT-12 — the tab strip's hover crossing (§4.4.1 slot 1's third state)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn entering_a_tab_records_it_as_hovered() {
-    let (mut state, _storage) = fresh_state();
-
-    let _ = update(
-        &mut state,
-        Message::Tab(TabMessage::Entered {
-            path: PathBuf::from("/ws/alpha.md"),
-        }),
-    );
-
-    assert_eq!(
-        state.overlay.hovered_tab,
-        Some(PathBuf::from("/ws/alpha.md")),
-        "the pointer's tab must reach overlay state"
-    );
-    assert_eq!(
-        state.models.center.hovered_tab,
-        Some(PathBuf::from("/ws/alpha.md")),
-        "and be projected into the center view-model the panel reads"
-    );
-}
-
-#[test]
-fn leaving_the_hovered_tab_clears_it() {
-    let (mut state, _storage) = fresh_state();
-
-    let _ = update(
-        &mut state,
-        Message::Tab(TabMessage::Entered {
-            path: PathBuf::from("/ws/alpha.md"),
-        }),
-    );
-    let _ = update(
-        &mut state,
-        Message::Tab(TabMessage::Left {
-            path: PathBuf::from("/ws/alpha.md"),
-        }),
-    );
-
-    assert_eq!(state.overlay.hovered_tab, None);
-    assert_eq!(state.models.center.hovered_tab, None);
-}
-
-#[test]
-fn leaving_a_different_tab_cannot_wipe_the_highlight_that_just_arrived() {
-    // The same race INT-10 pinned for tree rows. iced publishes both
-    // crossings in one event pass in tree order, so a move toward the
-    // end of the strip delivers the later tab's `Entered` before the
-    // earlier tab's `Left`. An unconditional clear would erase the
-    // highlight in the same tick it appeared.
-    let (mut state, _storage) = fresh_state();
-
-    let _ = update(
-        &mut state,
-        Message::Tab(TabMessage::Entered {
-            path: PathBuf::from("/ws/beta.md"),
-        }),
-    );
-    let _ = update(
-        &mut state,
-        Message::Tab(TabMessage::Left {
-            path: PathBuf::from("/ws/alpha.md"),
-        }),
-    );
-
-    assert_eq!(
-        state.overlay.hovered_tab,
-        Some(PathBuf::from("/ws/beta.md")),
-        "a stale exit from the tab we came from must not clear the new hover"
-    );
-}
-
-#[test]
-fn a_hover_report_publishes_no_bus_command() {
-    // The hover is view-local state, not user intent ([FMD-068]). It must
-    // not be able to close, select or otherwise act on a tab.
-    let (mut state, _storage) = fresh_state();
-    let spy = command_spy(&state);
-
-    let _ = update(
-        &mut state,
-        Message::Tab(TabMessage::Entered {
-            path: PathBuf::from("/ws/alpha.md"),
-        }),
-    );
-    let _ = update(
-        &mut state,
-        Message::Tab(TabMessage::Left {
-            path: PathBuf::from("/ws/alpha.md"),
-        }),
-    );
-
-    assert!(
-        drained(&spy).is_empty(),
-        "a pointer crossing must not publish anything on the command bus"
-    );
-}
-
-#[test]
-fn hovering_a_tab_does_not_change_which_tab_is_active() {
-    let (mut state, _storage) = fresh_state();
-
-    let _ = update(
-        &mut state,
-        Message::Tab(TabMessage::Entered {
-            path: PathBuf::from("/ws/alpha.md"),
-        }),
-    );
-
-    assert_eq!(
-        state.models.center.active_tab, None,
-        "hover is not activation"
     );
 }
 

@@ -33,6 +33,7 @@
 mod tests;
 
 use crate::ui::{CURRENT_SCHEMA_VERSION, PersistedUiState};
+use hoarfrost::geometry::{WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH};
 use hoarfrost::surface::movable::{GeometryStorage, MovableGeometry};
 use iced::window::Position;
 use iced::{Point, Size};
@@ -232,7 +233,7 @@ pub fn load_ui_state(handler: &dyn UiStateStorage) -> PersistedUiState {
             PersistedUiState::default()
         }
         Some(Ok(json)) => match serde_json::from_str::<PersistedUiState>(&json) {
-            Ok(legacy) => migrate_legacy_state(legacy),
+            Ok(legacy) => sanitize_window_geometry(migrate_legacy_state(legacy)),
             Err(error) => {
                 tracing::error!(
                     name = UI_STATE_LOAD_ERROR_CODE,
@@ -356,42 +357,171 @@ pub fn compose_scale_factor(os_baseline: f32, persisted_multiplier: Option<f32>)
     os_baseline * persisted_multiplier.unwrap_or(1.0)
 }
 
+/// Maximum absolute coordinate (in logical points) considered plausible for
+/// a restored window position (`UIF-WIN-001`). Rejects OS minimized sentinels
+/// such as Windows' `-32000` / `-25600` while allowing wide multi-monitor
+/// negative coordinates.
+const MAX_PLAUSIBLE_WINDOW_COORD: f32 = 10_000.0;
+
+/// Sentinel threshold used to catch Windows minimized coordinates across high
+/// DPI scaling factors (e.g. `-32000` at 100%, `-25600` at 125%, `-8000` at
+/// 400%) when both `x` and `y` sit at or below this bound (`UIF-WIN-001`).
+const MINIMIZED_SENTINEL_BOUND: f32 = -7_500.0;
+
+/// Returns whether a persisted window width is finite and meets the framework
+/// minimum (`WINDOW_MIN_WIDTH = 640px`, `UIF-WIN-001`, [RUST-020]).
+fn is_valid_window_width(width: f32) -> bool {
+    width.is_finite() && width >= WINDOW_MIN_WIDTH
+}
+
+/// Returns whether a persisted window height is finite and meets the framework
+/// minimum (`WINDOW_MIN_HEIGHT = 480px`, `UIF-WIN-001`, [RUST-020]).
+fn is_valid_window_height(height: f32) -> bool {
+    height.is_finite() && height >= WINDOW_MIN_HEIGHT
+}
+
+/// Returns whether a window size is finite and meets the framework minimum
+/// bounds (`UIF-WIN-001`, [RUST-020]).
+fn is_valid_window_size(size: Size) -> bool {
+    is_valid_window_width(size.width) && is_valid_window_height(size.height)
+}
+
+/// Returns whether a single window coordinate axis is finite and within
+/// plausible desktop bounds ([RUST-020]).
+fn is_valid_single_coord(coord: f32) -> bool {
+    coord.is_finite() && coord.abs() < MAX_PLAUSIBLE_WINDOW_COORD
+}
+
+/// Returns whether a window position is finite, plausible, and not a Windows
+/// minimized sentinel (`(-32000, -32000)` / `(-25600, -25600)` / `(-8000, -8000)`)
+/// (`UIF-WIN-001`, [RUST-020]).
+fn is_valid_window_position(point: Point) -> bool {
+    is_valid_single_coord(point.x)
+        && is_valid_single_coord(point.y)
+        && !(point.x <= MINIMIZED_SENTINEL_BOUND && point.y <= MINIMIZED_SENTINEL_BOUND)
+}
+
+/// Clears degenerate or minimized window geometry loaded from disk so a prior
+/// minimized close cannot trap the next launch invisible or off-screen
+/// (`UIF-WIN-001`, [RUST-020]).
+///
+/// Valid partial sizes (e.g. only `window_width: Some(800.0)`) are left intact.
+fn sanitize_window_geometry(mut state: PersistedUiState) -> PersistedUiState {
+    let width_bad = state
+        .window_width
+        .is_some_and(|w| !is_valid_window_width(w));
+    let height_bad = state
+        .window_height
+        .is_some_and(|h| !is_valid_window_height(h));
+
+    if width_bad || height_bad {
+        tracing::warn!(
+            window_width = ?state.window_width,
+            window_height = ?state.window_height,
+            window_x = ?state.window_x,
+            window_y = ?state.window_y,
+            "Discarding degenerate persisted window geometry on load"
+        );
+        if width_bad {
+            state.window_width = None;
+        }
+        if height_bad {
+            state.window_height = None;
+        }
+        state.window_x = None;
+        state.window_y = None;
+        return state;
+    }
+
+    let pos_bad = match (state.window_x, state.window_y) {
+        (Some(x), Some(y)) => !is_valid_window_position(Point::new(x, y)),
+        (Some(x), None) => !is_valid_single_coord(x),
+        (None, Some(y)) => !is_valid_single_coord(y),
+        (None, None) => false,
+    };
+    if pos_bad {
+        tracing::warn!(
+            window_x = ?state.window_x,
+            window_y = ?state.window_y,
+            "Discarding implausible persisted window position on load"
+        );
+        state.window_x = None;
+        state.window_y = None;
+    }
+
+    state
+}
+
 /// Snapshots the closing window's metrics into the model's window fields
 /// (the standby save at close). The window width/height are
 /// logical points (`iced::window::size(id) -> Task<Size>`); the position is
-/// applied only when the runtime reported one (`Some(point)`), leaving
-/// previously-mapped coordinates untouched otherwise.
+/// applied only when the runtime reported one (`Some(point)`) and it passes
+/// plausibility validation, leaving previously-mapped coordinates untouched
+/// otherwise (`UIF-WIN-001`).
+///
+/// Degenerate or minimized sizes (below `640×480` or non-finite) are ignored
+/// completely so closing while minimized preserves the last normal window
+/// size and position.
 ///
 /// Mutates `state` only; no I/O ([RUST-020], the handler call happens in the
 /// caller's update reduction).
 pub fn apply_close_metrics(state: &mut PersistedUiState, size: Size, position: Option<Point>) {
+    if !is_valid_window_size(size) {
+        tracing::warn!(
+            width = size.width,
+            height = size.height,
+            "Ignoring degenerate closing window size"
+        );
+        return;
+    }
     state.window_width = Some(size.width);
     state.window_height = Some(size.height);
     if let Some(point) = position {
-        state.window_x = Some(point.x);
-        state.window_y = Some(point.y);
+        if is_valid_window_position(point) {
+            state.window_x = Some(point.x);
+            state.window_y = Some(point.y);
+        } else {
+            tracing::warn!(
+                x = point.x,
+                y = point.y,
+                "Ignoring implausible closing window position"
+            );
+        }
     }
 }
 
 /// Maps the persisted window size onto the booted `iced::window::Settings`
-/// size field. `None` when either dimension was never persisted — the
-/// caller's own default (1000×700, `WINDOW_WIDTH_POINTS` /
-/// `WINDOW_HEIGHT_POINTS` in [`crate::ui_iced::app`]) applies.
+/// size field. `None` when either dimension was never persisted or fails
+/// minimum-size validation (`640×480` finite) — the caller's own default
+/// (1000×700, `WINDOW_WIDTH_POINTS` / `WINDOW_HEIGHT_POINTS` in
+/// [`crate::ui_iced::app`]) applies (`UIF-WIN-001`).
 ///
 /// [RUST-020]: pure.
 pub fn restore_window_size(state: &PersistedUiState) -> Option<Size> {
-    Some(Size::new(state.window_width?, state.window_height?))
+    let size = Size::new(state.window_width?, state.window_height?);
+    is_valid_window_size(size).then_some(size)
 }
 
 /// Maps the persisted window position onto the booted
-/// `iced::window::Position`. Partial coordinates (only one
-/// axis persisted) fall back to [`Position::Default`] — mapping semantics of
-/// never silently inventing the missing axis.
+/// `iced::window::Position`. Partial, implausible, sentinel, or
+/// degenerate-size-paired coordinates fall back to [`Position::Default`]
+/// (`UIF-WIN-001`).
 ///
 /// [RUST-020]: pure.
 pub fn restore_window_position(state: &PersistedUiState) -> Position {
+    if state
+        .window_width
+        .is_some_and(|w| !is_valid_window_width(w))
+        || state
+            .window_height
+            .is_some_and(|h| !is_valid_window_height(h))
+    {
+        return Position::Default;
+    }
     match (state.window_x, state.window_y) {
-        (Some(x), Some(y)) => Position::Specific(Point::new(x, y)),
+        (Some(x), Some(y)) if is_valid_window_position(Point::new(x, y)) => {
+            Position::Specific(Point::new(x, y))
+        }
         _ => Position::Default,
     }
 }

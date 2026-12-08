@@ -96,7 +96,7 @@ glob = "0.3"
 # rest of the crate: `jmap-client` uses rustls, and we depend on
 # `rustls` directly for OAuth 2.1. Picking rustls everywhere keeps a
 # single TLS stack in the binary.
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls", "http2", "gzip", "brotli", "deflate", "charset"] }
 opener = { version = "0.8", features = ["reveal"] }
 webbrowser = "1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
@@ -112,10 +112,10 @@ fastmd-pdf = { path = "src/md2pdf" }
 # It is still `fastmd`'s single source of design truth since increment INT-1:
 # `src/app/ui/theme.rs` derives every overlapping semantic palette token
 # from `hoarfrost::token::color::Palette::dark()` instead of a literal.
-# Versions track iced's, so `0.14.0` sits beside `iced = "0.14.0"` above; it is
+# Versions track iced's, so `0.14.1` sits beside `iced = "0.14.0"` above; it is
 # NOT the old in-tree `0.2.0` — the framework was renumbered on publication.
 # The feature list below is REQUIRED, not an optimisation: the crate declares
-# `default = []`, so a bare `hoarfrost = "0.14.0"` compiles ZERO widgets.
+# `default = []`, so a bare `hoarfrost = "0.14.1"` compiles ZERO widgets.
 # It is the explicit set this app imports, not `all` — a widget the app stops
 # using drops out of the build, and one it starts using fails to compile until
 # the feature is named here. Derived from the `hoarfrost::` import sweep of
@@ -128,7 +128,7 @@ fastmd-pdf = { path = "src/md2pdf" }
 # readable history.
 # The crate's own spec (the `UIF-*` requirement IDs) and its test suite live
 # upstream, so `cargo nextest run --workspace` here no longer runs them.
-hoarfrost = { version = "0.14.0", features = [
+hoarfrost = { version = "0.14.1", features = [
     "badge",
     "button",
     "combo-box",
@@ -140,6 +140,7 @@ hoarfrost = { version = "0.14.0", features = [
     "modal",
     "movable",
     "scroll-view",
+    "tab-strip",
     "text-input",
     "toggle",
     "tooltip",
@@ -157,7 +158,7 @@ arboard = { version = "3.6.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rayon = "1.10"
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
@@ -190,7 +191,7 @@ iced_test = "0.14.0"
 # binary; cargo unifies it with the feature list above when building tests.
 # The flag adds no crate: `iced_runtime`, `iced_renderer` and `iced_futures`
 # are already compiled as part of `iced`.
-hoarfrost = { version = "0.14.0", features = ["test-helpers"] }
+hoarfrost = { version = "0.14.1", features = ["test-helpers"] }
 
 [[bin]]
 name = "fastmd"

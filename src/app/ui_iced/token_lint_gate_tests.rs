@@ -152,7 +152,11 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// `ABOUT_CREDITS_FOOTER_BAND_HEIGHT`, because the furniture they measure is
 /// now the About card's. Two out, two in, both literal-free — the census is
 /// unchanged by design, not by omission.
-/// 105 after adding `ui_iced/find_dialog.rs`, whose eight Rule-B visual
+/// 90 after `panels/center.rs` migrated to `hoarfrost::composite::tab_strip::TabStrip`:
+/// seven visual-named token-bound constants moved upstream into `hoarfrost`
+/// (`TAB_PADDING_X`, `TAB_PADDING_Y`, `TAB_INDICATOR_HEIGHT`, `TAB_BORDER_WIDTH`,
+/// `TAB_CLOSE_GLYPH_SIZE`, `STRIP_PADDING`, `TAB_HEIGHT`).
+/// 98 after adding `ui_iced/find_dialog.rs`, whose eight Rule-B visual
 /// constants (`FIND_DIALOG_PADDING`, `FIND_DIALOG_SPACING`,
 /// `FIND_DIALOG_ROW_SPACING`, `FIND_DIALOG_BORDER_WIDTH`,
 /// `FIND_DIALOG_BORDER_RADIUS`, `FIND_DIALOG_TITLE_SIZE`,
@@ -160,7 +164,7 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// `hoarfrost::token::*` rungs with zero bare numeric literals (the two
 /// `*_MARGIN_*` insets also read tokens, though `MARGIN` is not a Rule-B
 /// visual-name marker).
-const PIN_APP_TOKEN_BOUND: usize = 105;
+const PIN_APP_TOKEN_BOUND: usize = 98;
 /// App visual scalars covered by the app's own geometry registry.
 const PIN_APP_SURFACE_BOUND: usize = 3;
 /// Exceptions the app currently takes.
