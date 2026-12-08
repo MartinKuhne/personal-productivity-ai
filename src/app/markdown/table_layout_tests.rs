@@ -123,6 +123,42 @@ fn test_table_layout_builder_fallback_horizontal_scroll() {
 }
 
 #[test]
+fn test_table_layout_builder_fallback_wraps_multi_word_columns_to_min_content() {
+    let measurer = MockMeasurer {
+        char_width: 10.0,
+        space_width: 10.0,
+        line_height: 20.0,
+    };
+
+    // Col 0: "Unbreakable" -> min=110, max=110
+    // Col 1: "short words that should wrap nicely" -> min=60 ("should"/"nicely"), max=350
+    // Available = 150, spacing = 10 -> content_avail = 140 < sum_min (170), so scroll fallback engages.
+    let ast = vec![vec![
+        vec![text_elem("Unbreakable")],
+        vec![text_elem("short words that should wrap nicely")],
+    ]];
+
+    let builder = TableLayoutBuilder::new(&measurer, 150.0, DeficitStrategy::ProportionalToSlack)
+        .with_spacing(10.0, 2.0);
+    let layout = builder.build(&ast);
+
+    assert!(layout.needs_horizontal_scroll);
+    assert_eq!(
+        layout.rows[0][0].width, 110.0,
+        "single-token column stays at its unbreakable token width"
+    );
+    assert_eq!(
+        layout.rows[0][1].width, 60.0,
+        "multi-word prose column must wrap down to min_content instead of expanding to unwrapped max_w"
+    );
+    assert!(
+        layout.rows[0][1].height > 20.0,
+        "wrapped prose cell must span multiple lines, got height {}",
+        layout.rows[0][1].height
+    );
+}
+
+#[test]
 fn test_table_layout_builder_empty_ast_returns_empty() {
     let measurer = MockMeasurer {
         char_width: 10.0,
@@ -200,7 +236,7 @@ fn test_table_layout_builder_negative_available_width_clamps_to_zero() {
     let layout = builder.build(&ast);
 
     // content_avail is clamped to >= 0.0, which is below the column min width,
-    // so the layout falls back to the max content width and signals scroll.
+    // so the layout falls back to min-content widths and signals scroll.
     assert!(layout.needs_horizontal_scroll);
     assert_eq!(layout.rows.len(), 1);
     assert_eq!(layout.rows[0][0].width, 30.0);

@@ -307,12 +307,12 @@ fn extra_lines_at_width_binary_search_correctness() {
             extra_lines: 1,
         },
     ];
-    assert_eq!(extra_lines_at_width(&bps, 10.0), 0);
+    assert_eq!(extra_lines_at_width(&bps, 10.0), 3);
     assert_eq!(extra_lines_at_width(&bps, 20.0), 3);
-    assert_eq!(extra_lines_at_width(&bps, 35.0), 3);
+    assert_eq!(extra_lines_at_width(&bps, 35.0), 2);
     assert_eq!(extra_lines_at_width(&bps, 50.0), 2);
     assert_eq!(extra_lines_at_width(&bps, 80.0), 1);
-    assert_eq!(extra_lines_at_width(&bps, 100.0), 1);
+    assert_eq!(extra_lines_at_width(&bps, 100.0), 0);
     assert_eq!(extra_lines_at_width(&[], 50.0), 0);
 }
 
@@ -1092,20 +1092,16 @@ fn compute_column_breakpoints_for_non_wrapping_cells() {
 
 /// Cells whose breakpoints land on *different* widths produce one merged
 /// entry per distinct width, each carrying the sum of the per-cell extra
-/// lines that are active at that width.
-///
-/// Note the narrow-side lookup: `extra_lines_at_width` reports the cost of
-/// the widest breakpoint at or below the queried width, so the value at a
-/// breakpoint's own width is the cost that greedy packing only reaches
-/// *below* it (see the report's spec-drift note).
+/// lines that are active immediately below that width — strictly monotone
+/// decreasing as width increases.
 #[test]
 fn compute_column_breakpoints_sums_lines_at_distinct_widths() {
     let cells = vec![
-        // Breakpoint: width 70 → +1 line.
+        // Breakpoint: width 70 → +1 line below 70.
         CellTokens {
             token_widths: vec![30.0, 30.0],
         },
-        // Breakpoints: width 50 → +2 lines, width 80 → +1 line.
+        // Breakpoints: width 50 → +2 lines below 50, width 80 → +1 line below 80.
         CellTokens {
             token_widths: vec![20.0, 20.0, 20.0],
         },
@@ -1114,15 +1110,15 @@ fn compute_column_breakpoints_sums_lines_at_distinct_widths() {
     let expected = [
         Breakpoint {
             width: 50.0,
-            extra_lines: 2,
-        },
-        Breakpoint {
-            width: 70.0,
             extra_lines: 3,
         },
         Breakpoint {
-            width: 80.0,
+            width: 70.0,
             extra_lines: 2,
+        },
+        Breakpoint {
+            width: 80.0,
+            extra_lines: 1,
         },
     ];
     assert_eq!(bps.len(), expected.len(), "one entry per distinct width");
@@ -1183,18 +1179,13 @@ fn b2_breakpoint_water_fill_noops_on_empty_inputs() {
 //  Wrap-set saturation overflow guard
 // -------------------------------------------------------------------
 
-/// Wrap-set saturation. The greedy wrap set's combined slack (100) covers the
-/// deficit (90), but the breakpoint curve only lets each column shrink 1 px
-/// before it runs out of breakpoints. B2 stops with Σ widths = 198 ≫ 110, the
-/// drift fix can only clamp the target at `min_content` (it cannot shrink
-/// below it), and the trailing overflow guard must escalate to the §3.6
-/// horizontal-scroll fallback instead of overflowing the viewport.
-///
-/// This path is only reachable through `BreakpointWaterFill`: with
-/// `ProportionalToSlack` the captured slack always covers the deficit, so B2
-/// lands exactly on `available` and the guard can never fire.
+/// Breakpoints that stop well above `min_content` must not cause
+/// `BreakpointWaterFill` to stall and falsely escalate to horizontal scroll:
+/// once the breakpoint list is exhausted, each wrap-set column still takes a
+/// final shrink step down to `min_content` so any fitting `available >= Σ min`
+/// solves without scroll.
 #[test]
-fn ftwa_wrap_set_saturation_escalates_to_horizontal_scroll() {
+fn ftwa_water_fill_reaches_min_content_when_breakpoints_stop_early() {
     let max = [100.0_f32, 100.0];
     let min = [50.0_f32, 50.0];
     let bps = vec![
@@ -1209,14 +1200,11 @@ fn ftwa_wrap_set_saturation_escalates_to_horizontal_scroll() {
     ];
     let d = ftwa_wf(&max, &min, &bps, 110.0);
     assert!(
-        d.needs_horizontal_scroll,
-        "a saturated wrap set must escalate to the horizontal-scroll fallback"
+        !d.needs_horizontal_scroll,
+        "available=110 covers sum_min=100; water-fill must continue to min_content"
     );
-    assert_eq!(
-        d.widths,
-        vec![50.0, 50.0],
-        "the fallback must return min-content widths"
-    );
+    assert_sum_fits(&d, 110.0);
+    assert_respects_min(&d, &min);
 }
 
 // -------------------------------------------------------------------
@@ -1682,5 +1670,98 @@ fn compute_column_breakpoints_ignores_cells_without_tokens() {
             extra_lines: 1,
         }],
         "the empty cell must contribute nothing to the merged curve"
+    );
+}
+
+#[test]
+fn compute_column_breakpoints_curve_is_monotone_decreasing_across_cells() {
+    let cells = vec![
+        // Single-line 70, wraps (+1) below 70.
+        CellTokens {
+            token_widths: vec![30.0, 30.0],
+        },
+        // Single-line 80, wraps (+1) below 80, wraps (+2) below 50.
+        CellTokens {
+            token_widths: vec![20.0, 20.0, 20.0],
+        },
+    ];
+    let bps = compute_column_breakpoints(&cells, 10.0);
+    assert_eq!(bps.len(), 3);
+    for w in bps.windows(2) {
+        assert!(
+            w[0].width < w[1].width && w[0].extra_lines > w[1].extra_lines,
+            "wider columns must never incur more wrapped lines: {bps:?}"
+        );
+    }
+    assert_eq!(
+        bps[0].extra_lines, 3,
+        "below 50: +1 from cell0, +2 from cell1"
+    );
+    assert_eq!(
+        bps[1].extra_lines, 2,
+        "below 70: +1 from cell0, +1 from cell1"
+    );
+    assert_eq!(
+        bps[2].extra_lines, 1,
+        "below 80: +0 from cell0, +1 from cell1"
+    );
+}
+
+#[test]
+fn water_fill_shrinks_two_word_columns_without_spurious_scroll_fallback() {
+    // Two 2-word columns whose token-derived breakpoints sit at max_content (70.0).
+    // sum_min = 60 <= available = 80 < sum_max = 140, so the table fits without scroll.
+    let col0 = compute_column_breakpoints(
+        &[CellTokens {
+            token_widths: vec![30.0, 30.0],
+        }],
+        10.0,
+    );
+    let col1 = compute_column_breakpoints(
+        &[CellTokens {
+            token_widths: vec![30.0, 30.0],
+        }],
+        10.0,
+    );
+    let d = ftwa_wf(&[70.0, 70.0], &[30.0, 30.0], &[col0, col1], 80.0);
+    assert!(
+        !d.needs_horizontal_scroll,
+        "available=80 covers sum_min=60; BreakpointWaterFill must shrink to min_content instead of escalating to horizontal scroll"
+    );
+    assert_sum_fits(&d, 80.0);
+    assert_respects_min(&d, &[30.0, 30.0]);
+}
+
+#[test]
+fn hybrid_uses_real_first_wrap_boundary_from_token_breakpoints() {
+    // Col 0: 6 words of width 20, space 10 -> max=170, min=20, 2-line width=80 (3 words/line).
+    // Col 1: 2 words of width 60, space 10 -> max=130, min=60, 2-line width=60 (1 word/line).
+    // Real first-wrap targets: [80, 60] (sum=140).
+    // At available = 200 (sum_targets=140 < 200 < sum_max=300), residual = +60 is POSITIVE
+    // and water-fills headroom [90, 70] -> [80 + 60*90/160 = 113.75, 60 + 60*70/160 = 86.25].
+    // With the bug (`bps.last().width == max_content`), targets were [170, 130],
+    // residual was -100, producing proportional-to-slack [101.82, 98.18].
+    let col0 = compute_column_breakpoints(
+        &[CellTokens {
+            token_widths: vec![20.0; 6],
+        }],
+        10.0,
+    );
+    let col1 = compute_column_breakpoints(
+        &[CellTokens {
+            token_widths: vec![60.0, 60.0],
+        }],
+        10.0,
+    );
+    let max = [170.0, 130.0];
+    let min = [20.0, 60.0];
+    let d = ftwa_hybrid(&max, &min, &[col0, col1], 200.0);
+    assert_no_scroll(&d);
+    assert_sum_fits(&d, 200.0);
+    assert_respects_min(&d, &min);
+    assert!(
+        (d.widths[0] - 113.75).abs() < 1e-2 && (d.widths[1] - 86.25).abs() < 1e-2,
+        "hybrid must distribute positive headroom above real first-wrap targets [80, 60], got {:?}",
+        d.widths
     );
 }

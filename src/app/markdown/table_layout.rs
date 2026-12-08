@@ -121,11 +121,11 @@ impl<'a, M: TextMeasurer> TableLayoutBuilder<'a, M> {
             (self.available_width - (n_cols as f32 - 1.0) * self.col_spacing).max(0.0);
         let decision = ftwa(&max_w, &min_w, &breakpoints, content_avail, self.strategy);
 
-        let col_widths = if decision.needs_horizontal_scroll {
-            max_w.clone() // fallback to max widths if scrolling
-        } else {
-            decision.widths.clone()
-        };
+        // Preserve `decision.widths` in every regime, including the §3.6
+        // horizontal-scroll fallback (`min_content`), so wide multi-word
+        // columns still wrap down to their token floor inside the horizontal
+        // scrollable instead of expanding to unwrapped single-line `max_w`.
+        let col_widths = decision.widths;
 
         // Layout rows and cells
         let mut rows = Vec::with_capacity(ast.len());

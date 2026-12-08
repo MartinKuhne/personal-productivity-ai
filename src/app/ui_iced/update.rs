@@ -935,13 +935,21 @@ fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> 
         }
         WindowMessage::Resized { size, .. } => {
             // Keep the logical viewport current, ignoring 0×0 / non-finite
-            // minimize events that would collapse pane-resize math.
+            // minimize events that would collapse pane-resize math. Replay any
+            // remembered side-panel widths so the center pane absorbs window
+            // width changes instead of stretching the side panes by ratio.
             if size.width.is_finite()
                 && size.height.is_finite()
                 && size.width > 0.0
                 && size.height > 0.0
             {
                 state.viewport = size;
+                crate::ui_iced::layout::apply_pane_widths(
+                    &mut state.panes,
+                    &state.band,
+                    &state.app.layout,
+                    size.width,
+                );
             }
             Task::none()
         }

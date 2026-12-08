@@ -762,3 +762,118 @@ fn test_an_empty_model_lays_out_as_an_empty_frame_instead_of_panicking() {
         "a table with no columns renders its frame and nothing else"
     );
 }
+
+#[test]
+fn test_wide_table_scroll_fallback_wraps_long_prose_columns_to_multiple_lines() {
+    use crate::ui_iced::table_width::fira_sans_width;
+
+    let cells = table_cells(&wiki("test/wiki/Travel/long-table-row.md"));
+    let fira = IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD);
+    let model = table_model(
+        &cells,
+        400.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding::ZERO,
+        &fira,
+        palette(),
+    );
+
+    assert!(
+        model.needs_horizontal_scroll,
+        "long-table-row.md should enter horizontal scroll at 400px"
+    );
+
+    // Every multi-word column must stay wrapped near its min_content (longest
+    // token), NOT expand to its unwrapped multi-hundred-pixel single-line width.
+    for (col, &w) in model.column_widths.iter().enumerate() {
+        assert!(
+            w < 250.0,
+            "column {col} expanded to {w:.1}px instead of wrapping in horizontal-scroll fallback"
+        );
+    }
+
+    // Rendered layout must wrap long prose cells onto multiple lines.
+    let rects = measure_cells(&model, Size::new(400.0, 900.0));
+    let tallest_body_cell = rects
+        .iter()
+        .skip(1)
+        .flat_map(|row| row.iter())
+        .map(|r| r.height)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        tallest_body_cell > 2.0 * TextMetrics::FASTMD.line_height,
+        "prose cells in horizontal-scroll fallback must wrap onto multiple lines, got height {tallest_body_cell:.1}px"
+    );
+}
+
+#[test]
+fn test_deficit_strategies_produce_distinct_column_widths_with_fira_sans() {
+    use crate::ui_iced::table_width::fira_sans_width;
+
+    // Three multi-word prose columns so at least two columns enter the wrap set
+    // simultaneously at 520px and every FTWA strategy makes a distinct trade-off.
+    let md = "\
+| ID | Summary | Detailed Description | Implementation Notes |\n\
+| --- | --- | --- | --- |\n\
+| 1 | Short summary with several words to wrap cleanly | This column holds a long prose explanation that wraps gracefully across multiple lines | Extra technical remarks covering layout details and edge cases |\n\
+| 2 | Another medium length summary entry for testing | Second row with several words so the wrap breakpoints differ across columns | Additional implementation remarks with distinct word lengths |\n";
+    let cells = table_cells(md);
+    let fira = IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD);
+
+    let solve_for = |strategy: DeficitStrategy| {
+        table_model(
+            &cells,
+            520.0,
+            strategy,
+            TablePadding::ZERO,
+            &fira,
+            palette(),
+        )
+    };
+
+    let prop = solve_for(DeficitStrategy::ProportionalToSlack);
+    let water = solve_for(DeficitStrategy::BreakpointWaterFill);
+    let ratio = solve_for(DeficitStrategy::WaterFillRatio);
+    let lagrange = solve_for(DeficitStrategy::LagrangePenalty);
+    let hybrid = solve_for(DeficitStrategy::HybridMinPenaltyWaterFill);
+
+    for (name, m) in [
+        ("Proportional", &prop),
+        ("BreakpointWaterFill", &water),
+        ("WaterFillRatio", &ratio),
+        ("LagrangePenalty", &lagrange),
+        ("Hybrid", &hybrid),
+    ] {
+        assert!(
+            !m.needs_horizontal_scroll,
+            "{name} should stay in the deficit regime at 520px, got widths {:?}",
+            m.column_widths
+        );
+    }
+
+    let differs = |a: &[f32], b: &[f32]| a.iter().zip(b.iter()).any(|(x, y)| (x - y).abs() > 2.0);
+    assert!(
+        differs(&prop.column_widths, &water.column_widths),
+        "BreakpointWaterFill ({:?}) must differ from Proportional ({:?})",
+        water.column_widths,
+        prop.column_widths
+    );
+    assert!(
+        differs(&prop.column_widths, &ratio.column_widths),
+        "WaterFillRatio ({:?}) must differ from Proportional ({:?})",
+        ratio.column_widths,
+        prop.column_widths
+    );
+    assert!(
+        differs(&prop.column_widths, &lagrange.column_widths),
+        "LagrangePenalty ({:?}) must differ from Proportional ({:?})",
+        lagrange.column_widths,
+        prop.column_widths
+    );
+    assert!(
+        differs(&prop.column_widths, &hybrid.column_widths),
+        "Hybrid ({:?}) must differ from Proportional ({:?})",
+        hybrid.column_widths,
+        prop.column_widths
+    );
+}
