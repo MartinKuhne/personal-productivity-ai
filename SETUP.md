@@ -122,16 +122,16 @@ models:
     model: "qwen/qwen-2.5-32b-instruct"
     api_url: "http://localhost:1234/v1"
     api_key: "lm-studio"
-    cost: 0.0
-    use_cases:
+    cost: 0
+    use_case:
       - chat
 
   embed-model:
     model: "qwen3-embedding-4b" # or text-embedding-3-small
     api_url: "http://localhost:1234/v1"
     api_key: "lm-studio"
-    cost: 0.0
-    use_cases:
+    cost: 0
+    use_case:
       - embeddings
 ```
 
