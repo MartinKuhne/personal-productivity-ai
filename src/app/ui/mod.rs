@@ -12,6 +12,7 @@ pub mod attributions;
 pub(crate) mod dialogs;
 pub mod fonts;
 pub(crate) mod link_resolver;
+pub mod options;
 pub(crate) mod panel_layout;
 pub(crate) mod persisted;
 pub(crate) mod selection;

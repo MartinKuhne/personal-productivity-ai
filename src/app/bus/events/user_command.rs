@@ -10,10 +10,10 @@
 //! | Bottom panel (B) | `RunAgent`, `ShowModels`, `ShowDeprecatedModelMessage`, `CancelAgent` |
 //! | Tabs (C) | `CloseTab`, `CloseOtherTabs`, `CloseAllTabs` |
 //! | TOC (D) | `ScrollToHeader` |
-//! | Toolbar + hamburger (A) | `OpenBatchDialog`, `OpenToolsDialog`, `OpenAboutDialog`, `ToggleBackgroundLogs`, `ToggleAgentDebugWindow`, `SelectChatModel`, `ChangeTableWidthStrategy`, `SelectTagFilter` |
+//! | Toolbar + hamburger (A) | `OpenBatchDialog`, `OpenToolsDialog`, `OpenAboutDialog`, `OpenOptionsDialog`, `ToggleBackgroundLogs`, `ToggleAgentDebugWindow`, `SelectChatModel`, `ChangeTableWidthStrategy`, `SelectTagFilter` |
 //! | Tools dialog (F) | `SetToolGroupEnabled`, `ClearToolGroupError`, `StartMcpAuth`, `ForgetMcpAuth` |
 //! | File tree (E) | `SelectFile`, `SelectDirectory`, `OpenInEditor`, `ShowInExplorer`, `CopyPath`, `SaveAsPdf`, `Rename`, `Move`, `Delete`, `CreateDirectory`, `CreateDocument`, `RunSkillPrompt`, `MergePrompt` |
-//! | Dialog confirmations (F) | `ConfirmMove`, `ConfirmCreateDirectory`, `ConfirmCreateDocument`, `ConfirmRename`, `StartBatch`, `CancelBatch` |
+//! | Dialog confirmations (F) | `ConfirmMove`, `ConfirmCreateDirectory`, `ConfirmCreateDocument`, `ConfirmRename`, `StartBatch`, `CancelBatch`, `SaveOptions` |
 //! | Keyboard shortcuts (G) | `ToggleAgentDebugWindowShortcut` |
 //! | Agent session close (C) | `ClearAgentSession`, `ApplyTaskToggles` |
 //! | Command input (B) | `ClearCommandInput` |
@@ -66,6 +66,8 @@ pub enum UserCommand {
     OpenToolsDialog,
     /// Open the about dialog.
     OpenAboutDialog,
+    /// Open the application options dialog.
+    OpenOptionsDialog,
     /// Toggle the background-operations log window.
     ToggleBackgroundLogs(bool),
     /// Toggle the agent debug window.
@@ -139,6 +141,11 @@ pub enum UserCommand {
     },
     /// Cancel a batch processing run.
     CancelBatch,
+    /// Save edited application options from the options dialog.
+    ///
+    /// Boxed to keep `UserCommand` small and avoid inflating every enum that
+    /// wraps it (such as menu entry kinds).
+    SaveOptions(Box<crate::ui::options::OptionsUpdate>),
 
     // ── Keyboard shortcuts (surface G) ─────────────────────────────────
     /// `ALT+A` — toggle the agent debug window.

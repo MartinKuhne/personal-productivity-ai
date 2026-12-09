@@ -57,6 +57,10 @@ pub struct Dialogs {
     // About dialog
     pub about_dialog_open: bool,
 
+    // Options dialog
+    /// Whether the application Options dialog is open.
+    pub options_dialog_open: bool,
+
     // OAuth in-flight state (MCP-021)
     /// Per-server OAuth flow status. Present (InProgress) while the
     /// background thread running `McpClients::authenticate` is
@@ -91,6 +95,7 @@ impl Dialogs {
 
             tools_dialog_open: false,
             about_dialog_open: false,
+            options_dialog_open: false,
 
             oauth_status: HashMap::new(),
         }

@@ -426,3 +426,65 @@ fn an_empty_model_map_has_no_cheapest_model() {
         "an unknown use case has no winner either"
     );
 }
+
+#[test]
+fn integration_clients_and_library_support_equality_and_redact_secrets_in_debug() {
+    let jmap_a = JmapClient {
+        url: "https://jmap.example/api".to_string(),
+        token: "super-secret-jmap-token".to_string(),
+    };
+    let jmap_b = jmap_a.clone();
+    let jmap_c = JmapClient {
+        token: "different-token".to_string(),
+        ..jmap_a.clone()
+    };
+    assert_eq!(jmap_a, jmap_b);
+    assert_ne!(jmap_a, jmap_c);
+    let jmap_debug = format!("{jmap_a:?}");
+    assert!(!jmap_debug.contains("super-secret-jmap-token"));
+    assert!(jmap_debug.contains("[REDACTED]"));
+
+    let caldav_a = CalDavClient {
+        url: "https://caldav.example/dav".to_string(),
+        username: "alice".to_string(),
+        password: "super-secret-caldav-password".to_string(),
+    };
+    let caldav_b = caldav_a.clone();
+    let caldav_c = CalDavClient {
+        password: "other-password".to_string(),
+        ..caldav_a.clone()
+    };
+    assert_eq!(caldav_a, caldav_b);
+    assert_ne!(caldav_a, caldav_c);
+    let caldav_debug = format!("{caldav_a:?}");
+    assert!(!caldav_debug.contains("super-secret-caldav-password"));
+    assert!(caldav_debug.contains("[REDACTED]"));
+
+    let llm_a = LlmConfig {
+        model: "gpt-4o".to_string(),
+        api_url: "https://api.example/v1".to_string(),
+        api_key: "sk-super-secret-llm-key".to_string(),
+        cost: Some(2),
+        use_case: vec!["chat".to_string()],
+    };
+    let llm_b = llm_a.clone();
+    assert_eq!(llm_a, llm_b);
+    let llm_debug = format!("{llm_a:?}");
+    assert!(!llm_debug.contains("sk-super-secret-llm-key"));
+    assert!(llm_debug.contains("[REDACTED]"));
+
+    let lib_a = ContentLibrary {
+        root_folder: "/notes".to_string(),
+        name: "Notes".to_string(),
+        kind: "text".to_string(),
+        readonly: false,
+        priority: 1,
+    };
+    let lib_b = lib_a.clone();
+    let lib_c = ContentLibrary {
+        readonly: true,
+        ..lib_a.clone()
+    };
+    assert_eq!(lib_a, lib_b);
+    assert_ne!(lib_a, lib_c);
+}
