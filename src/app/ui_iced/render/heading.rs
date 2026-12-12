@@ -38,12 +38,11 @@ pub const H2_SIZE: f32 = typography::TITLE_MD.size;
 /// Point size of an H3 heading — `type.title_sm` (`UIF-TOK-004`).
 ///
 /// **Movement: 18 → 16 (−2).** `18` is not a rung — the same off-scale
-/// number INT-7c removed from [`DOCUMENT_TITLE_SIZE`] and
-/// [`AGENT_HEADER_SIZE`] in the center panel. `TITLE_SM` is the smallest
+/// number INT-7c removed from [`DOCUMENT_TITLE_SIZE`] in the center panel
+/// and from the agent panel header. `TITLE_SM` is the smallest
 /// *title* rung, which is what an H3 needs to stay above body prose.
 ///
 /// [`DOCUMENT_TITLE_SIZE`]: crate::ui_iced::panels::center::DOCUMENT_TITLE_SIZE
-/// [`AGENT_HEADER_SIZE`]: crate::ui_iced::panels::center::AGENT_HEADER_SIZE
 pub const H3_SIZE: f32 = typography::TITLE_SM.size;
 
 /// Point size of an H4 heading — `type.body` (`UIF-TOK-004`).

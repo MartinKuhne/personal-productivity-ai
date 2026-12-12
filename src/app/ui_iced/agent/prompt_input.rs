@@ -1,32 +1,27 @@
-//! The iced agent prompt row — prompt box, send / queue / cancel controls.
+//! The iced agent prompt row — context band, prompt box, send / queue / cancel controls.
 //!
-//! This is the agent-panel-composed prompt surface. It shares its intent
-//! vocabulary with the pane-level command band
-//! ([`crate::ui_iced::panels::bottom`]) rather than re-inventing one: the
-//! Send and Queue buttons both emit [`AgentMessage::Submit`], and the
-//! reducer runs the shared [`submit_commands`] helper to decide
+//! This is the agent-panel-composed prompt surface. It owns the pure,
+//! framework-free command & context helpers ([`compute_prompt_prefix`],
+//! [`compute_file_context`], [`format_models_list`], [`parse_command_intent`],
+//! [`clear_command_input_command`], [`submit_commands`],
+//! [`clear_agent_session_command`]): the Send and Queue buttons both emit
+//! [`AgentMessage::Submit`], and the reducer runs [`submit_commands`] to decide
 //! `RunAgent` (idle) vs `QueueAgentPrompt` (running), so the running-vs-idle
 //! branch lives in one place instead of per widget. Cancel emits
-//! [`UserCommand::CancelAgent`]; Clear session emits
-//! [`UserCommand::ClearAgentSession`].
+//! [`UserCommand::CancelAgent`].
 //!
-//! # Shared, not reimplemented ([RUST-051])
-//!
-//! * [`submit_commands`] and [`clear_command_input_command`] — the
-//!   framework-free submit solver, re-exported from
-//!   [`crate::ui_iced::panels::bottom`].
 //! # Send / queue gating
 //!
-//! The two buttons are **always allocated** and toggled by
-//! [`send_enabled`] (non-empty prompt **and** idle) and [`queue_enabled`]
-//! (non-empty prompt **and** running) via `Button::on_press_maybe`, so the
-//! row's shape never changes across the idle ⇄ running or empty ⇄ filled
-//! transitions (AGENTS §6).
+//! The Send, Queue, and Stop buttons are **always allocated** and toggled by
+//! [`send_enabled`] (non-empty prompt **and** idle), [`queue_enabled`]
+//! (non-empty prompt **and** running), and [`cancel_enabled`] (running) via
+//! `.disabled()`, so the row's shape never changes across the idle ⇄ running
+//! or empty ⇄ filled transitions (AGENTS §6).
 //!
 //! Unit tests live in the sibling `prompt_input_tests.rs` sidecar.
 
 use iced::widget::{Column, Row, text};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Color, Element, Font, Length};
 
 use hoarfrost::token::space;
 use hoarfrost::token::typography::{self, TypeRung};
@@ -42,46 +37,198 @@ use crate::ui_iced::message::{AgentMessage, Message};
 
 use super::panel_state::AgentPanelViewModel;
 
-/// The framework-free submit solver, shared rather than duplicated
-/// ([RUST-051]). The reducer calls it on [`AgentMessage::Submit`].
-pub use crate::ui_iced::panels::bottom::{clear_command_input_command, submit_commands};
+// ---------------------------------------------------------------------------
+// Framework-free command & context helpers ([RUST-051])
+// ---------------------------------------------------------------------------
+
+/// Computes the prompt prefix based on the selected directory and available content libraries.
+#[must_use]
+pub fn compute_prompt_prefix(
+    selected_dir: Option<&std::path::Path>,
+    content_libraries: &[crate::config::ContentLibrary],
+) -> String {
+    if let Some(dir) = selected_dir {
+        let rel_str = crate::config::library_display_label(content_libraries, dir)
+            .unwrap_or_else(|| dir.to_string_lossy().to_string());
+        if rel_str.is_empty() {
+            ">".to_string()
+        } else {
+            format!("{} >", rel_str)
+        }
+    } else {
+        ">".to_string()
+    }
+}
+
+/// Computes the file name context display from the active file.
+/// Returns `None` when there is no active file context.
+#[must_use]
+pub fn compute_file_context(
+    active_file: Option<&std::path::Path>,
+    prompt_prefix: &str,
+) -> Option<(String, f32)> {
+    let file_name = active_file?.file_name()?.to_string_lossy().to_string();
+    if file_name.is_empty() {
+        return None;
+    }
+
+    let dir_display = prompt_prefix.trim_end_matches(" >").trim_end_matches('>');
+    let dir_len = dir_display.chars().count();
+    let file_len = file_name.chars().count();
+
+    let base_size = FILE_CONTEXT_BASE_SIZE;
+    let min_size = FILE_CONTEXT_MIN_SIZE;
+
+    let font_size = if file_len > dir_len && dir_len > 0 {
+        let ratio = dir_len as f32 / file_len as f32;
+        (base_size * ratio).max(min_size)
+    } else {
+        base_size
+    };
+
+    Some((file_name, font_size))
+}
+
+/// Renders the chat-model catalogue the `/models` command reports.
+#[must_use]
+pub fn format_models_list(
+    models: &std::collections::HashMap<String, crate::config::LlmConfig>,
+) -> String {
+    let mut output = strings::MODELS_LIST_HEADER.to_string();
+    let mut sorted_names: Vec<&String> = models.keys().collect();
+    sorted_names.sort();
+
+    for name in sorted_names {
+        let model_cfg = &models[name];
+        let use_cases = model_cfg.use_case.join(", ");
+        // An unconfigured price is "unknown", never 0: a model with no declared
+        // price must not read as a free one.
+        let cost = match model_cfg.cost {
+            Some(cost) => cost.to_string(),
+            None => strings::COST_LABEL_UNKNOWN.to_string(),
+        };
+        output.push_str(&format!(
+            "- {} [cost: {}, use_case: {}]\n",
+            name, cost, use_cases
+        ));
+    }
+    if models.is_empty() {
+        output.push_str(strings::MODELS_LIST_NO_ADDITIONAL);
+    }
+    output
+}
+
+/// Parses the user prompt and returns the appropriate [`UserCommand`] to dispatch.
+///
+/// Purity: pure (no state mutation).
+#[must_use]
+pub fn parse_command_intent(prompt: &str) -> Option<UserCommand> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.starts_with("/models") {
+        Some(UserCommand::ShowModels)
+    } else if trimmed.starts_with("/model ") {
+        Some(UserCommand::ShowDeprecatedModelMessage)
+    } else {
+        Some(UserCommand::RunAgent(trimmed.to_string()))
+    }
+}
+
+/// Returns a command to clear the command input.
+///
+/// Purity: pure (returns command, no state mutation).
+#[must_use]
+pub fn clear_command_input_command() -> UserCommand {
+    UserCommand::ClearCommandInput
+}
+
+/// Returns a command to clear the agent session state.
+///
+/// Purity: pure (returns command, no state mutation).
+#[must_use]
+pub fn clear_agent_session_command() -> UserCommand {
+    UserCommand::ClearAgentSession
+}
+
+/// The commands a submit produces, in publish order.
+///
+/// * **Agent running** — the prompt is queued behind the current turn
+///   ([`UserCommand::QueueAgentPrompt`]) and the input is cleared. A
+///   blank/whitespace prompt queues nothing, so no stray clear is published
+///   either.
+/// * **Agent idle** — [`parse_command_intent`] decides the command
+///   (`/models` → `ShowModels`, `/model …` → the deprecation notice,
+///   anything else → `RunAgent`), followed by
+///   [`clear_command_input_command`]. A blank prompt parses to `None`, so
+///   nothing is published at all.
+///
+/// Purity: pure function of `(agent_running, raw)`.
+#[must_use]
+pub fn submit_commands(agent_running: bool, raw: &str) -> Vec<UserCommand> {
+    let prompt = raw.trim_end();
+
+    if agent_running {
+        if prompt.is_empty() {
+            return Vec::new();
+        }
+        return vec![
+            UserCommand::QueueAgentPrompt(prompt.to_string()),
+            clear_command_input_command(),
+        ];
+    }
+
+    match parse_command_intent(prompt) {
+        Some(command) => vec![command, clear_command_input_command()],
+        None => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Token-bound typography & spacing constants
+// ---------------------------------------------------------------------------
 
 /// The rung every control label in the prompt row wears — `type.body`
 /// (`UIF-TOK-004`).
 ///
 /// Held as a rung because the row needs the size *and* the 20 px line box:
-/// the field, the four buttons and the queue badge all have to sit on the
-/// same baseline, and a rung makes that one fact rather than five.
+/// the field, the buttons and the queue badge all have to sit on the same
+/// baseline, and a rung makes that one fact rather than five.
 pub const CONTROL_RUNG: TypeRung = typography::BODY;
 
 /// Logical point size of the prompt controls — `type.body` (`UIF-TOK-004`).
 /// Value unchanged at `14`.
 pub const CONTROL_TEXT_SIZE: f32 = CONTROL_RUNG.size;
 
+/// Logical point size of the prompt prefix label — `type.caption`
+/// (`UIF-TOK-004`).
+pub const PROMPT_PREFIX_SIZE: f32 = typography::CAPTION.size;
+
+/// Starting size of the file-context label — `type.caption` (`UIF-TOK-004`).
+pub const FILE_CONTEXT_BASE_SIZE: f32 = typography::CAPTION.size;
+
+/// Floor the file-context label may shrink to — `MIN_SIZE` (`UIF-TOK-004`).
+pub const FILE_CONTEXT_MIN_SIZE: f32 = typography::MIN_SIZE;
+
+/// Fallback size for the file-context label when [`compute_file_context`]
+/// produces `None` — `MIN_SIZE` (`UIF-TOK-004`).
+pub const FILE_CONTEXT_FALLBACK_SIZE: f32 = typography::MIN_SIZE;
+
+/// Vertical spacing between the prompt prefix and the file-context label —
+/// `space.2xs` (`UIF-TOK-001`), the dense inline micro-gap rung.
+pub const CONTEXT_SPACING: f32 = space::XXS;
+
 /// Spacing between the controls in the row — `space.sm` (`UIF-TOK-001`),
 /// the standard sibling-control gap.
-///
-/// **Movement: 6 → 8 (+2).** `6` is not on the base-4 grid and sits exactly
-/// midway between `XS` (4) and `SM` (8); the tie is broken on *role* as in
-/// every other INT-7 piece — these are sibling controls, so `SM`.
 pub const ROW_SPACING: f32 = space::SM;
 
-/// Padding inside the row — `space.xs` (`UIF-TOK-001`).
-///
-/// **Movement: 6 → 4 (−2).** The same grid violation, the opposite
-/// tie-break: this is the band's *inner inset*, which is `XS`'s documented
-/// role ("compact inner padding … the menu container inset"), and it puts
-/// the panel-side prompt row on the same inset as the command band's
-/// [`BAND_PADDING`](crate::ui_iced::panels::bottom::BAND_PADDING) that this
-/// row duplicates in layout.
+/// Padding inside the prompt block — `space.xs` (`UIF-TOK-001`), the compact
+/// inner padding rung.
 pub const ROW_PADDING: f32 = space::XS;
 
 /// Stable id for the agent prompt field ([AGENTS §5]).
-///
-/// Distinct from the bottom band's
-/// [`COMMAND_INPUT_ID`](crate::ui_iced::panels::bottom::COMMAND_INPUT_ID):
-/// the two fields hold the same string but are different live widgets, and
-/// one id may only belong to one.
 pub const PROMPT_INPUT_ID: &str = "agent_prompt_input";
 
 /// Stable id for the Send button ([AGENTS §5]).
@@ -93,17 +240,42 @@ pub const QUEUE_BUTTON_ID: &str = "agent_queue_button";
 /// Stable id for the Stop button ([AGENTS §5]).
 pub const STOP_BUTTON_ID: &str = "agent_stop_button";
 
-/// Stable id for the Clear-session button ([AGENTS §5]).
-pub const CLEAR_SESSION_BUTTON_ID: &str = "agent_clear_session_button";
+/// Colour of the always-allocated Stop button's label.
+///
+/// Drops to `text_muted` while idle and returns to `error` when a turn is
+/// cancellable.
+///
+/// Purity: pure function of `running`.
+#[must_use]
+pub fn stop_button_color(running: bool) -> Color {
+    let palette = Palette::fastmd_dark();
+    if running {
+        palette.error
+    } else {
+        palette.text_muted
+    }
+}
+
+/// Framework button variant the Stop control wears.
+///
+/// `Danger` while a turn is actually cancellable; `Secondary` when idle,
+/// so the row never paints a red CTA over nothing to stop.
+///
+/// Purity: pure function of `running`.
+#[must_use]
+pub fn stop_button_variant(running: bool) -> ButtonVariant {
+    if running {
+        ButtonVariant::Danger
+    } else {
+        ButtonVariant::Secondary
+    }
+}
 
 /// A framework button that stays **allocated** whether or not it can fire.
 ///
 /// [`Button::new`] takes an unconditional press, so the AGENTS §6
 /// "always allocate, gate the action" rule is applied here by adding
 /// `.disabled()` when the gate is closed rather than by dropping the widget.
-/// The row's shape therefore never changes across the idle ⇄ running or
-/// empty ⇄ filled transitions, and a closed gate gets the framework's real
-/// disabled skin instead of a control that looks live and does nothing.
 #[must_use]
 fn gated_button(
     variant: ButtonVariant,
@@ -123,6 +295,36 @@ fn gated_button(
     .with_tooltip(label)
     .compact();
     if enabled { button } else { button.disabled() }
+}
+
+/// The Stop control as a framework [`Button`], before it is mounted into the
+/// prompt row.
+///
+/// Carries [`strings::STOP_AGENT_TOOLTIP`] so that if the content measures
+/// under §3.1's icon-only floor (`UIF-ATOM-001`), `Button::outer_size`'s
+/// icon-only tooltip requirement is satisfied.
+#[must_use]
+pub fn stop_button_widget(view_model: &AgentPanelViewModel) -> Button<'static, Message> {
+    let stop_label = text(strings::STOP_AGENT_BUTTON)
+        .size(CONTROL_TEXT_SIZE)
+        .line_height(CONTROL_RUNG.iced_line_height())
+        .color(stop_button_color(view_model.running));
+
+    let stop_button = Button::new(
+        stop_button_variant(view_model.running),
+        stop_label,
+        Message::Command(UserCommand::CancelAgent),
+        STOP_BUTTON_ID,
+    )
+    .palette(Palette::pro())
+    .with_tooltip(strings::STOP_AGENT_TOOLTIP)
+    .compact();
+
+    if cancel_enabled(view_model.running) {
+        stop_button
+    } else {
+        stop_button.disabled()
+    }
 }
 
 /// Whether the Send button can fire: a non-blank prompt and the agent idle.
@@ -162,13 +364,13 @@ pub fn queue_display(queued: &[String]) -> Option<String> {
     }
 }
 
-/// The [`Message`] the Clear-session control produces — the same
-/// `ClearAgentSession` intent the agent header's Close button carries.
+/// The [`Message`] the Clear-session control produces: the
+/// `ClearAgentSession` intent.
 ///
 /// Purity: pure.
 #[must_use]
 pub fn clear_session_message() -> Message {
-    Message::Command(crate::ui_iced::panels::center::clear_agent_session_command())
+    Message::Command(clear_agent_session_command())
 }
 
 /// Maps the controlled prompt field's tiers onto its existing message channel.
@@ -199,7 +401,13 @@ fn prompt_field_emit(emission: TextInputEmission) -> Option<Message> {
     }
 }
 
-/// Renders the agent prompt row from a snapshot.
+/// Renders the agent prompt block from a snapshot, stacked vertically for a
+/// narrow right pane:
+///
+/// 1. Context band (`prompt_prefix` + `file_context`, always allocated)
+/// 2. Full-width controlled `TextInput`
+/// 3. Controls row (`[Send] [Queue] [Stop]`, always allocated)
+/// 4. Queue badge (when prompts are queued)
 ///
 /// Emitted messages:
 /// * typing / restoring an edit with Escape → [`AgentMessage::InputChanged`]
@@ -207,19 +415,32 @@ fn prompt_field_emit(emission: TextInputEmission) -> Option<Message> {
 ///   [`submit_commands`])
 /// * Queue while running → [`AgentMessage::Submit`] (reducer queues)
 /// * Stop while running → [`UserCommand::CancelAgent`]
-/// * Clear session → [`UserCommand::ClearAgentSession`]
 /// * blur → [`AgentMessage::InputChanged`] with the settled value, never Submit
 /// * focus edges and clear tiers → no message
-///
-/// Every control is always allocated and gated with `on_press_maybe`, so the
-/// prompt block's widget shape is stable across the idle ⇄ running and empty
-/// ⇄ filled transitions (AGENTS §6). The editable prompt and its action gates
-/// share the first row; queue/session controls occupy the second row so they
-/// do not starve labeled buttons of width in the center pane.
 #[must_use]
 pub fn agent_prompt_row(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
     let palette = Palette::fastmd_dark();
     let prompt = view_model.command_input.value.as_str();
+
+    let prompt_prefix = text(&view_model.prompt_prefix)
+        .font(Font::MONOSPACE)
+        .size(PROMPT_PREFIX_SIZE)
+        .line_height(typography::CAPTION.iced_line_height())
+        .color(palette.text_strong);
+
+    let (file_name, file_size) = view_model
+        .file_context
+        .clone()
+        .unwrap_or_else(|| (String::new(), FILE_CONTEXT_FALLBACK_SIZE));
+
+    let file_label = text(file_name)
+        .font(Font::MONOSPACE)
+        .size(file_size)
+        .line_height(typography::CAPTION.iced_line_height())
+        .color(palette.text_muted);
+
+    let context_band = Column::with_children(vec![prompt_prefix.into(), file_label.into()])
+        .spacing(CONTEXT_SPACING);
 
     let command_field = TextInput::controlled(
         InputKind::TextEntry,
@@ -251,21 +472,15 @@ pub fn agent_prompt_row(view_model: &AgentPanelViewModel) -> Element<'_, Message
         queue_enabled(prompt, view_model.running),
     );
 
-    let cancel_button = gated_button(
-        crate::ui_iced::panels::bottom::stop_button_variant(view_model.running),
-        strings::STOP_AGENT_BUTTON,
-        Message::Command(UserCommand::CancelAgent),
-        STOP_BUTTON_ID,
-        cancel_enabled(view_model.running),
-    );
+    let cancel_button = stop_button_widget(view_model);
 
-    let clear_button = gated_button(
-        ButtonVariant::Ghost,
-        strings::AGENT_SESSION_CLOSE_BUTTON,
-        clear_session_message(),
-        CLEAR_SESSION_BUTTON_ID,
-        true,
-    );
+    let controls_row = Row::with_children(vec![
+        send_button.into(),
+        queue_button.into(),
+        cancel_button.into(),
+    ])
+    .spacing(ROW_SPACING)
+    .align_y(Alignment::Center);
 
     let queue_badge: Element<'_, Message> = match queue_display(&view_model.queued_prompts) {
         Some(label) => text(label)
@@ -276,26 +491,16 @@ pub fn agent_prompt_row(view_model: &AgentPanelViewModel) -> Element<'_, Message
         None => Column::<Message>::new().into(),
     };
 
-    let actions = Row::with_children(vec![
+    Column::with_children(vec![
+        context_band.into(),
         command_field.into(),
-        send_button.into(),
-        queue_button.into(),
-        cancel_button.into(),
+        controls_row.into(),
+        queue_badge,
     ])
+    .width(Length::Fill)
     .spacing(ROW_SPACING)
-    .align_y(Alignment::Center);
-
-    let session_controls = Row::with_children(vec![queue_badge, clear_button.into()])
-        .spacing(ROW_SPACING)
-        .align_y(Alignment::Center);
-
-    // Keep the prompt and its action gates in the center pane's available
-    // width. At ordinary center-pane widths, iced can otherwise allocate
-    // zero width to a labeled button while laying the row out.
-    Column::with_children(vec![actions.into(), session_controls.into()])
-        .spacing(ROW_SPACING)
-        .padding(ROW_PADDING)
-        .into()
+    .padding(ROW_PADDING)
+    .into()
 }
 
 // ---------------------------------------------------------------------------

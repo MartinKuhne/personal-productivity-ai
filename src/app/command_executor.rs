@@ -19,7 +19,7 @@ impl AppOrchestrator {
             UserCommand::ShowModels => {
                 self.agent.set_status("Done".to_string());
                 let models_response =
-                    crate::ui_iced::panels::bottom::format_models_list(&self.config.models);
+                    crate::ui_iced::agent::prompt_input::format_models_list(&self.config.models);
                 self.agent.set_response(models_response);
                 self.agent_panel_state.show_results = true;
             }

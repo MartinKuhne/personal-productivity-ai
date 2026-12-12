@@ -1,22 +1,38 @@
 //! Sidecar tests for [`crate::ui_iced::agent::prompt_input`].
 //!
-//! Covers the send / queue / cancel gating predicates, the queued-prompt
-//! badge, the clear-session message constructor, the reused submit solver,
-//! and a smoke build of the prompt row.
+//! Covers the relocated command & context helpers (`compute_prompt_prefix`,
+//! `compute_file_context`, `format_models_list`, `parse_command_intent`,
+//! `clear_command_input_command`, `clear_agent_session_command`,
+//! `submit_commands`, `stop_button_variant`, `stop_button_color`), the send /
+//! queue / cancel gating predicates, the queued-prompt badge, the
+//! `AgentPanelViewModel` context snapshots, and live `agent_prompt_row`
+//! simulator interactions.
 //!
 //! No files, no bus, no agent threads and no user paths ([RUST-006]).
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
 use crate::bus::events::user_command::UserCommand;
+use crate::config::LlmConfig;
 use crate::ui::strings;
+use crate::ui::theme::Palette;
 use crate::ui_iced::message::{AgentMessage, Message};
+use crate::ui_iced::test_helpers::test_app;
 use hoarfrost::binding::{Cancel, Commit, Live};
-use hoarfrost::widget::text_input_controller::TextInputController;
-use hoarfrost::widget::text_input_controller::TextInputEmission;
+use hoarfrost::state::{BaseState, VisualState};
+use hoarfrost::token::typography;
+use hoarfrost::widget::button::{self, ButtonVariant};
+use hoarfrost::widget::text_input_controller::{TextInputController, TextInputEmission};
 use hoarfrost::widget::text_input_model::TextInputModel;
 
 use super::{
-    PROMPT_INPUT_ID, agent_prompt_row, cancel_enabled, clear_session_message, prompt_field_emit,
-    queue_display, queue_enabled, send_enabled, submit_commands,
+    FILE_CONTEXT_BASE_SIZE, FILE_CONTEXT_MIN_SIZE, PROMPT_INPUT_ID, QUEUE_BUTTON_ID,
+    SEND_BUTTON_ID, STOP_BUTTON_ID, agent_prompt_row, cancel_enabled, clear_agent_session_command,
+    clear_command_input_command, clear_session_message, compute_file_context,
+    compute_prompt_prefix, format_models_list, parse_command_intent, prompt_field_emit,
+    queue_display, queue_enabled, send_enabled, stop_button_color, stop_button_variant,
+    stop_button_widget, submit_commands,
 };
 use crate::ui_iced::agent::panel_state::AgentPanelViewModel;
 
@@ -31,6 +47,8 @@ fn base_vm() -> AgentPanelViewModel {
         queued_prompts: Vec::new(),
         command_input: prompt_model(""),
         auto_scroll: true,
+        prompt_prefix: ">".to_string(),
+        file_context: None,
     }
 }
 
@@ -38,6 +56,154 @@ fn prompt_model(value: &str) -> TextInputModel {
     TextInputModel::new(value)
         .with_placeholder(strings::COMMAND_INPUT_HINT)
         .with_clearable(false)
+}
+
+/// A file path that never touches the filesystem — the prompt row only formats it.
+fn note_path() -> PathBuf {
+    PathBuf::from("workspace/notes/note.md")
+}
+
+/// Open `path` as a tab and select it — the state `AgentPanelViewModel::from_app` reads.
+fn open_and_select(app: &mut crate::ui::app::FastMdApp, path: &Path) {
+    app.orchestrator.tabs.tabs.push(path.to_path_buf());
+    app.selection_mut().selected_file = Some(path.to_path_buf());
+}
+
+// ---------------------------------------------------------------------------
+// Relocated domain & command helpers ([RUST-051])
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parse_command_intent_maps_every_known_prefix() {
+    assert_eq!(
+        parse_command_intent("/models"),
+        Some(UserCommand::ShowModels),
+        "exact command"
+    );
+    assert_eq!(
+        parse_command_intent("/models extra"),
+        Some(UserCommand::ShowModels),
+        "prefix match"
+    );
+    assert_eq!(
+        parse_command_intent("/model gpt-x"),
+        Some(UserCommand::ShowDeprecatedModelMessage),
+        "deprecated switch"
+    );
+    assert_eq!(
+        parse_command_intent("summarise this"),
+        Some(UserCommand::RunAgent("summarise this".to_string())),
+        "anything else is a prompt"
+    );
+    assert_eq!(parse_command_intent(""), None, "blank is not a command");
+    assert_eq!(
+        parse_command_intent("   "),
+        None,
+        "whitespace is not a command"
+    );
+}
+
+#[test]
+fn prompt_prefix_falls_back_to_the_raw_directory() {
+    assert_eq!(compute_prompt_prefix(None, &[]), ">");
+    assert_eq!(compute_prompt_prefix(Some(Path::new("")), &[]), ">");
+    let prefix = compute_prompt_prefix(Some(Path::new("some/dir")), &[]);
+    assert!(
+        prefix.ends_with(" >"),
+        "a directory prefix always ends the prompt: {prefix}"
+    );
+    assert!(prefix.contains("some"));
+}
+
+#[test]
+fn file_context_is_none_without_an_active_file() {
+    assert_eq!(compute_file_context(None, ">"), None);
+    assert_eq!(compute_file_context(Some(Path::new("")), ">"), None);
+}
+
+#[test]
+fn file_context_keeps_the_base_size_when_the_directory_is_not_longer() {
+    let (name, size) = compute_file_context(Some(Path::new("a.md")), "Long Directory >")
+        .expect("a file name is present");
+    assert_eq!(name, "a.md");
+    assert_eq!(
+        size, FILE_CONTEXT_BASE_SIZE,
+        "file shorter than the directory keeps base size"
+    );
+    assert_eq!(size, 12.0);
+}
+
+#[test]
+fn file_context_never_renders_below_the_typography_floor() {
+    let cases = [
+        ("a-very-long-file-name.md", "Notes >"),
+        (
+            "an-absurdly-long-file-name-that-should-shrink-further.md",
+            "N >",
+        ),
+        ("x.md", "Notes >"),
+    ];
+    for (file, prefix) in cases {
+        let (_, size) =
+            compute_file_context(Some(Path::new(file)), prefix).expect("a file name is present");
+        assert!(
+            size >= typography::MIN_SIZE,
+            "`{file}` against `{prefix}` rendered at {size}, below MIN_SIZE {}",
+            typography::MIN_SIZE
+        );
+        assert_eq!(size, FILE_CONTEXT_MIN_SIZE);
+        assert_ne!(
+            size, 8.0,
+            "the retired 8 pt floor must not come back for `{file}`"
+        );
+    }
+    assert_eq!(FILE_CONTEXT_MIN_SIZE, 12.0);
+}
+
+#[test]
+fn format_models_list_reports_an_empty_catalogue() {
+    let output = format_models_list(&HashMap::new());
+    assert!(output.starts_with(strings::MODELS_LIST_HEADER));
+    assert!(output.contains(strings::MODELS_LIST_NO_ADDITIONAL));
+}
+
+#[test]
+fn format_models_list_lists_name_cost_and_use_case() {
+    let mut models = HashMap::new();
+    models.insert(
+        "alpha".to_string(),
+        LlmConfig {
+            model: "alpha-model".to_string(),
+            api_url: "http://localhost:1".to_string(),
+            api_key: "key".to_string(),
+            cost: Some(7),
+            use_case: vec!["chat".to_string(), "vision".to_string()],
+        },
+    );
+
+    let output = format_models_list(&models);
+    assert!(output.starts_with(strings::MODELS_LIST_HEADER));
+    assert!(output.contains("- alpha [cost: 7, use_case: chat, vision]"));
+    assert!(
+        !output.contains(strings::MODELS_LIST_NO_ADDITIONAL),
+        "a populated catalogue is not 'no additional models'"
+    );
+}
+
+#[test]
+fn clear_command_input_command_returns_clear() {
+    assert_eq!(
+        clear_command_input_command(),
+        UserCommand::ClearCommandInput
+    );
+}
+
+#[test]
+fn clear_agent_session_command_returns_clear_session() {
+    assert_eq!(
+        clear_agent_session_command(),
+        UserCommand::ClearAgentSession
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -69,19 +235,92 @@ fn cancel_only_while_running() {
     assert!(!cancel_enabled(false));
 }
 
-/// The agent window's always-allocated Stop label must read as inactive
-/// while idle, matching the bottom band (`stop_button_color`).
+/// The agent panel's always-allocated Stop label must read as inactive
+/// while idle (`stop_button_color`).
 #[test]
 fn cancel_button_label_drops_to_muted_while_idle() {
-    let palette = crate::ui::theme::Palette::fastmd_dark();
-    assert_eq!(
-        crate::ui_iced::panels::bottom::stop_button_color(true),
-        palette.error
+    let palette = Palette::fastmd_dark();
+    assert_eq!(stop_button_color(true), palette.error);
+    assert_eq!(stop_button_color(false), palette.text_muted);
+}
+
+#[test]
+fn stop_button_is_danger_only_while_work_is_running() {
+    assert_eq!(stop_button_variant(true), ButtonVariant::Danger);
+    assert_eq!(stop_button_variant(false), ButtonVariant::Secondary);
+    assert_ne!(
+        stop_button_variant(false),
+        ButtonVariant::Danger,
+        "idle must not read as a live destructive action"
+    );
+    for running in [true, false] {
+        assert_eq!(
+            cancel_enabled(running),
+            stop_button_variant(running) == ButtonVariant::Danger,
+            "enabled and Danger must agree for running = {running}"
+        );
+    }
+}
+
+#[test]
+fn stop_button_label_colour_matches_the_danger_rest_lock() {
+    let pro = Palette::pro();
+    let rest = VisualState {
+        base: BaseState::Rest,
+        focused: false,
+    };
+    let danger = button::resolve_style(ButtonVariant::Danger, rest, &pro);
+    assert_eq!(stop_button_color(true), danger.foreground);
+    assert_eq!(stop_button_color(false), pro.text_muted);
+    assert_ne!(
+        stop_button_color(false),
+        danger.foreground,
+        "the idle label must sit below the danger lock"
+    );
+}
+
+#[test]
+fn the_stop_button_is_icon_only_under_floor_and_carries_its_tooltip() {
+    let idle_vm = base_vm();
+    let idle_button = stop_button_widget(&idle_vm);
+    let tiny = iced::Size::new(8.0, 16.0);
+
+    assert!(
+        idle_button.is_icon_only(tiny),
+        "a tiny content box measures under the icon-only floor"
     );
     assert_eq!(
-        crate::ui_iced::panels::bottom::stop_button_color(false),
-        palette.text_muted
+        idle_button.tooltip_violation(tiny),
+        None,
+        "an icon-only stop button with no tooltip trips `Button::outer_size`'s debug_assert"
     );
+    assert_eq!(
+        idle_button.tooltip_text(),
+        Some(strings::STOP_AGENT_TOOLTIP),
+        "the stop button must carry a tooltip"
+    );
+
+    let mut running_vm = base_vm();
+    running_vm.running = true;
+    let running_button = stop_button_widget(&running_vm);
+    assert_eq!(
+        running_button.tooltip_violation(tiny),
+        None,
+        "an icon-only running stop button must also satisfy the tooltip rule"
+    );
+    assert_eq!(
+        running_button.tooltip_text(),
+        Some(strings::STOP_AGENT_TOOLTIP),
+        "the running stop button must carry a tooltip"
+    );
+}
+
+#[test]
+fn prompt_controls_have_stable_ids() {
+    assert_eq!(PROMPT_INPUT_ID, "agent_prompt_input");
+    assert_eq!(SEND_BUTTON_ID, "agent_send_button");
+    assert_eq!(QUEUE_BUTTON_ID, "agent_queue_button");
+    assert_eq!(STOP_BUTTON_ID, "agent_stop_button");
 }
 
 #[test]
@@ -128,16 +367,26 @@ fn clear_session_message_is_clear_agent_session() {
 }
 
 // ---------------------------------------------------------------------------
-// Reused submit solver (the reducer's decision, exercised here)
+// Submit solver (the reducer's decision, exercised here)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn submit_idle_runs_agent_then_clears() {
-    let commands = submit_commands(false, "summarize this");
+fn submit_idle_runs_agent_and_parses_slash_commands() {
     assert_eq!(
-        commands,
+        submit_commands(false, "summarize this"),
         vec![
             UserCommand::RunAgent("summarize this".to_string()),
+            UserCommand::ClearCommandInput,
+        ]
+    );
+    assert_eq!(
+        submit_commands(false, "/models"),
+        vec![UserCommand::ShowModels, UserCommand::ClearCommandInput]
+    );
+    assert_eq!(
+        submit_commands(false, "/model gpt-x"),
+        vec![
+            UserCommand::ShowDeprecatedModelMessage,
             UserCommand::ClearCommandInput,
         ]
     );
@@ -156,13 +405,88 @@ fn submit_running_queues_then_clears() {
 }
 
 #[test]
+fn running_submit_does_not_parse_slash_commands() {
+    assert_eq!(
+        submit_commands(true, "/models"),
+        vec![
+            UserCommand::QueueAgentPrompt("/models".to_string()),
+            UserCommand::ClearCommandInput,
+        ]
+    );
+}
+
+#[test]
+fn submit_trims_only_trailing_whitespace() {
+    assert_eq!(
+        submit_commands(true, "  keep me\n"),
+        vec![
+            UserCommand::QueueAgentPrompt("  keep me".to_string()),
+            UserCommand::ClearCommandInput,
+        ]
+    );
+    assert_eq!(
+        submit_commands(false, "hello  world"),
+        vec![
+            UserCommand::RunAgent("hello  world".to_string()),
+            UserCommand::ClearCommandInput,
+        ]
+    );
+}
+
+#[test]
 fn submit_blank_produces_nothing() {
+    assert!(submit_commands(false, "").is_empty());
     assert!(submit_commands(false, "   ").is_empty());
+    assert!(submit_commands(false, "\n").is_empty());
     assert!(submit_commands(true, "").is_empty());
+    assert!(submit_commands(true, "   ").is_empty());
 }
 
 // ---------------------------------------------------------------------------
-// Prompt row smoke build
+// View-model context snapshots (`from_app`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn from_app_reports_no_file_context_until_a_tab_is_open() {
+    let mut app = test_app();
+    app.selection_mut().selected_file = Some(note_path());
+    assert_eq!(AgentPanelViewModel::from_app(&app).file_context, None);
+}
+
+#[test]
+fn from_app_shows_the_active_file_once_its_tab_is_open() {
+    let mut app = test_app();
+    open_and_select(&mut app, &note_path());
+
+    let view_model = AgentPanelViewModel::from_app(&app);
+    let (name, size) = view_model
+        .file_context
+        .expect("an open tab gives the agent panel a file context");
+    assert_eq!(name, "note.md");
+    assert_eq!(
+        size,
+        typography::MIN_SIZE,
+        "the file line sits on the typography floor, its lowest legal size"
+    );
+    assert_ne!(size, 8.0, "the retired 8 pt floor must not come back");
+}
+
+#[test]
+fn from_app_prefix_matches_the_prompt_directory() {
+    let mut app = test_app();
+    app.selection_mut().selected_dir = Some(PathBuf::from("workspace/notes"));
+
+    let view_model = AgentPanelViewModel::from_app(&app);
+    assert_eq!(
+        view_model.prompt_prefix,
+        compute_prompt_prefix(Some(Path::new("workspace/notes")), app.content_libraries()),
+        "the displayed prefix must be the same directory the prompt runs against"
+    );
+    assert!(view_model.prompt_prefix.ends_with(" >"));
+}
+
+// ---------------------------------------------------------------------------
+// Prompt row smoke build & rendered context
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -182,12 +506,16 @@ fn prompt_row_builds_running_with_queue() {
 }
 
 #[test]
-fn prompt_row_does_not_render_inline_model_selector() {
+fn prompt_row_renders_context_band_controls_and_no_close_button() {
     let mut vm = base_vm();
+    vm.prompt_prefix = "notes >".to_string();
+    vm.file_context = Some(("note.md".to_string(), FILE_CONTEXT_BASE_SIZE));
     vm.queued_prompts = vec!["queued".to_string()];
     let mut ui = iced_test::simulator(agent_prompt_row(&vm));
 
     assert!(ui.find("Model:").is_err());
+    assert!(ui.find("notes >").is_ok());
+    assert!(ui.find("note.md").is_ok());
     assert!(ui.find(strings::AGENT_SEND_BUTTON).is_ok());
     assert!(ui.find(strings::AGENT_QUEUE_BUTTON).is_ok());
     assert!(ui.find(strings::STOP_AGENT_BUTTON).is_ok());
@@ -195,13 +523,35 @@ fn prompt_row_does_not_render_inline_model_selector() {
         ui.find(strings::format_queued_prompts_label(1).as_str())
             .is_ok()
     );
-    assert!(ui.find(strings::AGENT_SESSION_CLOSE_BUTTON).is_ok());
+    assert!(
+        ui.find(strings::AGENT_SESSION_CLOSE_BUTTON).is_err(),
+        "duplicate Close button must not live in the prompt row"
+    );
+}
+
+#[test]
+fn rendered_command_input_and_submit_command_share_one_value() {
+    let displayed_value = "displayed value";
+    let mut vm = base_vm();
+    vm.command_input = prompt_model(displayed_value);
+    let mut ui = iced_test::simulator(agent_prompt_row(&vm));
+
+    assert!(
+        ui.find(displayed_value).is_ok(),
+        "the command input must render its view-model value"
+    );
+    assert_eq!(
+        submit_commands(vm.running, &vm.command_input.value),
+        vec![
+            UserCommand::RunAgent(displayed_value.to_string()),
+            UserCommand::ClearCommandInput,
+        ],
+        "submitting must use the same value shown in the command input"
+    );
 }
 
 #[test]
 fn submit_message_from_row_is_agent_submit() {
-    // The Send/Enter path emits AgentMessage::Submit; the reducer turns it
-    // into the commands asserted above. Confirm the message shape here.
     let message = Message::Agent(AgentMessage::Submit {
         text: "x".to_string(),
     });
@@ -229,6 +579,14 @@ fn prompt_emissions_map_to_the_existing_agent_message_contract() {
         ))),
         Some(Message::Agent(AgentMessage::Submit {
             text: "submitted".to_string(),
+        }))
+    );
+    assert_eq!(
+        prompt_field_emit(TextInputEmission::FocusCommitted(Commit::new(
+            "blurred".to_string()
+        ))),
+        Some(Message::Agent(AgentMessage::InputChanged {
+            text: "blurred".to_string(),
         }))
     );
 }
@@ -369,6 +727,103 @@ fn live_prompt_enter_emits_submit_with_the_edited_value() {
             text: "summarize".to_string(),
         })),
         "Enter must submit the live editor value, got {messages:?}"
+    );
+}
+
+#[test]
+fn live_prompt_escape_restores_the_pre_edit_text() {
+    use iced_test::selector::Candidate;
+
+    let mut vm = base_vm();
+    vm.command_input = prompt_model("original");
+    let prompt_id = iced::widget::Id::from(PROMPT_INPUT_ID);
+    let mut ui = iced_test::simulator(agent_prompt_row(&vm));
+    let bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::TextInput {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == prompt_id => Some(bounds),
+            _ => None,
+        })
+        .expect("the prompt row must mount its controlled text input");
+
+    ui.point_at(bounds.center());
+    let _ = ui.simulate([
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        )),
+    ]);
+    let _ = ui.typewrite(" edited");
+    let _ = ui.tap_key(iced::keyboard::key::Named::Escape);
+
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        messages.contains(&Message::Agent(AgentMessage::InputChanged {
+            text: "original".to_string(),
+        })),
+        "Escape must synchronize the pre-edit text, got {messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, Message::Agent(AgentMessage::Submit { .. }))),
+        "Escape must never submit, got {messages:?}"
+    );
+}
+
+#[test]
+fn live_prompt_blur_syncs_without_submitting() {
+    use iced_test::selector::Candidate;
+
+    let vm = base_vm();
+    let prompt_id = iced::widget::Id::from(PROMPT_INPUT_ID);
+    let mut ui = iced_test::simulator(agent_prompt_row(&vm));
+    let bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::TextInput {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == prompt_id => Some(bounds),
+            _ => None,
+        })
+        .expect("the prompt row must mount its controlled text input");
+
+    ui.point_at(bounds.center());
+    let _ = ui.simulate([
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        )),
+    ]);
+    let _ = ui.typewrite("draft");
+    let _ = ui.click(">");
+
+    let messages: Vec<Message> = ui.into_messages().collect();
+    let synced_values: Vec<_> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Agent(AgentMessage::InputChanged { text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        synced_values.len() >= 2,
+        "focus loss must synchronize after the keystroke stream, got {synced_values:?}"
+    );
+    assert_eq!(
+        &synced_values[synced_values.len() - 2..],
+        ["draft", "draft"],
+        "the last keystroke and focus-loss commit must both carry the settled value"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, Message::Agent(AgentMessage::Submit { .. }))),
+        "blur must never submit, got {messages:?}"
     );
 }
 

@@ -8,6 +8,7 @@
 //! No files, no bus, no agent threads and no user paths ([RUST-006]).
 
 use crate::bus::events::user_command::UserCommand;
+use crate::ui::strings;
 use crate::ui_iced::message::Message;
 use hoarfrost::widget::text_input_model::TextInputModel;
 
@@ -19,6 +20,22 @@ fn close_message_is_clear_agent_session() {
     assert_eq!(
         close_message(),
         Message::Command(UserCommand::ClearAgentSession)
+    );
+}
+
+#[test]
+fn agent_panel_header_clear_button_emits_clear_agent_session() {
+    let vm = base_vm();
+    let mut ui = iced_test::simulator(agent_panel(&vm));
+    assert!(
+        ui.find(strings::CLEAR_BUTTON).is_ok(),
+        "header must label its action button with CLEAR_BUTTON"
+    );
+    let _ = ui.click(strings::CLEAR_BUTTON);
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        messages.contains(&Message::Command(UserCommand::ClearAgentSession)),
+        "clicking header Clear must emit ClearAgentSession, got {messages:?}"
     );
 }
 

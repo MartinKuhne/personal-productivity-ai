@@ -49,13 +49,10 @@ use crate::ui_iced::token_lint_gate::{
 /// comment plus a test declaration. Its tests moved to `markdown/document.rs`,
 /// the module that owns `parse_front_matter`. It declared no colour, so neither
 /// bound moves with it either.
-/// 159 after `ui_iced/agent/test_support.rs` was added: a `#[cfg(test)]`
-/// fixture module holding the `base_vm` view model that three agent sidecars
-/// defined identically. It declares no colour and no visual scalar, so neither
-/// bound moves with it.
-/// 160 after `ui_iced/render/sticky_scroll.rs` was added for viewport-sticky
-/// horizontal table scrollbars.
-const PIN_APP_FILES_SCANNED: usize = 160;
+/// 159 after the three-pane layout refactor removed `ui_iced/panels/bottom.rs`,
+/// 160 with the sticky-scroll module, then 159 again once the walk settled —
+/// the layout refactor's removal is net one file.
+const PIN_APP_FILES_SCANNED: usize = 159;
 /// Files treated as the app's colour-definition layer.
 const PIN_APP_RULE_A_FILES: usize = 1;
 /// Files under the app's visual scope, i.e. everything in `ui_iced/`.
@@ -66,9 +63,12 @@ const PIN_APP_RULE_A_FILES: usize = 1;
 /// `ui_iced/glyph_resolution.rs` landed in the same scope, again with no
 /// violation. 47 after `ui_iced/agent/test_support.rs`, the `#[cfg(test)]`
 /// fixture module that holds the `base_vm` view model three agent sidecars
-/// defined identically — no colour, no visual scalar, no violation. 48 after
-/// `ui_iced/render/sticky_scroll.rs`, with all visual constants token-bound.
-const PIN_APP_RULE_B_FILES: usize = 48;
+/// defined identically — no colour, no visual scalar, no violation.
+/// `ui_iced/render/sticky_scroll.rs` is in scope with all visual constants
+/// token-bound, and the three-pane layout refactor removed
+/// `ui_iced/panels/bottom.rs`, which had no colour and no visual scalar, so the
+/// net count settles here.
+const PIN_APP_RULE_B_FILES: usize = 47;
 /// Colour constructors found inside `ui/theme.rs`.
 ///
 /// The anti-vacuity half of Rule A: without this, "zero colour literals
@@ -158,7 +158,16 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// `SCROLLBAR_THUMB_INSET`, `SCROLLBAR_MIN_THUMB_WIDTH`,
 /// `SCROLLBAR_BORDER_WIDTH`, `SCROLLBAR_TRACK_RADIUS`,
 /// `SCROLLBAR_THUMB_RADIUS`).
-const PIN_APP_TOKEN_BOUND: usize = 97;
+/// 93 after the three-pane layout refactor removed `panels/bottom.rs`
+/// (6 visual-marker scalars: `PROMPT_TEXT_SIZE`, `STOP_BUTTON_TEXT_SIZE`,
+/// `BAND_PADDING`, `FILE_CONTEXT_BASE_SIZE`, `FILE_CONTEXT_MIN_SIZE`,
+/// `FILE_CONTEXT_FALLBACK_SIZE`; `BAND_SPACING` and `CONTEXT_SPACING` carry no
+/// `VISUAL_NAME_MARKERS` token), removed `AGENT_HEADER_SIZE` and
+/// `AGENT_BODY_SIZE` from `panels/center.rs` (2 visual scalars), and added 4
+/// visual-marker scalars to `agent/prompt_input.rs` (`PROMPT_PREFIX_SIZE`,
+/// `FILE_CONTEXT_BASE_SIZE`, `FILE_CONTEXT_MIN_SIZE`,
+/// `FILE_CONTEXT_FALLBACK_SIZE`; `CONTEXT_SPACING` carries no marker).
+const PIN_APP_TOKEN_BOUND: usize = 93;
 /// App visual scalars covered by the app's own geometry registry.
 const PIN_APP_SURFACE_BOUND: usize = 3;
 /// Exceptions the app currently takes.

@@ -82,7 +82,7 @@ pub const HEADER_RUNG: TypeRung = typography::TITLE_SM;
 /// number. §2.4 assigns `type.title_sm` to panel and overlay headers, which
 /// is what this is; `TITLE_MD` is the *document-H2* rung and this band is
 /// chrome, not document prose. The same off-scale `18` INT-7c fixed on
-/// [`AGENT_HEADER_SIZE`](super::panels::center::AGENT_HEADER_SIZE).
+/// [`DOCUMENT_TITLE_SIZE`](super::panels::center::DOCUMENT_TITLE_SIZE).
 pub const HEADER_TEXT_SIZE: f32 = HEADER_RUNG.size;
 
 /// The rung the status line and prompt controls share — `type.body`
@@ -107,13 +107,13 @@ pub const PANEL_SPACING: f32 = space::SM;
 /// at `8`.
 pub const PANEL_PADDING: f32 = space::SM;
 
-/// Stable id for the panel header's Close button ([AGENTS §5]).
+/// Stable id for the panel header's Clear button ([AGENTS §5]).
 ///
-/// Distinct from the center panel's own agent-band close control and from the
-/// prompt row's Clear-session control: one id, one live widget.
+/// Distinct from the center panel's own agent-band close control: one id,
+/// one live widget.
 pub const CLOSE_BUTTON_ID: &str = "agent_panel_close_button";
 
-/// The message the panel header's Close button produces: the
+/// The message the panel header's Clear button produces: the
 /// `ClearAgentSession` intent.
 ///
 /// Purity: pure.
@@ -127,17 +127,20 @@ pub fn close_message() -> Message {
 /// Layout:
 ///
 /// ```text
-/// 🤖 FastMD Agent Session                         [Close]
+/// 🤖 FastMD Agent Session                         [Clear]
 /// Status: <status>
 /// ┌───────────────────────────────────────────────┐
 /// │ [▾ Thinking Process]                          │  (gated, disclosable)
 /// │ <user turn>  <assistant markdown>  …          │  (scrollable, follows)
 /// └───────────────────────────────────────────────┘
-/// [ prompt ______________ ] [Send][Queue][Stop]
-/// [Queued: n] [Clear session]
+/// prompt_prefix
+/// file_context
+/// [ prompt ______________________________________ ]
+/// [Send] [Queue] [Stop]
+/// [Queued: n]
 /// ```
 ///
-/// The header, status band and prompt row are always allocated; the
+/// The header, status band and prompt block are always allocated; the
 /// transcript body fills the remaining height and scrolls.
 #[must_use]
 pub fn agent_panel(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
@@ -145,14 +148,14 @@ pub fn agent_panel(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
 
     let close_button = Button::new(
         ButtonVariant::Ghost,
-        text(strings::AGENT_SESSION_CLOSE_BUTTON)
+        text(strings::CLEAR_BUTTON)
             .size(STATUS_TEXT_SIZE)
             .line_height(BODY_RUNG.iced_line_height()),
         close_message(),
         CLOSE_BUTTON_ID,
     )
     .palette(Palette::pro())
-    .with_tooltip(strings::AGENT_SESSION_CLOSE_BUTTON)
+    .with_tooltip(strings::CLEAR_BUTTON)
     .compact();
 
     let header = Row::with_children(vec![
@@ -185,6 +188,8 @@ pub fn agent_panel(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
     let prompt = agent_prompt_row(view_model);
 
     Column::with_children(vec![header.into(), status.into(), body, prompt])
+        .width(Length::Fill)
+        .height(Length::Fill)
         .spacing(PANEL_SPACING)
         .padding(PANEL_PADDING)
         .into()
