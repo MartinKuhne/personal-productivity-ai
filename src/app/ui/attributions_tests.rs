@@ -95,8 +95,8 @@ fn external_framework_dependency_names(
 fn all_entries_have_valid_fields() {
     assert_eq!(
         DIRECT_DEPENDENCIES.len(),
-        62,
-        "expected 62 direct dependencies, got {}",
+        60,
+        "expected 60 direct dependencies, got {}",
         DIRECT_DEPENDENCIES.len()
     );
     for attr in DIRECT_DEPENDENCIES {

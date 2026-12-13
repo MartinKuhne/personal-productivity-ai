@@ -77,7 +77,7 @@ iced_graphics = { version = "0.14.0", features = ["fira-sans"] }
 notify = "8"
 playwright-rs = { version = "0.15.1", optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-rustls = { version = "0.23", features = ["ring"] }
+rustls = "0.23"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_norway = "0.9"
@@ -86,9 +86,12 @@ futures-util = { version = "0.3", optional = true }
 tokio = { version = "1.53.0", features = ["rt-multi-thread", "macros", "sync", "process"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
 
-# `ring` is already a transitive dep through `rustls` (ring crypto
-# provider). We depend on it directly for the OAuth 2.1 flow
-# (PKCE SHA256 + CSPRNG for verifier/state).
+# `ring` is a DIRECT dependency for the OAuth 2.1 flow (PKCE SHA256 +
+# CSPRNG for verifier/state). It is not the rustls provider: rustls is
+# left on its default `aws-lc-rs` provider (which also carries the
+# post-quantum key exchange rustls recommends), installed once in
+# `main.rs`. Ring's provider is deliberately NOT enabled because rustls
+# 0.23.48 deprecated it for lacking post-quantum support.
 ring = "0.17"
 walkdir = "2.4"
 glob = "0.3"
@@ -100,7 +103,6 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 opener = { version = "0.8", features = ["reveal"] }
 webbrowser = "1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
-html-escape = "0.2"
 tempfile = "3.8"
 # `rfd` — Rusty File Dialogs. Used by "Save as PDF..."
 rfd = "0.17"
@@ -156,7 +158,6 @@ fastmd-agent = { path = "src/agent" }
 qdrant-client = { version = "1.13", optional = true }
 arboard = { version = "3.6.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
-rayon = "1.10"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = { version = "0.1", default-features = false }
@@ -170,9 +171,7 @@ trash = "5.2.6"
 [dev-dependencies]
 tempfile = "3.8"
 tokio = { version = "1.53.0", features = ["rt", "rt-multi-thread", "macros", "sync"] }
-filetime = "0.2"
 proptest = "1.4"
-rayon = "1.10"
 # `criterion` is the project-wide micro-benchmark harness.
 criterion = { version = "0.5", features = ["html_reports"] }
 log = "0.4"

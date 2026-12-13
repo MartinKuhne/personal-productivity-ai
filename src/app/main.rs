@@ -106,7 +106,7 @@ fn main() -> iced::Result {
     let _log_guard = fastmd::background::logs::init_logging(log_dir).ok();
 
     // Install rustls crypto provider
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
 

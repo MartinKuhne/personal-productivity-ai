@@ -1221,7 +1221,7 @@ use crate::tools::jmap::client::JmapSession;
 /// Install the ring crypto provider once per process (JMAP tests talk plain
 /// HTTP, but `jmap_client` builds a TLS-capable client regardless).
 fn ensure_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// Deserialize a JSON fixture into a typed `Email<Get>`.
