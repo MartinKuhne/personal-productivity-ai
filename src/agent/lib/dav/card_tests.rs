@@ -1575,7 +1575,7 @@ fn card_config_for(uri: String) -> crate::config::AgentConfig {
 
 #[test]
 fn test_carddav_tools_mock_server() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_carddav_tool_stubs(&mock);
     let config = card_config_for(mock.uri());
@@ -1638,7 +1638,7 @@ fn test_carddav_tools_mock_server() {
 
 #[test]
 fn test_carddav_tools_targeted_client_routing() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock_personal = WiremockGuard::start();
     let mock_work = WiremockGuard::start();
     register_carddav_tool_stubs(&mock_personal);
@@ -1710,7 +1710,7 @@ fn test_carddav_tools_targeted_client_routing() {
 
 #[test]
 fn test_carddav_tools_multi_server_404_suppression() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock_found = WiremockGuard::start();
     let mock_missing = WiremockGuard::start();
 
@@ -2264,7 +2264,7 @@ fn client_at(uri: String) -> crate::lib::dav::client::DavClient {
 
 #[test]
 fn test_get_all_addressbooks_direct_propfind_strategy() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     propfind_at(&mock, "/", CARD_PROPFIND_BODY);
     let client = client_at(mock.uri());
@@ -2275,7 +2275,7 @@ fn test_get_all_addressbooks_direct_propfind_strategy() {
 
 #[test]
 fn test_get_all_addressbooks_home_set_strategy() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     // Base URL advertises a home set but is not itself an addressbook.
     propfind_at(&mock, "/", &addressbook_home_set("/addressbooks/user/"));
@@ -2288,7 +2288,7 @@ fn test_get_all_addressbooks_home_set_strategy() {
 
 #[test]
 fn test_get_all_addressbooks_principal_strategy() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     // Base URL yields neither an addressbook nor a home set, only a principal.
     propfind_at(&mock, "/", &current_user_principal("/principals/user/"));
@@ -2306,7 +2306,7 @@ fn test_get_all_addressbooks_principal_strategy() {
 
 #[test]
 fn test_get_all_addressbooks_fastmail_guess_strategy() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     // Nothing discoverable on the base URL, but the guessed
     // /dav/principals/user/{username}/ path advertises a home set.
@@ -2325,7 +2325,7 @@ fn test_get_all_addressbooks_fastmail_guess_strategy() {
 
 #[test]
 fn test_get_all_addressbooks_errors_when_no_principal_is_found() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     propfind_at(&mock, "/", EMPTY_MULTISTATUS);
     propfind_at(&mock, "/dav/principals/user/user/", EMPTY_MULTISTATUS);
@@ -2337,7 +2337,7 @@ fn test_get_all_addressbooks_errors_when_no_principal_is_found() {
 
 #[test]
 fn test_get_all_addressbooks_errors_when_home_set_is_empty() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     // A principal exists but has no addressbook-home-set.
     propfind_at(&mock, "/", &current_user_principal("/principals/user/"));
@@ -2350,7 +2350,7 @@ fn test_get_all_addressbooks_errors_when_home_set_is_empty() {
 
 #[test]
 fn test_get_all_addressbooks_returns_an_empty_list_when_the_home_has_no_books() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     propfind_at(&mock, "/", &current_user_principal("/principals/user/"));
     propfind_at(
@@ -2367,7 +2367,7 @@ fn test_get_all_addressbooks_returns_an_empty_list_when_the_home_has_no_books() 
 
 #[test]
 fn test_fetch_contacts_from_book_wrapper_delegates_to_the_client() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     mock.register(Mock::given(method("REPORT")).respond_with(xml_207(CARD_REPORT_BODY)));
     let client = client_at(mock.uri());
@@ -2431,7 +2431,7 @@ fn test_tool_search_contact_reports_client_errors_on_an_empty_result_set() {
 fn test_tool_add_contact_targeted_client_error_is_fatal() {
     // A targeted add cannot fall back to another server, so the per-client
     // failure is returned as the tool error.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_carddav_put_failure_stub(&mock);
     let mut config = crate::config::AgentConfig::default();
@@ -2455,7 +2455,7 @@ fn test_tool_add_contact_targeted_client_error_is_fatal() {
 fn test_tool_add_contact_untargeted_error_is_reported_in_the_result() {
     // Without a target the failure is collected rather than returned, so
     // the tool still answers with Ok.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_carddav_put_failure_stub(&mock);
     let config = card_config_for(mock.uri());
@@ -2489,7 +2489,7 @@ fn register_carddav_put_failure_stub(mock: &WiremockGuard) {
 fn test_tool_delete_contact_keeps_already_absent_when_nothing_was_deleted() {
     // Every server answers 404: `has_actual_delete` is false, so the
     // "Already absent" lines are kept instead of being filtered out.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     mock.register(
         Mock::given(method("DELETE"))
@@ -2507,7 +2507,7 @@ fn test_tool_delete_contact_keeps_already_absent_when_nothing_was_deleted() {
 
 #[test]
 fn test_tool_update_contact_reports_a_failed_get_for_every_client() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     mock.register(
         Mock::given(method("GET")).respond_with(
@@ -2531,7 +2531,7 @@ fn test_tool_update_contact_reports_a_failed_get_for_every_client() {
 fn test_tool_update_contact_uses_if_match_when_the_server_returns_an_etag() {
     // The GET carries an ETag; the merged vCard must still be PUT back
     // successfully and the summary must report the status.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     mock.register(
         Mock::given(method("GET")).respond_with(

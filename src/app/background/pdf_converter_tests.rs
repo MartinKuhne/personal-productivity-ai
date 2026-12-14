@@ -89,8 +89,8 @@ fn test_should_convert_md_older_than_pdf() {
     std::fs::write(&md, "md content").unwrap();
 
     // Set md time in the past
-    let past = filetime::FileTime::from_unix_time(1000, 0);
-    filetime::set_file_mtime(&md, past).unwrap();
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    std::fs::set_times(&md, std::fs::FileTimes::new().set_modified(past)).unwrap();
 
     let job = PdfConversionJob::new(pdf);
     assert!(job.should_convert());
@@ -104,8 +104,8 @@ fn test_should_convert_md_newer_than_pdf() {
     std::fs::write(&pdf, "pdf content").unwrap();
     std::fs::write(&md, "md content").unwrap();
 
-    let now = filetime::FileTime::now();
-    filetime::set_file_mtime(&md, now).unwrap();
+    let now = std::time::SystemTime::now();
+    std::fs::set_times(&md, std::fs::FileTimes::new().set_modified(now)).unwrap();
 
     let job = PdfConversionJob::new(pdf);
     assert!(!job.should_convert());
