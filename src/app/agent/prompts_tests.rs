@@ -413,6 +413,7 @@ fn test_e2e_openai_wiremock_user_md_sent_as_system_context() {
             api_key: "test-openai-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -576,6 +577,7 @@ fn test_e2e_openai_wiremock_note_skill_context_sent_as_system_context() {
             api_key: "test-openai-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -733,6 +735,7 @@ fn test_e2e_openai_wiremock_folder_skill_context_sent_as_system_context() {
             api_key: "test-openai-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -891,6 +894,7 @@ fn test_e2e_openai_wiremock_format_document_context_and_prompt_sent_to_llm() {
             api_key: "test-openai-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 

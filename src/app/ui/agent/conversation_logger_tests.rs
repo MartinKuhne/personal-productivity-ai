@@ -343,6 +343,7 @@ fn test_e2e_openai_wiremock_chat_log_generation_multi_turn() {
             api_key: "test-openai-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -534,6 +535,7 @@ fn test_e2e_openai_wiremock_chat_log_with_mutating_tool() {
             api_key: "test-openai-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 

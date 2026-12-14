@@ -22,6 +22,7 @@ fn app_with_models() -> FastMdApp {
             api_key: "key".to_string(),
             cost: Some(10),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     models.insert(
@@ -32,6 +33,7 @@ fn app_with_models() -> FastMdApp {
             api_key: "key".to_string(),
             cost: Some(20),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     test_app_with_config(AppConfig {
@@ -667,6 +669,7 @@ fn view_model_falls_back_to_all_models_when_none_declare_chat() {
             api_key: "key".to_string(),
             cost: Some(3),
             use_case: vec!["embedding".to_string()],
+            ..Default::default()
         },
     );
     let app = test_app_with_config(AppConfig {

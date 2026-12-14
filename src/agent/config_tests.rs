@@ -12,6 +12,7 @@ fn sample_lc() -> LlmConfig {
         api_key: "k".to_string(),
         cost: Some(0),
         use_case: vec!["chat".to_string()],
+        ..Default::default()
     }
 }
 
@@ -133,6 +134,7 @@ fn test_agent_config_select_chat_model_explicit() {
             api_key: "k".to_string(),
             cost: Some(1),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     models.insert(
@@ -143,6 +145,7 @@ fn test_agent_config_select_chat_model_explicit() {
             api_key: "k".to_string(),
             cost: Some(100),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -184,6 +187,7 @@ fn model_with_cost(model: &str, cost: Option<i32>, use_case: &str) -> LlmConfig 
         api_key: "k".to_string(),
         cost,
         use_case: vec![use_case.to_string()],
+        ..Default::default()
     }
 }
 
@@ -424,5 +428,206 @@ fn an_empty_model_map_has_no_cheapest_model() {
     assert!(
         cfg.model_for_use_case("vision").is_none(),
         "an unknown use case has no winner either"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-backend LlmConfig & LlmBackendKind
+// ---------------------------------------------------------------------------
+
+#[test]
+fn llm_config_yaml_without_backend_defaults_to_openai_compatible() {
+    let yaml = r#"
+model: "gpt-4o"
+api_url: "https://api.example.com/v1"
+api_key: "sk-real-key"
+"#;
+    let cfg: LlmConfig = serde_norway::from_str(yaml).expect("legacy YAML must deserialize");
+    assert_eq!(cfg.backend, LlmBackendKind::OpenAiCompatible);
+    assert_eq!(cfg.model, "gpt-4o");
+    assert_eq!(cfg.api_url, "https://api.example.com/v1");
+    assert_eq!(cfg.api_key, "sk-real-key");
+    assert_eq!(cfg.oauth_client_id, None);
+    assert!(cfg.requires_api_key());
+    assert!(cfg.has_valid_api_key());
+    assert!(cfg.is_configured_for_auth());
+    assert!(cfg.supports_use_case("chat"));
+    assert!(cfg.supports_use_case("vision"));
+    assert!(cfg.supports_use_case("embeddings"));
+}
+
+#[test]
+fn llm_config_yaml_chatgpt_oauth_omits_api_url_and_api_key() {
+    let yaml = r#"
+model: "gpt-5"
+backend: chatgpt_oauth
+use_case:
+  - chat
+  - vision
+"#;
+    let cfg: LlmConfig =
+        serde_norway::from_str(yaml).expect("chatgpt_oauth YAML without url/key must deserialize");
+    assert_eq!(cfg.backend, LlmBackendKind::ChatGptOAuth);
+    assert_eq!(cfg.model, "gpt-5");
+    assert!(cfg.api_url.is_empty());
+    assert!(cfg.api_key.is_empty());
+    assert_eq!(cfg.oauth_client_id, None);
+    assert!(!cfg.requires_api_key());
+    assert!(!cfg.has_valid_api_key());
+    assert!(cfg.is_configured_for_auth());
+    assert!(cfg.supports_use_case("chat"));
+    assert!(cfg.supports_use_case("vision"));
+    assert!(!cfg.supports_use_case("embeddings"));
+
+    // Round-trip serialization must preserve `chatgpt_oauth` and omit `oauth_client_id: None`.
+    let serialized = serde_norway::to_string(&cfg).expect("serialization must succeed");
+    assert!(
+        serialized.contains("chatgpt_oauth"),
+        "expected chatgpt_oauth in YAML: {serialized}"
+    );
+    assert!(
+        !serialized.contains("oauth_client_id"),
+        "None oauth_client_id must be omitted: {serialized}"
+    );
+    let roundtrip: LlmConfig =
+        serde_norway::from_str(&serialized).expect("round-trip YAML must deserialize");
+    assert_eq!(roundtrip, cfg);
+}
+
+#[test]
+fn llm_config_yaml_with_oauth_client_id_round_trips_and_redacts_api_key_in_debug() {
+    let yaml = r#"
+model: "gpt-5"
+backend: chatgpt_oauth
+api_key: "super-secret-value"
+oauth_client_id: "custom-client-123"
+"#;
+    let cfg: LlmConfig = serde_norway::from_str(yaml).unwrap();
+    assert_eq!(cfg.oauth_client_id.as_deref(), Some("custom-client-123"));
+
+    let debug_str = format!("{cfg:?}");
+    assert!(debug_str.contains("ChatGptOAuth"), "debug: {debug_str}");
+    assert!(
+        debug_str.contains("custom-client-123"),
+        "debug should show non-secret oauth_client_id: {debug_str}"
+    );
+    assert!(debug_str.contains("[REDACTED]"), "debug: {debug_str}");
+    assert!(
+        !debug_str.contains("super-secret-value"),
+        "api_key must never leak in Debug: {debug_str}"
+    );
+}
+
+#[test]
+fn llm_config_has_valid_api_key_rejects_empty_and_placeholder() {
+    let empty = LlmConfig {
+        model: "m".to_string(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    assert!(!empty.has_valid_api_key());
+    assert!(!empty.is_configured_for_auth());
+
+    let placeholder = LlmConfig {
+        model: "m".to_string(),
+        api_key: "your-api-key-here".to_string(),
+        ..Default::default()
+    };
+    assert!(!placeholder.has_valid_api_key());
+    assert!(!placeholder.is_configured_for_auth());
+
+    let valid = LlmConfig {
+        model: "m".to_string(),
+        api_key: "sk-123".to_string(),
+        ..Default::default()
+    };
+    assert!(valid.has_valid_api_key());
+    assert!(valid.is_configured_for_auth());
+}
+
+#[test]
+fn model_for_use_case_excludes_chatgpt_oauth_for_embeddings() {
+    let mut models = HashMap::new();
+    models.insert(
+        "oauth-embed".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            cost: Some(0),
+            use_case: vec!["chat".to_string(), "embeddings".to_string()],
+            ..Default::default()
+        },
+    );
+
+    let cfg_only_oauth = AgentConfigBuilder::new()
+        .with_models(models.clone())
+        .build();
+    assert!(
+        cfg_only_oauth.model_for_use_case("embeddings").is_none(),
+        "chatgpt_oauth model must never be selected for embeddings"
+    );
+    assert_eq!(
+        cfg_only_oauth.model_for_use_case("chat").unwrap().0,
+        "oauth-embed"
+    );
+
+    // Adding a more expensive OpenAI-compatible embedding model must pick it over oauth.
+    models.insert(
+        "openai-embed".to_string(),
+        LlmConfig {
+            model: "text-embedding-3-small".to_string(),
+            backend: LlmBackendKind::OpenAiCompatible,
+            api_url: "https://api.openai.com/v1".to_string(),
+            api_key: "sk-embed".to_string(),
+            cost: Some(5),
+            use_case: vec!["embeddings".to_string()],
+            ..Default::default()
+        },
+    );
+    let cfg_mixed = AgentConfigBuilder::new().with_models(models).build();
+    let (key, chosen) = cfg_mixed
+        .model_for_use_case("embeddings")
+        .expect("OpenAI-compatible embedding model must be chosen");
+    assert_eq!(key, "openai-embed");
+    assert_eq!(chosen.model, "text-embedding-3-small");
+}
+
+#[test]
+fn select_chat_model_accepts_chatgpt_oauth_without_api_key_and_rejects_openai_without_key() {
+    let mut oauth_models = HashMap::new();
+    oauth_models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: String::new(),
+            api_key: String::new(),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    let oauth_cfg = AgentConfigBuilder::new().with_models(oauth_models).build();
+    let selected = oauth_cfg
+        .select_chat_model()
+        .expect("chatgpt_oauth model must pass select_chat_model without api_key");
+    assert_eq!(selected.model, "gpt-5");
+    assert_eq!(selected.backend, LlmBackendKind::ChatGptOAuth);
+
+    let mut openai_models = HashMap::new();
+    openai_models.insert(
+        "openai".to_string(),
+        LlmConfig {
+            model: "gpt-4o".to_string(),
+            backend: LlmBackendKind::OpenAiCompatible,
+            api_url: "https://api.openai.com/v1".to_string(),
+            api_key: "your-api-key-here".to_string(),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    let openai_cfg = AgentConfigBuilder::new().with_models(openai_models).build();
+    assert_eq!(
+        openai_cfg.select_chat_model().unwrap_err(),
+        ERR_API_KEY_INVALID
     );
 }

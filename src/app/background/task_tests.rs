@@ -632,6 +632,7 @@ fn test_bus_published_image_triggers_vision_via_subscriber() {
             api_url: "http://127.0.0.1:1".to_string(),
             cost: None,
             use_case: vec!["vision".to_string()],
+            ..Default::default()
         },
     );
 

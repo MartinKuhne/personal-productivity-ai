@@ -16,8 +16,27 @@ pub struct EmbeddingClient {
 
 impl EmbeddingClient {
     /// Build a client from the lowest-cost model with the `embeddings` use case.
-    /// Returns `None` when no model is configured for embeddings.
+    /// Returns `None` when no compatible model is configured for embeddings.
+    ///
+    /// Models using [`crate::config::LlmBackendKind::ChatGptOAuth`] do not support
+    /// embeddings; if any are configured with `"embeddings"`, a warning is logged
+    /// and they are skipped.
     pub fn from_config(config: &AppConfig) -> Option<Self> {
+        let unsupported_models: Vec<&str> = config
+            .models
+            .iter()
+            .filter(|(_, cfg)| {
+                cfg.has_use_case("embeddings") && !cfg.supports_use_case("embeddings")
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !unsupported_models.is_empty() {
+            tracing::warn!(
+                name = "embeddings.model.unsupported_backend",
+                models = ?unsupported_models,
+                "Skipping embedding model(s) on unsupported backend (chatgpt_oauth does not support embeddings)."
+            );
+        }
         let (_, cfg) = config.model_for_use_case("embeddings")?;
         let api_base = cfg.api_url.trim_matches('"').trim_end_matches('/');
         let openai_config = OpenAIConfig::new()

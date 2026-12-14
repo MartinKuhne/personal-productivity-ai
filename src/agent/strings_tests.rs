@@ -17,6 +17,7 @@ fn chat_model(api_key: &str) -> LlmConfig {
         api_key: api_key.to_string(),
         cost: Some(0),
         use_case: vec!["chat".to_string()],
+        ..Default::default()
     }
 }
 

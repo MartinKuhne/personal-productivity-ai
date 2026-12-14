@@ -254,6 +254,7 @@ fn show_models_lists_configured_models_and_marks_done() {
             api_key: "k".to_string(),
             cost: Some(7),
             use_case: vec!["chat".to_string(), "vision".to_string()],
+            ..Default::default()
         },
     );
     orch.config.models.insert(
@@ -264,6 +265,7 @@ fn show_models_lists_configured_models_and_marks_done() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -686,6 +688,7 @@ fn select_chat_model_updates_config_and_agent_config() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 

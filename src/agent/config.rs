@@ -12,6 +12,15 @@ use std::path::{Path, PathBuf};
 
 use crate::strings::{ERR_API_KEY_INVALID, ERR_NO_MODELS_CONFIGURED};
 
+/// Placeholder standing in for credential values in `Debug` output ([NFR-009]).
+const REDACTED: &str = "[REDACTED]";
+
+/// Default placeholder API key shipped in example configurations.
+const PLACEHOLDER_API_KEY: &str = "your-api-key-here";
+
+/// Use-case identifier for text embedding models.
+const USE_CASE_EMBEDDINGS: &str = "embeddings";
+
 // ---------------------------------------------------------------------------
 // Integration Clients
 // ---------------------------------------------------------------------------
@@ -68,13 +77,36 @@ impl std::fmt::Debug for TrelloClient {
 // LLM Model Config
 // ---------------------------------------------------------------------------
 
+/// Transport and authentication backend for an [`LlmConfig`] entry.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmBackendKind {
+    /// Standard OpenAI-compatible HTTP `/chat/completions` endpoint with static API key.
+    #[default]
+    #[serde(rename = "openai_compatible", alias = "open_ai_compatible")]
+    OpenAiCompatible,
+    /// ChatGPT consumer subscription via OpenAI OAuth 2.0 + PKCE and the Responses API.
+    #[serde(rename = "chatgpt_oauth", alias = "chat_gpt_o_auth")]
+    ChatGptOAuth,
+}
+
+/// Configuration for a single LLM model entry ([AGENT-005], [CONFIG-006]).
 #[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
 pub struct LlmConfig {
     /// The literal model ID to pass to the API (e.g. `google/gemini-2.5-flash:free`).
     pub model: String,
-    /// API endpoint URL.
+    /// Transport and authentication backend for this model.
+    #[serde(default)]
+    pub backend: LlmBackendKind,
+    /// API endpoint URL (optional when `backend` is `chatgpt_oauth`).
+    #[serde(default)]
     pub api_url: String,
+    /// Static API key for OpenAI-compatible backends (optional for `chatgpt_oauth`).
+    #[serde(default)]
     pub api_key: String,
+    /// Optional OAuth client ID override for `chatgpt_oauth` backends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
     /// Declared price for auto-model selection (lower = preferred).
     ///
     /// An absent price means **free**: `cost` is an optional integer whose
@@ -93,12 +125,28 @@ pub struct LlmConfig {
     pub use_case: Vec<String>,
 }
 
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            backend: LlmBackendKind::default(),
+            api_url: String::new(),
+            api_key: String::new(),
+            oauth_client_id: None,
+            cost: None,
+            use_case: default_use_case(),
+        }
+    }
+}
+
 impl std::fmt::Debug for LlmConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmConfig")
             .field("model", &self.model)
+            .field("backend", &self.backend)
             .field("api_url", &self.api_url)
-            .field("api_key", &"[REDACTED]")
+            .field("api_key", &REDACTED)
+            .field("oauth_client_id", &self.oauth_client_id)
             .field("cost", &self.cost)
             .field("use_case", &self.use_case)
             .finish()
@@ -139,13 +187,40 @@ impl LlmConfig {
         self.cost.unwrap_or(0)
     }
 
+    /// Returns `true` if this model declares `use_case`.
     pub fn has_use_case(&self, use_case: impl AsRef<str>) -> bool {
         let uc_ref = use_case.as_ref();
         self.use_case.iter().any(|u| u == uc_ref)
     }
 
+    /// Returns `true` if this model declares the `"vision"` use case.
     pub fn has_vision(&self) -> bool {
         self.has_use_case("vision")
+    }
+
+    /// Returns `true` if this backend authenticates with a static API key.
+    pub fn requires_api_key(&self) -> bool {
+        matches!(self.backend, LlmBackendKind::OpenAiCompatible)
+    }
+
+    /// Returns `true` if this model's backend supports the given `use_case`.
+    ///
+    /// ChatGPT OAuth subscriptions do not expose an embeddings endpoint, so
+    /// `"embeddings"` returns `false` for [`LlmBackendKind::ChatGptOAuth`].
+    pub fn supports_use_case(&self, use_case: &str) -> bool {
+        !(self.backend == LlmBackendKind::ChatGptOAuth && use_case == USE_CASE_EMBEDDINGS)
+    }
+
+    /// Returns `true` if `api_key` is populated and not the placeholder value.
+    pub fn has_valid_api_key(&self) -> bool {
+        !self.api_key.is_empty() && self.api_key != PLACEHOLDER_API_KEY
+    }
+
+    /// Returns `true` if this model satisfies its backend's configuration-time
+    /// authentication requirements (either no static key is required, or a
+    /// valid static API key is set).
+    pub fn is_configured_for_auth(&self) -> bool {
+        !self.requires_api_key() || self.has_valid_api_key()
     }
 }
 
@@ -587,10 +662,13 @@ impl AgentConfig {
         let uc_ref = use_case.as_ref();
         self.models
             .iter()
-            .filter(|(_, cfg)| cfg.has_use_case(uc_ref))
+            .filter(|(_, cfg)| cfg.has_use_case(uc_ref) && cfg.supports_use_case(uc_ref))
             .min_by_key(|(_, cfg)| cfg.get_cost())
     }
 
+    /// Select a chat model, preferring the explicitly chosen `selected_chat_model`,
+    /// then the lowest-cost `"chat"` model, falling back to the first available model,
+    /// and validating backend authentication configuration.
     pub fn select_chat_model(&self) -> Result<&LlmConfig, String> {
         let model_cfg = if let Some(key) = &self.selected_chat_model {
             if let Some(cfg) = self.models.get(key) {
@@ -610,7 +688,7 @@ impl AgentConfig {
             return Err(ERR_NO_MODELS_CONFIGURED.to_string());
         };
 
-        if model_cfg.api_key == "your-api-key-here" || model_cfg.api_key.is_empty() {
+        if !model_cfg.is_configured_for_auth() {
             return Err(ERR_API_KEY_INVALID.to_string());
         }
 
@@ -787,6 +865,7 @@ pub(crate) fn make_test_agent_config() -> AgentConfig {
             api_key: "test-key".to_string(),
             cost: Some(0),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     AgentConfigBuilder::new().with_models(models).build()

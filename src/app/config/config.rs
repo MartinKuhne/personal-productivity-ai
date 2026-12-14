@@ -14,9 +14,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub use crate::agent::config::{
-    BrowserConfig, CalDavClient, ContentLibrary, ContentLibraryExt, JmapClient, LlmConfig,
-    McpOAuthConfig, McpServerConfig, McpServerEntry, ResolvedBrowserConfig, ToolGroupsConfig,
-    TrelloClient, default_use_case,
+    BrowserConfig, CalDavClient, ContentLibrary, ContentLibraryExt, JmapClient, LlmBackendKind,
+    LlmConfig, McpOAuthConfig, McpServerConfig, McpServerEntry, ResolvedBrowserConfig,
+    ToolGroupsConfig, TrelloClient, default_use_case,
 };
 use crate::background::logs::non_empty;
 pub use crate::workspace::vfs::{VirtualPath, VirtualPathError, library_display_label};
@@ -635,7 +635,7 @@ impl AppConfig {
         let uc_ref = use_case.as_ref();
         self.models
             .iter()
-            .filter(|(_, cfg)| cfg.has_use_case(uc_ref))
+            .filter(|(_, cfg)| cfg.has_use_case(uc_ref) && cfg.supports_use_case(uc_ref))
             .min_by_key(|(_, cfg)| cfg.get_cost())
     }
 
@@ -652,7 +652,7 @@ impl AppConfig {
         let candidates: Vec<_> = self
             .models
             .iter()
-            .filter(|(_, cfg)| cfg.has_use_case(uc_ref))
+            .filter(|(_, cfg)| cfg.has_use_case(uc_ref) && cfg.supports_use_case(uc_ref))
             .collect();
         if candidates.is_empty() {
             return vec![];
@@ -703,7 +703,7 @@ impl AppConfig {
             return Err("No LLM models are configured.".to_string());
         };
 
-        if model_cfg.api_key == "your-api-key-here" || model_cfg.api_key.is_empty() {
+        if !model_cfg.is_configured_for_auth() {
             return Err("API key not set or invalid.".to_string());
         }
 

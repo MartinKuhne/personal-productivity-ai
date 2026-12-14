@@ -11,6 +11,7 @@ fn llm_config(model: &str, api_url: &str, cost: i32, use_case: &[&str]) -> LlmCo
         api_key: "test-key".to_string(),
         cost: Some(cost),
         use_case: use_case.iter().map(|u| u.to_string()).collect(),
+        ..Default::default()
     }
 }
 
@@ -97,4 +98,59 @@ fn order_by_index_reorders_out_of_order_embeddings() {
         },
     ];
     assert_eq!(order_by_index(data), vec![vec![0.0], vec![1.0], vec![2.0]]);
+}
+
+#[test]
+fn from_config_returns_none_when_only_embeddings_model_uses_chatgpt_oauth() {
+    use crate::agent::config::LlmBackendKind;
+
+    let mut config = AppConfig::default();
+    config.models.insert(
+        "oauth-embed".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: String::new(),
+            api_key: String::new(),
+            cost: Some(0),
+            use_case: vec!["chat".to_string(), "embeddings".to_string()],
+            ..Default::default()
+        },
+    );
+    assert!(
+        EmbeddingClient::from_config(&config).is_none(),
+        "ChatGptOAuth models must not be used for embeddings"
+    );
+}
+
+#[test]
+fn from_config_skips_chatgpt_oauth_embeddings_and_selects_openai_compatible() {
+    use crate::agent::config::LlmBackendKind;
+
+    let mut config = AppConfig::default();
+    config.models.insert(
+        "oauth-free".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: String::new(),
+            api_key: String::new(),
+            cost: Some(0),
+            use_case: vec!["embeddings".to_string()],
+            ..Default::default()
+        },
+    );
+    config.models.insert(
+        "openai-embed".to_string(),
+        llm_config(
+            "text-embedding-3-small",
+            "http://localhost:9999/v1",
+            10,
+            &["embeddings"],
+        ),
+    );
+
+    let client = EmbeddingClient::from_config(&config)
+        .expect("OpenAI-compatible embedding model must be selected when ChatGptOAuth is skipped");
+    assert_eq!(client.model_name(), "text-embedding-3-small");
 }
