@@ -22,6 +22,7 @@ fn make_agent_config(port: u16) -> AgentConfig {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     AgentConfigBuilder::new().with_models(models).build()
@@ -146,6 +147,7 @@ fn test_run_agent_missing_api_key() {
             api_key: "".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let config = AgentConfigBuilder::new().with_models(models).build();
@@ -174,6 +176,7 @@ fn slow_run_agent_network_error() {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let config = AgentConfigBuilder::new().with_models(models).build();
@@ -976,6 +979,7 @@ fn make_private_web_agent_config(port: u16) -> AgentConfig {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     AgentConfigBuilder::new()
@@ -1189,4 +1193,51 @@ fn test_run_agent_compression_disabled_keeps_previous_web_fetch_verbatim() {
         .unwrap();
     assert!(turn3_tool1.contains("NO_COMPRESS_MARKER"));
     assert!(!turn3_tool1.contains("\"compressed\":true"));
+}
+
+#[test]
+fn test_run_agent_chatgpt_oauth_passes_api_key_check_without_api_key() {
+    use crate::config::LlmBackendKind;
+    use std::collections::HashMap;
+
+    let mut models = HashMap::new();
+    models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: String::new(),
+            api_key: String::new(),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    let config = AgentConfigBuilder::new().with_models(models).build();
+    let (ctx, recorded) = make_ctx(config);
+    run_agent(ctx);
+
+    let events = collect_observer_events(&recorded, std::time::Duration::from_secs(2));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentObserverEvent::SessionStarted)),
+        "ChatGptOAuth without api_key must pass resolve_ll_client and start session; events: {:?}",
+        events
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            AgentObserverEvent::Failed(err) if err.contains("API key not set")
+        )),
+        "ChatGptOAuth must not fail with missing API key error; events: {:?}",
+        events
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentObserverEvent::Failed(err) if err.contains("ChatGPT OAuth transport pending integration")
+        )),
+        "Wave 1 ChatGptOAuth must reach LLMClient pending integration error; events: {:?}",
+        events
+    );
 }

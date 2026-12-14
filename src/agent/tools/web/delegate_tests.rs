@@ -70,6 +70,7 @@ fn delegate_config(api_url: &str) -> AgentConfig {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     config.searxng_url = None;
@@ -89,6 +90,7 @@ fn test_tool_web_delegate_missing_api_key() {
             api_key: "".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -123,6 +125,7 @@ fn test_tool_web_delegate_mock() {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -259,6 +262,7 @@ fn test_tool_web_delegate_handles_api_error_gracefully() {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -463,4 +467,34 @@ fn test_tool_web_delegate_compresses_previous_turn_web_fetch_results() {
         .unwrap();
     assert!(r3_tool2.contains("DELEGATE_PAGE2_MARKER"));
     assert!(!r3_tool2.contains("\"compressed\":true"));
+}
+
+#[test]
+fn test_tool_web_delegate_routes_chatgpt_oauth_through_llm_client() {
+    use crate::config::LlmBackendKind;
+
+    let cache = crate::tools::registry::cache::ToolCache::new();
+    let mut config = AgentConfig::default();
+    config.models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: String::new(),
+            api_key: String::new(),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+
+    let err = tool_web_delegate(&config, "research rust", &cache)
+        .expect_err("Wave 1 ChatGptOAuth transport returns pending integration error");
+    assert!(
+        !err.contains("API key not set"),
+        "ChatGptOAuth must pass select_chat_model without static API key, got: {err}"
+    );
+    assert!(
+        err.contains("ChatGPT OAuth transport pending integration"),
+        "web_delegate must route through LLMClient transport, got: {err}"
+    );
 }

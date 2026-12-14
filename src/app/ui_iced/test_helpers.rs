@@ -69,6 +69,7 @@ pub fn test_app_with_api_url(api_url: &str) -> FastMdApp {
             api_key: "test-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let config = AppConfig {

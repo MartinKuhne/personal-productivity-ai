@@ -178,6 +178,7 @@ fn format_models_list_lists_name_cost_and_use_case() {
             api_key: "key".to_string(),
             cost: Some(7),
             use_case: vec!["chat".to_string(), "vision".to_string()],
+            ..Default::default()
         },
     );
 

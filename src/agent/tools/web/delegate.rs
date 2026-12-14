@@ -7,7 +7,9 @@ use super::search::tool_web_search;
 use crate::config::AgentConfig;
 use crate::datamark::{self, SECURITY_HEADER};
 use crate::events::DelegateToolCall;
+use crate::llm_client::LLMClient;
 use crate::tools::registry::builtin::strings;
+use std::path::Path;
 
 /// Error code logged when the delegate model asks for a tool the delegate does
 /// not offer (NFR-004).
@@ -29,9 +31,13 @@ pub fn tool_web_delegate(
         e
     })?;
 
-    let api_key = model_cfg.api_key.clone();
-    let api_url = model_cfg.api_url.clone();
     let model_name = model_cfg.model.clone();
+    let token_store_dir = config
+        .config_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let llm = LLMClient::from_llm_config(model_cfg, config.max_tokens(), token_store_dir);
 
     let mut messages = vec![
         serde_json::json!({
@@ -74,14 +80,7 @@ pub fn tool_web_delegate(
         }));
     }
 
-    let agent = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| {
-            tracing::error!(name = "tool.web_delegate.client_build_failed", error = %e, "Failed to build reqwest client for delegate");
-            format!("Failed to build HTTP client: {}", e)
-        })?;
+    let tools_value = serde_json::Value::Array(tools_json);
 
     let mut loop_count = 0;
     let max_loops = 10;
@@ -103,34 +102,16 @@ pub fn tool_web_delegate(
                 "Compressed previous-turn web_fetch results before delegate LLM request."
             );
         }
-        let request_body = serde_json::json!({
-            "model": model_name,
-            "messages": compressed.messages.as_ref(),
-            "tools": tools_json,
-            "tool_choice": "auto"
-        });
 
-        let response = match agent
-            .post(format!(
-                "{}/chat/completions",
-                api_url.trim_matches('"').trim_end_matches('/')
-            ))
-            .bearer_auth(&api_key)
-            .json(&request_body)
-            .send()
-        {
-            Ok(resp) => resp,
-            Err(e) => {
-                tracing::error!(name = "tool.web_delegate.api_request_failed", error = %e, "Delegate API request failed completely. Operator should check network connectivity.");
-                return Err(format!("Delegate HTTP Request failed: {}", e));
-            }
-        };
-
-        let resp_val: serde_json::Value = match response.json() {
+        let resp_val = match llm.chat_completion(compressed.messages.as_ref(), &tools_value) {
             Ok(v) => v,
             Err(e) => {
-                tracing::error!(name = "tool.web_delegate.invalid_json", error = %e, "Delegate API returned invalid JSON. Operator should verify API provider.");
-                return Err(format!("Failed to parse delegate JSON: {}", e));
+                tracing::error!(
+                    name = "tool.web_delegate.api_request_failed",
+                    error = %e,
+                    "Delegate API request failed."
+                );
+                return Err(format!("Delegate LLM request failed: {}", e));
             }
         };
         let choice = match resp_val.get("choices").and_then(|c| c.get(0)) {

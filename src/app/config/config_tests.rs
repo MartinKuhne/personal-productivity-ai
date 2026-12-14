@@ -31,6 +31,7 @@ fn test_llm_config_defaults() {
         api_key: "key".to_string(),
         cost: None,
         use_case: default_use_case(),
+        ..Default::default()
     };
     assert_eq!(cfg.get_cost(), 0);
     assert!(cfg.has_use_case("chat"));
@@ -45,6 +46,7 @@ fn test_llm_config_has_use_case() {
         api_key: "key".to_string(),
         cost: Some(5),
         use_case: vec!["chat".to_string(), "vision".to_string()],
+        ..Default::default()
     };
     assert!(cfg.has_use_case("chat"));
     assert!(cfg.has_use_case("vision"));
@@ -63,6 +65,7 @@ fn test_model_for_use_case_returns_lowest_cost() {
             api_key: "k".to_string(),
             cost: Some(10),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     config.models.insert(
@@ -73,6 +76,7 @@ fn test_model_for_use_case_returns_lowest_cost() {
             api_key: "k".to_string(),
             cost: Some(1),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let (key, _cfg) = config.model_for_use_case("chat").unwrap();
@@ -90,6 +94,7 @@ fn test_model_for_use_case_none_when_no_match() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     assert!(config.model_for_use_case("vision").is_none());
@@ -106,6 +111,7 @@ fn test_model_for_use_case_vision() {
             api_key: "k".to_string(),
             cost: Some(5),
             use_case: vec!["chat".to_string(), "vision".to_string()],
+            ..Default::default()
         },
     );
     let (key, _cfg) = config.model_for_use_case("vision").unwrap();
@@ -129,6 +135,7 @@ fn test_validate_unknown_use_case() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["chat".to_string(), "invalid".to_string()],
+            ..Default::default()
         },
     );
     let warnings = config.validate();
@@ -146,6 +153,7 @@ fn test_validate_no_chat_model() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["embeddings".to_string()],
+            ..Default::default()
         },
     );
     let warnings = config.validate();
@@ -267,6 +275,7 @@ fn test_debug_impls() {
         api_key: "k".into(),
         cost: None,
         use_case: vec![],
+        ..Default::default()
     };
     let s = format!("{:?}", l);
     assert!(s.contains("[REDACTED]"));
@@ -569,6 +578,7 @@ fn test_select_chat_model_preferred() {
             api_key: "valid-key".to_string(),
             cost: Some(10),
             use_case: vec!["code".to_string()],
+            ..Default::default()
         },
     );
     config.models.insert(
@@ -579,6 +589,7 @@ fn test_select_chat_model_preferred() {
             api_key: "valid-key".to_string(),
             cost: Some(5),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -596,7 +607,8 @@ fn test_select_chat_model_fallback() {
             api_url: "http://a".to_string(),
             api_key: "valid-key".to_string(),
             cost: Some(10),
-            use_case: vec![], // no "chat"
+            use_case: vec![], // no "chat",
+            ..Default::default()
         },
     );
 
@@ -623,6 +635,7 @@ fn test_select_chat_model_default_key_rejected() {
             api_key: "your-api-key-here".to_string(),
             cost: Some(5),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -647,6 +660,7 @@ fn test_select_chat_model_explicit_override() {
             api_key: "valid-key".to_string(),
             cost: Some(1),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     config.models.insert(
@@ -657,6 +671,7 @@ fn test_select_chat_model_explicit_override() {
             api_key: "valid-key".to_string(),
             cost: Some(10),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -681,6 +696,7 @@ fn test_from_app_config_projects_models() {
             api_key: "k".to_string(),
             cost: Some(0),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let agent_cfg = cfg.to_agent_config();
@@ -799,6 +815,7 @@ fn test_chat_model_switching_runtime_lifecycle() {
             api_key: "valid-key".to_string(),
             cost: Some(1),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     config.models.insert(
@@ -809,6 +826,7 @@ fn test_chat_model_switching_runtime_lifecycle() {
             api_key: "valid-key".to_string(),
             cost: Some(100),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -1465,6 +1483,7 @@ fn chat_model(model: &str, cost: Option<i32>) -> LlmConfig {
         api_key: "k".to_string(),
         cost,
         use_case: vec!["chat".to_string()],
+        ..Default::default()
     }
 }
 
@@ -1594,6 +1613,7 @@ fn test_models_for_use_case_min_cost_empty_when_nothing_matches() {
             api_key: "k".to_string(),
             cost: Some(1),
             use_case: vec!["vision".to_string()],
+            ..Default::default()
         },
     );
 
@@ -1824,6 +1844,7 @@ fn test_validate_collects_multiple_warnings() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["summarise".to_string(), "embeddings".to_string()],
+            ..Default::default()
         },
     );
     config.models.insert(
@@ -1834,6 +1855,7 @@ fn test_validate_collects_multiple_warnings() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["chat-ish".to_string()],
+            ..Default::default()
         },
     );
 
@@ -2078,6 +2100,7 @@ fn non_chat_model(model: &str, cost: Option<i32>) -> LlmConfig {
         api_key: "k".to_string(),
         cost,
         use_case: vec!["vision".to_string()],
+        ..Default::default()
     }
 }
 
@@ -2871,4 +2894,45 @@ fn system_library_path_treats_an_empty_userprofile_as_unset_too() {
         PathBuf::from("system"),
         "empty APPDATA and USERPROFILE behave like both being unset"
     );
+}
+
+#[test]
+fn test_app_config_chatgpt_oauth_yaml_and_use_case_filtering() {
+    let yaml = r#"
+models:
+  chatgpt:
+    model: "gpt-5"
+    backend: chatgpt_oauth
+    cost: 0
+    use_case:
+      - chat
+      - embeddings
+  embedder:
+    model: "text-embedding-3-small"
+    api_url: "https://api.openai.com/v1"
+    api_key: "sk-embed"
+    cost: 5
+    use_case:
+      - embeddings
+"#;
+    let config: AppConfig =
+        serde_norway::from_str(yaml).expect("AppConfig with chatgpt_oauth must deserialize");
+
+    // Chat selection succeeds for ChatGptOAuth without static API key.
+    let chat = config
+        .select_chat_model()
+        .expect("chatgpt_oauth chat model must pass select_chat_model");
+    assert_eq!(chat.model, "gpt-5");
+    assert_eq!(chat.backend, LlmBackendKind::ChatGptOAuth);
+
+    // Embeddings selection skips cheaper ChatGptOAuth and picks OpenAiCompatible.
+    let (embed_key, embed_cfg) = config
+        .model_for_use_case("embeddings")
+        .expect("OpenAiCompatible embedding model must be selected");
+    assert_eq!(embed_key, "embedder");
+    assert_eq!(embed_cfg.model, "text-embedding-3-small");
+
+    let min_cost_embeds = config.models_for_use_case_min_cost("embeddings");
+    assert_eq!(min_cost_embeds.len(), 1);
+    assert_eq!(min_cost_embeds[0].0, "embedder");
 }

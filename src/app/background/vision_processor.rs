@@ -2,6 +2,8 @@
 //!
 //! Unit tests live in the sibling `vision_processor_tests.rs` sidecar.
 
+use crate::agent::error::AgentError;
+use crate::agent::llm_client::LLMClient;
 use crate::background::models::{BackgroundLogEntry, ImageJob, LogCategory};
 use crate::bus::core::Bus;
 use crate::bus::events::file::{FileChanged, FileEventProducer};
@@ -12,6 +14,27 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
+/// Resolve the token-store directory from the active configuration path in
+/// production while returning `None` under test runners ([RUST-006], [RUST-024]).
+fn default_token_store_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        if std::env::var("NEXTEST").is_ok() || std::env::var("FASTMD_IS_TESTING").is_ok() {
+            return None;
+        }
+        crate::config::get_config_path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(std::path::Path::to_path_buf)
+    }
+}
+
+/// Analyze a single discovered image using the configured vision model and write
+/// the generated markdown description alongside the image.
 #[tracing::instrument(skip(config, tx, producer), name = "vision.process_image", fields(image = %job.image_path.display()))]
 pub async fn process_image(
     job: ImageJob,
@@ -19,9 +42,21 @@ pub async fn process_image(
     tx: BackgroundEventSender,
     producer: &FileEventProducer,
 ) -> Result<(), String> {
-    // Find vision model
-    let vision_model = config.models.values().find(|m| m.has_vision());
-    let model_cfg = match vision_model {
+    process_image_with_token_store_dir(job, config, tx, producer, default_token_store_dir()).await
+}
+
+/// Inner implementation of [`process_image`] with an injectable `token_store_dir`
+/// so callers and tests can supply an isolated directory without touching
+/// platform-default user paths ([RUST-006], [RUST-024]).
+pub(crate) async fn process_image_with_token_store_dir(
+    job: ImageJob,
+    config: AppConfig,
+    tx: BackgroundEventSender,
+    producer: &FileEventProducer,
+    token_store_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    // Find lowest-cost vision model that supports the "vision" use case.
+    let model_cfg = match config.model_for_use_case("vision").map(|(_, m)| m) {
         Some(m) => m,
         None => {
             tracing::warn!(
@@ -59,29 +94,22 @@ pub async fn process_image(
         _ => "image/jpeg",
     };
 
-    let payload = json!({
-        "model": model_cfg.model,
-        "messages": [
+    let messages = vec![json!({
+        "role": "user",
+        "content": [
             {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Describe this image in detailed Markdown. Include text, objects, scenes, charts, diagrams, and UI elements."
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:{};base64,{}", mime, b64_encoded)
-                        }
-                    }
-                ]
+                "type": "text",
+                "text": "Describe this image in detailed Markdown. Include text, objects, scenes, charts, diagrams, and UI elements."
+            },
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:{};base64,{}", mime, b64_encoded)
+                }
             }
         ]
-    });
+    })];
 
-    let api_url = model_cfg.api_url.clone();
-    let api_key = model_cfg.api_key.clone();
     let img_name = job
         .image_path
         .file_name()
@@ -97,31 +125,13 @@ pub async fn process_image(
         .into(),
     );
 
-    // Perform async HTTP request
-    let client = reqwest::Client::new();
-    let url = format!("{}/chat/completions", api_url.trim_end_matches('/'));
-    let response = client
-        .post(url)
-        .bearer_auth(&api_key)
-        .json(&payload)
-        .send()
+    let llm = LLMClient::from_llm_config(model_cfg, config.max_tokens, token_store_dir);
+    let response = llm
+        .chat_completion_async(&messages, &serde_json::Value::Null)
         .await;
 
     match response {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let err_msg = format!("API request failed for {:?}: HTTP {}", img_name, status);
-                tracing::error!(name = "vision.api.request_failed", image = %img_name, status = %status, "Vision API request failed with HTTP error.");
-                let _ = tx.send(
-                    BackgroundLogEntry::new(LogCategory::ImageVision, err_msg.clone()).into(),
-                );
-                return Err(err_msg);
-            }
-            let json: serde_json::Value = resp.json().await.map_err(|e| {
-                tracing::error!(name = "vision.api.invalid_json", error = %e, image = %img_name, "Failed to parse JSON response from vision API. Operator should check model provider.");
-                format!("Invalid JSON response: {}", e)
-            })?;
+        Ok(json) => {
             if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
                 if let Err(e) = std::fs::write(&job.md_path, content) {
                     tracing::error!(name = "vision.output.write_failed", path = %job.md_path.display(), error = %e, "Failed to write markdown output from vision analysis. Operator should verify disk space and write permissions.");
@@ -154,18 +164,24 @@ pub async fn process_image(
                 Err(msg)
             }
         }
-        Err(e) => {
-            let err_msg = format!("API request failed for {:?}: {}", img_name, e);
-            // reqwest's `reqwest::Error` does not carry the response
-            // body on its own (the body lives on the response, which
-            // is dropped by `send()` on error). The status is
-            // available via `e.status()` when the failure was an
-            // HTTP status; transport errors return `None`.
-            if let Some(status) = e.status() {
-                tracing::error!(name = "vision.api.request_failed", image = %img_name, status = %status, "Vision API request failed with HTTP error. Operator should verify API key and model limits.");
-            } else {
-                tracing::error!(name = "vision.api.network_error", image = %img_name, error = %e, "Vision API request failed completely. Operator should check network connectivity.");
-            }
+        Err(err) => {
+            let err_msg = match &err {
+                AgentError::HttpError { status, .. } => {
+                    tracing::error!(name = "vision.api.request_failed", image = %img_name, status = status, "Vision API request failed with HTTP error.");
+                    format!("API request failed for {:?}: HTTP {}", img_name, status)
+                }
+                AgentError::JsonParseError(body) => {
+                    tracing::error!(name = "vision.api.invalid_json", error = %body, image = %img_name, "Failed to parse JSON response from vision API. Operator should check model provider.");
+                    format!(
+                        "API request failed for {:?}: invalid JSON response",
+                        img_name
+                    )
+                }
+                _ => {
+                    tracing::error!(name = "vision.api.network_error", image = %img_name, error = %err, "Vision API request failed completely. Operator should check network connectivity.");
+                    format!("API request failed for {:?}: {}", img_name, err)
+                }
+            };
             let _ =
                 tx.send(BackgroundLogEntry::new(LogCategory::ImageVision, err_msg.clone()).into());
             Err(err_msg)
