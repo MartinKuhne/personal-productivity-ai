@@ -75,6 +75,7 @@ use crate::config::AppConfig;
 use crate::error_codes::menu as menu_codes;
 use crate::markdown::document::DocumentContent;
 use crate::ui::tree_search::find_search_results_scoped;
+use crate::ui_iced::agent::prompt_input::submit_commands;
 use crate::ui_iced::agent::transcript::AGENT_TRANSCRIPT_SCROLLABLE_ID;
 use crate::ui_iced::agent_debug::DEBUG_SCROLLABLE_ID;
 use crate::ui_iced::app::{AppState, ContextMenu, OverlayState, TooltipId, guard_editor_leave};
@@ -92,7 +93,6 @@ use crate::ui_iced::message::{
     MovableCard, MovableMessage, OverlayMessage, RenderMessage, SearchMessage, TabMessage,
     ThemeMessage, ToolsDialogMessage, TreeMessage, WindowMessage,
 };
-use crate::ui_iced::panels::bottom::submit_commands;
 use crate::ui_iced::panels::left::ROW_TEXT_SIZE;
 use crate::ui_iced::persisted;
 use crate::ui_iced::persisted::UiStateGeometryStorage;
@@ -978,13 +978,21 @@ fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> 
         }
         WindowMessage::Resized { size, .. } => {
             // Keep the logical viewport current, ignoring 0×0 / non-finite
-            // minimize events that would collapse pane-resize math.
+            // minimize events that would collapse pane-resize math. Replay any
+            // remembered side-panel widths so the center pane absorbs window
+            // width changes instead of stretching the side panes by ratio.
             if size.width.is_finite()
                 && size.height.is_finite()
                 && size.width > 0.0
                 && size.height > 0.0
             {
                 state.viewport = size;
+                crate::ui_iced::layout::apply_pane_widths(
+                    &mut state.panes,
+                    &state.band,
+                    &state.app.layout,
+                    size.width,
+                );
             }
             Task::none()
         }
@@ -2675,20 +2683,6 @@ fn apply_background_event(state: &mut AppState, event: &BackgroundEvent) {
                 .app
                 .orchestrator
                 .handle_process_event(process_event.clone());
-            // Defect #14: a document load is the first moment the heading set
-            // exists, so it is the moment a content-sized right pane can be
-            // solved. Fitting here (rather than at startup) also means each
-            // document gets the width *its own* headings need.
-            //
-            // The fit is gated on the load having actually landed:
-            // `handle_process_event` drops a `FileLoaded` for a file the user
-            // has already moved on from, and re-fitting from an unchanged
-            // heading set would resize the pane behind the document on screen.
-            if let ProcessEvent::FileLoaded { path, .. } = process_event
-                && state.app.orchestrator.tabs.loaded_path.as_deref() == Some(path.as_path())
-            {
-                auto_fit_toc(state);
-            }
         }
         BackgroundEvent::McpAuth(auth_event) => {
             state

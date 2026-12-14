@@ -406,3 +406,74 @@ fn test_find_dialog_full_elm_lifecycle_and_escape_order() {
     );
     assert!(!state.overlay.find_open);
 }
+
+#[test]
+fn test_document_render_cache_invalidates_on_find_query_and_active_match_changes() {
+    use crate::ui_iced::message::LayoutMessage;
+    use crate::ui_iced::view::{document_render_context, document_width};
+
+    let mut state = test_app_state();
+    let path = PathBuf::from("doc.md");
+    state.app.orchestrator.tabs.tabs.push(path.clone());
+    state.app.orchestrator.selection.selected_file = Some(path.clone());
+    state.app.orchestrator.tabs.loaded_path = Some(path);
+    state.app.orchestrator.tabs.current_markdown = SAMPLE_DOC.to_string();
+    state.rebuild_view_models();
+    assert_eq!(state.document_cache.rebuild_count(), 1);
+
+    // Opening Find with an empty query does not change highlights, so cache stays warm.
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+    assert_eq!(state.document_cache.rebuild_count(), 1);
+
+    // Setting a non-empty query must invalidate the cache so highlights render.
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SetFindQuery("target".to_string())),
+    );
+    assert_eq!(state.document_cache.rebuild_count(), 2);
+
+    let scroll_target_indices = |state: &crate::ui_iced::app::AppState| -> Vec<usize> {
+        let tabs = &state.app.orchestrator.tabs;
+        let width = document_width(state);
+        let ctx = document_render_context(state);
+        let (_, blocks) = state
+            .document_cache
+            .get_if_matching(
+                &tabs.current_markdown,
+                tabs.current_yaml.as_ref(),
+                tabs.loaded_path.as_ref(),
+                width,
+                &ctx,
+            )
+            .expect("document cache must match live render context");
+        blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, block)| block.scroll_to_me.then_some(idx))
+            .collect()
+    };
+
+    let first_target = scroll_target_indices(&state);
+    assert_eq!(first_target.len(), 1);
+
+    // Unrelated cursor movement while search is active must keep hitting the cache.
+    let _ = update(
+        &mut state,
+        Message::Layout(LayoutMessage::CursorMoved {
+            point: iced::Point::new(120.0, 240.0),
+        }),
+    );
+    assert_eq!(state.document_cache.rebuild_count(), 2);
+
+    // Advancing to the next match must invalidate the cache and move scroll_to_me.
+    let _ = update(&mut state, Message::Command(UserCommand::FindNext));
+    assert_eq!(state.document_cache.rebuild_count(), 3);
+    let second_target = scroll_target_indices(&state);
+    assert_eq!(second_target.len(), 1);
+    assert_ne!(first_target, second_target);
+
+    // Closing Find must invalidate the cache and clear highlights.
+    let _ = update(&mut state, Message::Command(UserCommand::CloseFindDialog));
+    assert_eq!(state.document_cache.rebuild_count(), 4);
+    assert!(scroll_target_indices(&state).is_empty());
+}

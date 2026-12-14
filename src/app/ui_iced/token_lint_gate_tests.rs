@@ -53,6 +53,8 @@ use crate::ui_iced::token_lint_gate::{
 /// fixture module holding the `base_vm` view model that three agent sidecars
 /// defined identically. It declares no colour and no visual scalar, so neither
 /// bound moves with it.
+/// 159 after the three-pane layout refactor removed `ui_iced/panels/bottom.rs`
+/// and added `ui_iced/render/sticky_scroll.rs` (net zero files).
 /// 161 after adding the in-document find feature: `ui/find_dialog.rs`
 /// (framework-free search helpers, no colours or visual scalars) and
 /// `ui_iced/find_dialog.rs` (modeless Ctrl+F overlay, all visual scalars
@@ -69,6 +71,10 @@ const PIN_APP_RULE_A_FILES: usize = 1;
 /// violation. 47 after `ui_iced/agent/test_support.rs`, the `#[cfg(test)]`
 /// fixture module that holds the `base_vm` view model three agent sidecars
 /// defined identically — no colour, no visual scalar, no violation.
+/// `ui_iced/render/sticky_scroll.rs` is in scope with all visual constants
+/// token-bound, and the three-pane layout refactor removed
+/// `ui_iced/panels/bottom.rs`, which had no colour and no visual scalar, so
+/// their net effect is zero (still 47).
 /// 48 after `ui_iced/find_dialog.rs` landed in the same scope with all
 /// visual scalars token-bound and zero violations.
 const PIN_APP_RULE_B_FILES: usize = 48;
@@ -156,7 +162,21 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// seven visual-named token-bound constants moved upstream into `hoarfrost`
 /// (`TAB_PADDING_X`, `TAB_PADDING_Y`, `TAB_INDICATOR_HEIGHT`, `TAB_BORDER_WIDTH`,
 /// `TAB_CLOSE_GLYPH_SIZE`, `STRIP_PADDING`, `TAB_HEIGHT`).
-/// 98 after adding `ui_iced/find_dialog.rs`, whose eight Rule-B visual
+/// 97 after `ui_iced/render/sticky_scroll.rs` added seven visual-named
+/// token-bound scrollbar constants (`SCROLLBAR_HEIGHT`, `SCROLLBAR_GAP`,
+/// `SCROLLBAR_THUMB_INSET`, `SCROLLBAR_MIN_THUMB_WIDTH`,
+/// `SCROLLBAR_BORDER_WIDTH`, `SCROLLBAR_TRACK_RADIUS`,
+/// `SCROLLBAR_THUMB_RADIUS`).
+/// 93 after the three-pane layout refactor removed `panels/bottom.rs`
+/// (6 visual-marker scalars: `PROMPT_TEXT_SIZE`, `STOP_BUTTON_TEXT_SIZE`,
+/// `BAND_PADDING`, `FILE_CONTEXT_BASE_SIZE`, `FILE_CONTEXT_MIN_SIZE`,
+/// `FILE_CONTEXT_FALLBACK_SIZE`; `BAND_SPACING` and `CONTEXT_SPACING` carry no
+/// `VISUAL_NAME_MARKERS` token), removed `AGENT_HEADER_SIZE` and
+/// `AGENT_BODY_SIZE` from `panels/center.rs` (2 visual scalars), and added 4
+/// visual-marker scalars to `agent/prompt_input.rs` (`PROMPT_PREFIX_SIZE`,
+/// `FILE_CONTEXT_BASE_SIZE`, `FILE_CONTEXT_MIN_SIZE`,
+/// `FILE_CONTEXT_FALLBACK_SIZE`; `CONTEXT_SPACING` carries no marker).
+/// 101 after adding `ui_iced/find_dialog.rs`, whose eight Rule-B visual
 /// constants (`FIND_DIALOG_PADDING`, `FIND_DIALOG_SPACING`,
 /// `FIND_DIALOG_ROW_SPACING`, `FIND_DIALOG_BORDER_WIDTH`,
 /// `FIND_DIALOG_BORDER_RADIUS`, `FIND_DIALOG_TITLE_SIZE`,
@@ -164,7 +184,7 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// `hoarfrost::token::*` rungs with zero bare numeric literals (the two
 /// `*_MARGIN_*` insets also read tokens, though `MARGIN` is not a Rule-B
 /// visual-name marker).
-const PIN_APP_TOKEN_BOUND: usize = 98;
+const PIN_APP_TOKEN_BOUND: usize = 101;
 /// App visual scalars covered by the app's own geometry registry.
 const PIN_APP_SURFACE_BOUND: usize = 3;
 /// Exceptions the app currently takes.

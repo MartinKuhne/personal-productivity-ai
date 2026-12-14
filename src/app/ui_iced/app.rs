@@ -88,7 +88,6 @@ use crate::ui_iced::logs::{BackgroundLogsViewModel, ScrollSnapshot};
 use crate::ui_iced::menu_surface::{refusal_label, refusal_row};
 use crate::ui_iced::message::{BootMessage, Message, WindowMessage};
 use crate::ui_iced::os_shell::{OpenerShell, OsShell};
-use crate::ui_iced::panels::bottom::BottomPanelViewModel;
 use crate::ui_iced::panels::center::CenterPanelViewModel;
 use crate::ui_iced::panels::left::LeftPanelViewModel;
 use crate::ui_iced::panels::top::TopBarViewModel;
@@ -179,13 +178,17 @@ pub struct AppState {
     /// The last known logical window size; the pane-resize ratio input. Seeded
     /// from the booted (persisted) window size.
     pub viewport: Size,
-    /// The three-band middle pane-grid state.
+    /// The middle three-pane grid state.
     pub panes: pane_grid::State<layout::PaneKind>,
     /// The middle-band pane/split ids discovered at construction.
     pub band: layout::MiddleBandPanes,
     /// Every panel and dialog view-model the view renders, rebuilt at the end
     /// of each `update` by [`AppState::rebuild_view_models`].
     pub models: ViewModels,
+    /// Cached pre-parsed and FTWA-solved document blocks (`TBL-044`), refreshed
+    /// only when document text, front matter, path, wrap strategy, render
+    /// width, or active find highlight state changes.
+    pub document_cache: crate::ui_iced::render::DocumentRenderCache,
     /// Reducer-owned floating-window state.
     pub overlay: OverlayState,
 }
@@ -230,9 +233,34 @@ impl AppState {
     pub fn rebuild_view_models(&mut self) {
         self.models = ViewModels::from_app(&self.app, &self.overlay);
         self.overlay.find_open = self.models.find.open;
+        self.refresh_document_cache();
         self.refresh_hamburger_rects();
         self.refresh_context_rects();
         self.sync_movable_hosts();
+    }
+
+    /// Refreshes [`Self::document_cache`] when the visible document's inputs
+    /// have changed (`TBL-044`), skipping parsing and FTWA layout on cache
+    /// hits and whenever the empty state owns the center pane.
+    fn refresh_document_cache(&mut self) {
+        if !self.models.center.has_tabs() {
+            return;
+        }
+        let width = crate::ui_iced::view::document_width(self);
+        let tabs = &self.app.orchestrator.tabs;
+        let strategy = self.app.orchestrator.config.deficit_strategy();
+        let ctx = crate::ui_iced::view::build_document_render_context(
+            strategy,
+            tabs.loaded_path.clone(),
+            &self.models.find,
+        );
+        self.document_cache.refresh(
+            &tabs.current_markdown,
+            tabs.current_yaml.as_ref(),
+            tabs.loaded_path.as_ref(),
+            width,
+            &ctx,
+        );
     }
 
     /// Reconcile the two Band-1 movable hosts with the visibility the
@@ -1657,9 +1685,7 @@ pub struct ViewModels {
     pub left: LeftPanelViewModel,
     /// Center tab strip and document viewer.
     pub center: CenterPanelViewModel,
-    /// Bottom command-input band.
-    pub bottom: BottomPanelViewModel,
-    /// Agent session panel.
+    /// Right-pane agent dialog panel.
     pub agent: AgentPanelViewModel,
     /// Background-process log viewer.
     pub logs: BackgroundLogsViewModel,
@@ -1765,7 +1791,6 @@ impl ViewModels {
             top: TopBarViewModel::from_app(app),
             left,
             center,
-            bottom: BottomPanelViewModel::from_app(app),
             agent,
             logs: BackgroundLogsViewModel::from_app(app),
             debug,
@@ -2110,6 +2135,7 @@ pub fn build_state(
         panes,
         band,
         models,
+        document_cache: crate::ui_iced::render::DocumentRenderCache::default(),
         overlay,
     }
 }

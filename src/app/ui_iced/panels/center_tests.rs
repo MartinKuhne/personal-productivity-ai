@@ -4,8 +4,8 @@
 //! simulator, so these tests cover the state/mapping layer the widget tree
 //! is built from: the tab-title/active-index mapping, the tab-strip entry
 //! constructor, the "Close Others" set, the tab-select / close command
-//! construction, the full tab context-menu item → message table, the
-//! UI-048 thinking gate and the view-model constructor.
+//! construction, the full tab context-menu item → message table and the
+//! view-model constructor.
 //!
 //! [RUST-006]: every filesystem path used here is either a synthetic
 //! string that is never opened, or lives inside a `tempfile::TempDir`. In
@@ -259,14 +259,6 @@ fn context_menu_close_message_is_the_dismissal() {
     );
 }
 
-#[test]
-fn agent_session_close_message_clears_the_agent_session() {
-    assert_eq!(
-        agent_session_close_message(),
-        Message::Command(UserCommand::ClearAgentSession)
-    );
-}
-
 // --- tab context menu (UI-026..UI-034) ---------------------------------
 
 #[test]
@@ -391,10 +383,6 @@ fn vm_menu_items_for_out_of_range_index_is_empty() {
         tab_strip: tab_strip_model(&tabs, Some(0)),
         tabs,
         active_tab: Some(0),
-        show_agent_session: false,
-        agent_status: String::new(),
-        agent_running: false,
-        thinking: String::new(),
         active_pdf_backed: false,
         note_skills: vec![skill("FormatMarkdown", "sys/FormatMarkdown.md")],
     };
@@ -417,10 +405,6 @@ fn vm_active_tab_entry_agrees_with_the_active_index() {
         tab_strip: tab_strip_model(&tabs, Some(1)),
         tabs,
         active_tab: Some(1),
-        show_agent_session: false,
-        agent_status: String::new(),
-        agent_running: false,
-        thinking: String::new(),
         active_pdf_backed: false,
         note_skills: Vec::new(),
     };
@@ -557,60 +541,6 @@ fn from_app_without_a_note_skill_folder_yields_no_skill_rows() {
     let vm = CenterPanelViewModel::from_app(&app);
     assert!(vm.note_skills.is_empty());
     assert_eq!(vm.menu_items_for(0).len(), 7);
-}
-
-#[test]
-fn from_app_agent_session_gate_follows_show_results() {
-    let (mut app, _dir) = app_with_system_lib();
-    assert!(!CenterPanelViewModel::from_app(&app).show_agent_session);
-
-    app.orchestrator.agent_panel_state.show_results = true;
-    assert!(CenterPanelViewModel::from_app(&app).show_agent_session);
-
-    app.orchestrator.agent_panel_state.show_results = false;
-    assert!(!CenterPanelViewModel::from_app(&app).show_agent_session);
-}
-
-#[test]
-fn from_app_carries_agent_status_and_thinking() {
-    let (mut app, _dir) = app_with_system_lib();
-    app.agent_mut().set_status("running tools".to_string());
-    app.orchestrator.agent_transcript.thinking = "weighing options".to_string();
-
-    let vm = CenterPanelViewModel::from_app(&app);
-    assert_eq!(vm.agent_status, "running tools");
-    assert!(!vm.agent_running);
-    assert_eq!(vm.thinking, "weighing options");
-    assert!(vm.show_thinking());
-}
-
-// --- UI-048 thinking gate ----------------------------------------------
-
-#[test]
-fn thinking_section_visible_only_when_the_buffer_has_content() {
-    assert!(!thinking_section_visible(""));
-    assert!(thinking_section_visible("reasoning"));
-    // Whitespace is still content.
-    assert!(thinking_section_visible(" "));
-}
-
-#[test]
-fn vm_show_thinking_uses_the_gate() {
-    let mut vm = CenterPanelViewModel {
-        tabs: Vec::new(),
-        active_tab: None,
-        show_agent_session: true,
-        agent_status: String::new(),
-        agent_running: false,
-        thinking: String::new(),
-        active_pdf_backed: false,
-        note_skills: Vec::new(),
-        tab_strip: TabStripModel::new(),
-    };
-    assert!(!vm.show_thinking());
-
-    vm.thinking = "step 1".to_string();
-    assert!(vm.show_thinking());
 }
 
 // --- Native hoarfrost::TabStrip model bridge ----------------------------
@@ -779,10 +709,6 @@ fn from_app_and_the_parameterized_form_agree_apart_from_the_listing() {
         "the active tab must not differ"
     );
     assert_eq!(
-        injected.show_agent_session, read_by_panel.show_agent_session,
-        "the agent-session gate must not differ"
-    );
-    assert_eq!(
         injected.note_skills, supplied,
         "only the listing source differs"
     );
@@ -791,11 +717,6 @@ fn from_app_and_the_parameterized_form_agree_apart_from_the_listing() {
 #[test]
 fn document_viewer_scrollable_id_is_stable_and_named() {
     assert_eq!(DOCUMENT_VIEWER_SCROLLABLE_ID, "document_viewer_scroll");
-}
-
-#[test]
-fn agent_session_close_button_id_is_stable_and_named() {
-    assert_eq!(AGENT_SESSION_CLOSE_BUTTON_ID, "agent_session_close");
 }
 
 // --- tab-strip geometry, measured headlessly via hoarfrost::TabStrip ---
@@ -868,10 +789,6 @@ fn strip_with_tabs(count: usize, active: Option<usize>) -> CenterPanelViewModel 
     CenterPanelViewModel {
         tabs,
         active_tab: active,
-        show_agent_session: false,
-        agent_status: String::new(),
-        agent_running: false,
-        thinking: String::new(),
         active_pdf_backed: false,
         note_skills: Vec::new(),
         tab_strip,
@@ -1096,31 +1013,17 @@ fn the_tab_close_button_is_a_compact_square_target_and_no_dirty_bullet_renders()
 }
 
 // ---------------------------------------------------------------------------
-// The viewer area and the agent-session band (the two branches the panel
-// routes between below the strip)
+// The viewer area (tabbed markdown below the strip)
 // ---------------------------------------------------------------------------
 //
-// `center_panel_rendered` picks one of three postures — the agent-session band,
-// the document viewer, or the empty-state prompt — and `viewer_area` picks one
-// of three bodies inside the viewer. Each is a branch on the view-model
-// (AGENTS §6), so each is proven by laying the branch out and looking for what
-// it must and must not paint.
+// `center_panel_rendered` always mounts the tab strip above `viewer_area`, and
+// `viewer_area` picks one of three bodies inside the viewer. Each is a branch
+// on the view-model (AGENTS §6), so each is proven by laying the branch out
+// and looking for what it must and must not paint.
 
 /// A viewer-area snapshot with `count` tabs, the first one active.
 fn viewer_vm(count: usize) -> CenterPanelViewModel {
     strip_with_tabs(count, if count == 0 { None } else { Some(0) })
-}
-
-/// A snapshot with the agent-session band switched on and `thinking` in the
-/// UI-048 buffer.
-fn agent_session_vm(thinking: &str) -> CenterPanelViewModel {
-    CenterPanelViewModel {
-        show_agent_session: true,
-        agent_status: "running".to_string(),
-        agent_running: true,
-        thinking: thinking.to_string(),
-        ..strip_with_tabs(1, Some(0))
-    }
 }
 
 /// Whether a container carrying `id` is mounted at all — the non-panicking
@@ -1206,89 +1109,7 @@ fn a_rendered_document_replaces_the_placeholder_in_the_viewer_area() {
     );
 }
 
-/// The agent-session band: header, status line and the UI-048 thinking block.
-#[test]
-fn the_agent_session_band_carries_its_header_status_and_thinking() {
-    let vm = agent_session_vm("weighing the options");
-    let mut ui = laid_out(VIEWER_VIEWPORT, agent_session_area(&vm));
-
-    assert!(
-        text_bounds(&mut ui, crate::ui::strings::AGENT_SESSION_HEADER).is_some(),
-        "the band must carry the agent-session header"
-    );
-    let status = format!(
-        "{}{}",
-        crate::ui::strings::AGENT_STATUS_PREFIX,
-        vm.agent_status
-    );
-    assert!(
-        text_bounds(&mut ui, &status).is_some(),
-        "the status line is the prefix plus the view-model's status, expected {status:?}"
-    );
-    assert!(
-        text_bounds(&mut ui, crate::ui::strings::AGENT_THINKING_PROCESS).is_some(),
-        "a non-empty thinking buffer must mount the disclosure heading"
-    );
-    assert!(
-        text_bounds(&mut ui, "weighing the options").is_some(),
-        "the buffered thinking text must be rendered, not just gated on"
-    );
-    assert!(
-        ui.find(crate::ui::strings::AGENT_SESSION_CLOSE_BUTTON)
-            .is_ok(),
-        "the band must offer its own close control"
-    );
-}
-
-/// The gate the other way: an empty buffer mounts no thinking block, but the
-/// rest of the band is untouched (AGENTS §6 — the tree does not collapse).
-#[test]
-fn the_thinking_block_is_not_mounted_while_the_buffer_is_empty() {
-    let vm = agent_session_vm("");
-    assert!(
-        !vm.show_thinking(),
-        "the fixture must actually exercise the closed side of the gate"
-    );
-
-    let mut ui = laid_out(VIEWER_VIEWPORT, agent_session_area(&vm));
-    assert!(
-        text_bounds(&mut ui, crate::ui::strings::AGENT_THINKING_PROCESS).is_none(),
-        "an empty thinking buffer must not mount the disclosure block"
-    );
-    assert!(
-        text_bounds(&mut ui, crate::ui::strings::AGENT_SESSION_HEADER).is_some(),
-        "closing the thinking block must not take the band with it"
-    );
-}
-
-/// The panel-level routing: while the agent session owns the pane, neither the
-/// tab strip nor the document viewer is mounted at all.
-#[test]
-fn the_agent_session_band_replaces_the_strip_and_the_viewer() {
-    let vm = agent_session_vm("planning");
-    let title = vm.tabs[0].title.clone();
-    let mut ui = laid_out(VIEWER_VIEWPORT, center_panel_rendered(&vm, None));
-
-    assert!(
-        text_bounds(&mut ui, crate::ui::strings::AGENT_SESSION_HEADER).is_some(),
-        "the agent band must be the pane's content"
-    );
-    assert!(
-        !has_container(&mut ui, TAB_STRIP_BAND_ID.into()),
-        "the tab strip must not be mounted behind the agent band"
-    );
-    assert!(
-        scrollable_bounds(&mut ui, DOCUMENT_VIEWER_SCROLLABLE_ID).is_none(),
-        "the document viewer must not be mounted behind the agent band"
-    );
-    assert!(
-        text_bounds(&mut ui, &title).is_none(),
-        "the open document must not be painted while the agent owns the pane"
-    );
-}
-
-/// The document posture, for contrast: strip and viewer are mounted together
-/// and no agent chrome leaks in.
+/// Strip and viewer are always mounted together and no agent chrome leaks in.
 #[test]
 fn the_document_posture_mounts_the_strip_and_the_viewer_together() {
     let vm = strip_with_tabs(2, Some(1));
@@ -1296,27 +1117,23 @@ fn the_document_posture_mounts_the_strip_and_the_viewer_together() {
 
     assert!(
         has_container(&mut ui, TAB_STRIP_BAND_ID.into()),
-        "the document posture must carry the tab strip"
+        "the center panel must carry the tab strip"
     );
     assert!(
         scrollable_bounds(&mut ui, DOCUMENT_VIEWER_SCROLLABLE_ID).is_some(),
-        "the document posture must carry the viewer scrollable"
+        "the center panel must carry the viewer scrollable"
     );
     assert!(
         text_bounds(&mut ui, crate::ui::strings::AGENT_SESSION_HEADER).is_none(),
-        "no agent chrome may appear while the agent session is hidden"
+        "no agent chrome may appear in the center panel"
     );
 }
 
-/// The three command constructors this module owns that no other test names.
+/// The two command constructors this module owns that no other test names.
 /// They are the whole contract between the panel's controls and the reducer's
 /// executor, so the mapping is pinned rather than assumed.
 #[test]
 fn the_panel_command_constructors_produce_the_intents_the_reducer_executes() {
-    assert_eq!(
-        clear_agent_session_command(),
-        crate::bus::events::user_command::UserCommand::ClearAgentSession
-    );
     assert_eq!(
         apply_tab_close_others_click(2),
         crate::bus::events::user_command::UserCommand::CloseOtherTabs(2)

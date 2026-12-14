@@ -25,7 +25,7 @@ fn spawn_mock_server(body: impl Into<String>) -> String {
 }
 
 fn ensure_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn spawn_sequential_mock_server(bodies: Vec<String>) -> String {

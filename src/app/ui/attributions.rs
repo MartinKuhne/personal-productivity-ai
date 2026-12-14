@@ -98,11 +98,6 @@ pub const DIRECT_DEPENDENCIES: &[Attribution] = &[
         github_url: "https://github.com/rust-lang/glob",
     },
     Attribution {
-        name: "grep-matcher",
-        authors: "Andrew Gallant",
-        github_url: "https://github.com/BurntSushi/ripgrep",
-    },
-    Attribution {
         name: "grep-regex",
         authors: "Andrew Gallant",
         github_url: "https://github.com/BurntSushi/ripgrep",
@@ -116,11 +111,6 @@ pub const DIRECT_DEPENDENCIES: &[Attribution] = &[
         name: "headless_chrome",
         authors: "Alistair Roche",
         github_url: "https://github.com/rust-headless-chrome/rust-headless-chrome",
-    },
-    Attribution {
-        name: "html-escape",
-        authors: "Magic Len",
-        github_url: "https://github.com/magiclen/html-escape",
     },
     Attribution {
         name: "iced",

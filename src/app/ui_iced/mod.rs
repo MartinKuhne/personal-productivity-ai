@@ -10,7 +10,7 @@
 //! - [`persisted`] — `PersistedUiState` save/load behind an injected
 //!   storage handler, plus scale composition and window-field mapping
 //!   ([RUST-024]),
-//! - [`layout`] — the three-band pane-grid geometry with pure
+//! - [`layout`] — the two-band / three-pane grid geometry with pure
 //!   `crate::ui::PanelLayout`-bound resize reductions (UI-001),
 //! - [`message`] — the top-level `Message` enum, one variant per logical
 //!   interaction channel, with `UserCommand` as the user-intent channel: each
@@ -98,11 +98,13 @@
 //! - [`update`] — the top-level reducer: the close/save flow, the pane-grid
 //!   reduction, the `Message::Command` publish-and-execute half and the
 //!   boot-report reductions.
-//! - [`view`] - the top-level view: the three-band layout with the real top
-//!   toolbar, the middle pane grid (left tree / center document-or-agent /
-//!   gated ToC) and the bottom command band, under the overlay host that
-//!   stacks the context menu, editor, dialogs, log viewer, debug window,
-//!   tools, About and batch windows in a fixed draw order.
+//! - [`view`] - the top-level view: the two-band layout with the real top
+//!   toolbar and the middle three-pane grid (left directory tree / center
+//!   tabbed markdown / right agent dialog, with no bottom command band and
+//!   the TOC preserved in [`panels::right`] + [`view::toc_body`] but
+//!   unmounted), under the overlay host that stacks the context menu,
+//!   editor, dialogs, log viewer, debug window, tools, About and batch
+//!   windows in a fixed draw order.
 //! - [`os_shell`] — the framework-free platform wrappers the reducer calls:
 //!   open-in-system-editor, reveal-in-file-explorer and open-URL, reached through
 //!   the injectable [`os_shell::OsShell`] seam held on [`app::AppState`] so a
@@ -116,7 +118,7 @@
 //! `ui_iced` does not `pub use` helpers out of other layers. Every
 //! framework-free helper the iced panes need is **owned** by the iced module
 //! that consumes it — see the `//!` note in [`layout`], [`panels::left`],
-//! [`panels::center`], [`panels::top`], [`panels::bottom`],
+//! [`panels::center`], [`panels::top`],
 //! [`panels::right`], [`table_width`], [`overlay`] and [`os_shell`].
 //!
 //! Imports that DO reach outside `ui_iced` point at the framework-free domain:
