@@ -188,6 +188,12 @@ pub fn apply_tools_button_click() -> UserCommand {
     UserCommand::OpenToolsDialog
 }
 
+/// Returns the command for clicking the "Options..." button ([UI-061e]).
+#[must_use]
+pub fn apply_options_button_click() -> UserCommand {
+    UserCommand::OpenOptionsDialog
+}
+
 /// Returns the command for clicking the "About FastMD..." button.
 #[must_use]
 pub fn apply_about_button_click() -> UserCommand {
@@ -650,6 +656,12 @@ pub fn build_menu_entries(view_model: &TopBarViewModel) -> Vec<MenuEntry> {
             label: strings::MENU_TOOLS.to_string(),
             section: MenuSection::Direct,
             kind: MenuEntryKind::Action(apply_tools_button_click()),
+            checked: false,
+        },
+        MenuEntry {
+            label: strings::MENU_OPTIONS.to_string(),
+            section: MenuSection::Direct,
+            kind: MenuEntryKind::Action(apply_options_button_click()),
             checked: false,
         },
     ];

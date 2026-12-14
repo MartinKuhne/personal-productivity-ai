@@ -53,7 +53,8 @@ use crate::ui_iced::token_lint_gate::{
 /// fixture module holding the `base_vm` view model that three agent sidecars
 /// defined identically. It declares no colour and no visual scalar, so neither
 /// bound moves with it.
-const PIN_APP_FILES_SCANNED: usize = 159;
+/// 161 after adding `ui/options.rs` and `ui_iced/options_dialog.rs`.
+const PIN_APP_FILES_SCANNED: usize = 161;
 /// Files treated as the app's colour-definition layer.
 const PIN_APP_RULE_A_FILES: usize = 1;
 /// Files under the app's visual scope, i.e. everything in `ui_iced/`.
@@ -65,7 +66,9 @@ const PIN_APP_RULE_A_FILES: usize = 1;
 /// violation. 47 after `ui_iced/agent/test_support.rs`, the `#[cfg(test)]`
 /// fixture module that holds the `base_vm` view model three agent sidecars
 /// defined identically — no colour, no visual scalar, no violation.
-const PIN_APP_RULE_B_FILES: usize = 47;
+/// 48 after `ui_iced/options_dialog.rs` landed in the visual scope with no
+/// violations.
+const PIN_APP_RULE_B_FILES: usize = 48;
 /// Colour constructors found inside `ui/theme.rs`.
 ///
 /// The anti-vacuity half of Rule A: without this, "zero colour literals
@@ -150,7 +153,9 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// seven visual-named token-bound constants moved upstream into `hoarfrost`
 /// (`TAB_PADDING_X`, `TAB_PADDING_Y`, `TAB_INDICATOR_HEIGHT`, `TAB_BORDER_WIDTH`,
 /// `TAB_CLOSE_GLYPH_SIZE`, `STRIP_PADDING`, `TAB_HEIGHT`).
-const PIN_APP_TOKEN_BOUND: usize = 90;
+/// 91 after `ui_iced/options_dialog.rs` added `OPTIONS_RAIL_WIDTH`
+/// (`LEFT_PANE_MIN_W + space::LG`), a pure token sum.
+const PIN_APP_TOKEN_BOUND: usize = 91;
 /// App visual scalars covered by the app's own geometry registry.
 const PIN_APP_SURFACE_BOUND: usize = 3;
 /// Exceptions the app currently takes.

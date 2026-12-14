@@ -428,6 +428,9 @@ fn overlay_element(layer: OverlayLayer, state: &AppState) -> iced::Element<'_, M
             state.overlay.tools.size_override(),
             state.overlay.tools.is_resizing(),
         ),
+        OverlayLayer::Options => {
+            crate::ui_iced::options_dialog::options_modal(&state.models.options, state.viewport)
+        }
         OverlayLayer::About => modal_centered(
             about_card(
                 &state.models.about,

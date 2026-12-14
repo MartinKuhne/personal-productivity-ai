@@ -250,3 +250,22 @@ fn test_ui_strings_use_phosphor_icons() {
         "AGENT_SESSION_HEADER should not use raw robot emoji"
     );
 }
+
+#[test]
+fn test_options_dialog_strings_and_formatters() {
+    assert_eq!(MENU_OPTIONS, "Options...");
+    assert_eq!(OPTIONS_DIALOG_TITLE, "Options");
+    assert_eq!(OPTIONS_SECTION_GENERAL, "General");
+    assert_eq!(OPTIONS_SECTION_MODELS, "Models");
+    assert_eq!(OPTIONS_SECTION_JMAP, "JMAP");
+    assert_eq!(OPTIONS_SECTION_CALDAV, "CalDAV");
+    assert_eq!(OPTIONS_SECTION_LIBRARIES, "Libraries");
+    assert_eq!(
+        format_options_remove_confirm("gpt-4o"),
+        "Remove \"gpt-4o\"?"
+    );
+    assert_eq!(
+        format_options_extra_use_cases(&["custom".to_string(), "audio".to_string()]),
+        "Preserved custom use cases: custom, audio"
+    );
+}

@@ -60,6 +60,7 @@ fn test_root_card_offers_the_ui_061_to_066_row_set() {
         [
             KEY_BATCH,
             KEY_TOOLS,
+            KEY_OPTIONS,
             KEY_WINDOWS,
             KEY_CHAT_MODELS,
             KEY_TABLE_WRAP,
@@ -72,8 +73,8 @@ fn test_root_card_offers_the_ui_061_to_066_row_set() {
             .iter()
             .filter(|row| matches!(row.kind(), RowKind::Action))
             .count(),
-        3,
-        "three dialog actions at the root"
+        4,
+        "four dialog actions at the root"
     );
     assert_eq!(
         menu.rows()

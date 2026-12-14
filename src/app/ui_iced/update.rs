@@ -89,9 +89,10 @@ use crate::ui_iced::menu_surface::{refusal_label, refusal_row, safe_menu_id};
 use crate::ui_iced::message::{
     AboutMessage, AgentDebugMessage, AgentMessage, BatchDialogMessage, BootMessage, BusSource,
     DialogMessage, EditorMessage, InboundMessage, LayoutMessage, LogsMessage, MenuMessage, Message,
-    MovableCard, MovableMessage, OverlayMessage, RenderMessage, SearchMessage, TabMessage,
-    ThemeMessage, ToolsDialogMessage, TreeMessage, WindowMessage,
+    MovableCard, MovableMessage, OptionsDialogMessage, OverlayMessage, RenderMessage,
+    SearchMessage, TabMessage, ThemeMessage, ToolsDialogMessage, TreeMessage, WindowMessage,
 };
+use crate::ui_iced::options_dialog::OptionsOutcome;
 use crate::ui_iced::panels::bottom::submit_commands;
 use crate::ui_iced::panels::left::ROW_TEXT_SIZE;
 use crate::ui_iced::persisted;
@@ -154,6 +155,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::About(message) => tasks.extend(reduce_about(state, message)),
         Message::Batch(message) => reduce_batch(state, message),
         Message::Tools(message) => reduce_tools(state, message),
+        Message::Options(message) => reduce_options(state, message),
         Message::AgentDebug(message) => tasks.extend(reduce_agent_debug(state, message)),
         Message::Inbound(message) => reduce_inbound(state, message),
         Message::Menu(message) => tasks.extend(reduce_menu(state, message)),
@@ -755,6 +757,12 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
         UserCommand::OpenAboutDialog => {
             publish_and_drain(state, UserCommand::OpenAboutDialog);
             state.overlay.about.open_about();
+            Vec::new()
+        }
+        UserCommand::OpenOptionsDialog => {
+            publish_and_drain(state, UserCommand::OpenOptionsDialog);
+            let config = state.app.config().clone();
+            state.overlay.options.open(&config);
             Vec::new()
         }
         UserCommand::CancelBatch => {
@@ -2476,6 +2484,20 @@ fn reduce_tools(state: &mut AppState, message: ToolsDialogMessage) {
         let mut storage =
             UiStateGeometryStorage::new(&mut state.app.persisted_ui_state, state.storage.as_ref());
         storage.save(&key, MovableGeometry::new(Point::ORIGIN, size));
+    }
+}
+
+/// Options dialog reductions: draft editing, list CRUD, and Save/Close.
+fn reduce_options(state: &mut AppState, message: OptionsDialogMessage) {
+    match state.overlay.options.apply(message) {
+        OptionsOutcome::Updated => {}
+        OptionsOutcome::Close => {
+            state.overlay.options.close();
+        }
+        OptionsOutcome::Save(update) => {
+            publish_and_drain(state, UserCommand::SaveOptions(update));
+            state.overlay.options.close();
+        }
     }
 }
 

@@ -73,7 +73,8 @@ use crate::ui_iced::message::{MenuMessage, Message};
 use crate::ui_iced::panels::top::{
     BAR_HEIGHT_POINTS, MENU_ANCHOR_RIGHT_MARGIN, TopBarViewModel, apply_about_button_click,
     apply_agent_debug_toggle, apply_background_logs_toggle, apply_batch_button_click,
-    apply_table_width_strategy_change, apply_tools_button_click, strategy_menu_order,
+    apply_options_button_click, apply_table_width_strategy_change, apply_tools_button_click,
+    strategy_menu_order,
 };
 
 /// Root [`MenuId`] of the hamburger tree.
@@ -100,6 +101,8 @@ pub const STRATEGY_KEY_PREFIX: &str = "strategy:";
 pub const KEY_BATCH: &str = "batch";
 /// Row key: open the tools and integrations dialog.
 pub const KEY_TOOLS: &str = "tools";
+/// Row key: open the application options dialog ([UI-061e]).
+pub const KEY_OPTIONS: &str = "options";
 /// Row key: the "Windows..." submenu parent.
 pub const KEY_WINDOWS: &str = "windows";
 /// Row key: the "Chat models" submenu parent.
@@ -136,6 +139,7 @@ pub fn hamburger_menu(view_model: &TopBarViewModel) -> Menu {
         vec![
             Row::action(KEY_BATCH, strings::MENU_BATCH),
             Row::action(KEY_TOOLS, strings::MENU_TOOLS),
+            Row::action(KEY_OPTIONS, strings::MENU_OPTIONS),
             Row::submenu(KEY_WINDOWS, strings::MENU_WINDOWS, windows_menu()),
             Row::submenu(
                 KEY_CHAT_MODELS,
@@ -285,6 +289,7 @@ pub fn command_for_activation(key: &str, effect: &ActivationEffect) -> Option<Us
     match key {
         KEY_BATCH => Some(apply_batch_button_click()),
         KEY_TOOLS => Some(apply_tools_button_click()),
+        KEY_OPTIONS => Some(apply_options_button_click()),
         KEY_ABOUT => Some(apply_about_button_click()),
         KEY_BACKGROUND_OPERATIONS => toggled(effect).map(apply_background_logs_toggle),
         KEY_AGENT_DEBUG => toggled(effect).map(apply_agent_debug_toggle),
