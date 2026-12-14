@@ -352,3 +352,50 @@ fn follow_scroll_tasks_leave_a_list_always_scrolled_away_or_unpreferred() {
          back up — none of them may be snapped"
     );
 }
+
+#[test]
+fn inbound_llm_auth_completed_updates_dialogs_and_rebuilds_top_view_model() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+    use crate::bus::events::typed::LlmAuthEvent;
+    use crate::config::{LlmBackendKind, LlmConfig};
+
+    let (mut state, _storage) = fresh_state();
+    state.app.orchestrator.config.models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            ..Default::default()
+        },
+    );
+    state
+        .app
+        .orchestrator
+        .dialogs
+        .set_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY);
+
+    let success = BackgroundEvent::LlmAuth(LlmAuthEvent::Completed {
+        provider: OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        error: None,
+    });
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Background(Arc::new(success))),
+    );
+
+    assert!(state.models.top.chatgpt_oauth_configured);
+    assert!(state.models.top.chatgpt_signed_in);
+    assert!(!state.models.top.chatgpt_signing_in);
+
+    let failure = BackgroundEvent::LlmAuth(LlmAuthEvent::Completed {
+        provider: OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        error: Some("access denied".to_string()),
+    });
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Background(Arc::new(failure))),
+    );
+
+    assert!(!state.models.top.chatgpt_signed_in);
+    assert!(!state.models.top.chatgpt_signing_in);
+}

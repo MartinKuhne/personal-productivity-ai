@@ -62,6 +62,15 @@ pub struct Dialogs {
     /// background thread running `McpClients::authenticate` is
     /// alive. Removed when the thread sends `McpAuthEvent::Completed`.
     pub oauth_status: HashMap<String, OAuthFlowStatus>,
+
+    // LLM subscription OAuth state
+    /// Per-provider LLM OAuth flow status. Present (`InProgress`) while the
+    /// background thread running interactive sign-in is alive. Removed when
+    /// `LlmAuthEvent::Completed` arrives.
+    pub llm_oauth_status: HashMap<String, OAuthFlowStatus>,
+    /// Per-provider cached signed-in flag refreshed on startup, config
+    /// arrival, sign-in completion, and sign-out.
+    pub llm_signed_in: HashMap<String, bool>,
 }
 
 impl Dialogs {
@@ -93,6 +102,8 @@ impl Dialogs {
             about_dialog_open: false,
 
             oauth_status: HashMap::new(),
+            llm_oauth_status: HashMap::new(),
+            llm_signed_in: HashMap::new(),
         }
     }
 
@@ -116,6 +127,39 @@ impl Dialogs {
             self.oauth_status.get(server),
             Some(OAuthFlowStatus::InProgress)
         )
+    }
+
+    /// Mark the LLM OAuth flow for `provider` as in-progress. Called just
+    /// before the background sign-in thread is spawned.
+    pub fn set_llm_oauth_in_progress(&mut self, provider: &str) {
+        self.llm_oauth_status
+            .insert(provider.to_owned(), OAuthFlowStatus::InProgress);
+    }
+
+    /// Clear the in-progress flag for `provider`. Called when the background
+    /// thread emits `LlmAuthEvent::Completed`.
+    pub fn set_llm_oauth_idle(&mut self, provider: &str) {
+        self.llm_oauth_status.remove(provider);
+    }
+
+    /// Returns `true` while the LLM OAuth sign-in thread for `provider` is
+    /// still running.
+    pub fn is_llm_oauth_in_progress(&self, provider: &str) -> bool {
+        matches!(
+            self.llm_oauth_status.get(provider),
+            Some(OAuthFlowStatus::InProgress)
+        )
+    }
+
+    /// Record whether `provider` currently has a stored LLM OAuth session.
+    pub fn set_llm_signed_in(&mut self, provider: &str, signed_in: bool) {
+        self.llm_signed_in.insert(provider.to_owned(), signed_in);
+    }
+
+    /// Returns `true` when `provider` is known to have a stored LLM OAuth
+    /// session.
+    pub fn is_llm_signed_in(&self, provider: &str) -> bool {
+        self.llm_signed_in.get(provider).copied().unwrap_or(false)
     }
 }
 

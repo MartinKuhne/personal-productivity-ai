@@ -190,6 +190,24 @@ fn test_hamburger_menu_strings() {
     assert_eq!(MENU_AGENT_DEBUG, "Agent debug");
     assert_eq!(MENU_CHAT_MODELS, "Chat models");
     assert_eq!(NO_CHAT_MODELS_CONFIGURED, "No models configured");
+    assert_eq!(MENU_SIGN_IN_CHATGPT, "Sign in with ChatGPT...");
+    assert_eq!(MENU_SIGNING_IN_CHATGPT, "Signing in with ChatGPT...");
+    assert_eq!(MENU_SIGN_OUT_CHATGPT, "Sign out of ChatGPT");
+    assert_eq!(
+        LLM_OAUTH_SIGN_IN_STARTED,
+        "ChatGPT sign-in started; complete authorization in your browser."
+    );
+    assert_eq!(LLM_OAUTH_SIGN_IN_COMPLETED, "Signed in to ChatGPT.");
+    assert_eq!(
+        format_llm_oauth_sign_in_failed("timed out"),
+        "ChatGPT sign-in failed: timed out"
+    );
+    assert_eq!(LLM_OAUTH_SIGNED_OUT, "Signed out of ChatGPT.");
+    assert_eq!(
+        format_llm_oauth_sign_out_failed("io error"),
+        "ChatGPT sign-out failed: io error"
+    );
+    assert!(!LLM_OAUTH_NO_CONFIG_DIR.is_empty());
     assert_eq!(CHAT_MODEL_SELECTION_EVENT, "chat_model_selection");
     assert_eq!(format_menu_submenu_label(MENU_WINDOWS), "Windows... >");
     assert_eq!(

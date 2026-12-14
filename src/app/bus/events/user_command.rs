@@ -10,7 +10,7 @@
 //! | Bottom panel (B) | `RunAgent`, `ShowModels`, `ShowDeprecatedModelMessage`, `CancelAgent` |
 //! | Tabs (C) | `CloseTab`, `CloseOtherTabs`, `CloseAllTabs` |
 //! | TOC (D) | `ScrollToHeader` |
-//! | Toolbar + hamburger (A) | `OpenBatchDialog`, `OpenToolsDialog`, `OpenAboutDialog`, `ToggleBackgroundLogs`, `ToggleAgentDebugWindow`, `SelectChatModel`, `ChangeTableWidthStrategy`, `SelectTagFilter` |
+//! | Toolbar + hamburger (A) | `OpenBatchDialog`, `OpenToolsDialog`, `OpenAboutDialog`, `ToggleBackgroundLogs`, `ToggleAgentDebugWindow`, `SelectChatModel`, `ChangeTableWidthStrategy`, `SelectTagFilter`, `StartLlmOAuth`, `SignOutLlmOAuth` |
 //! | Tools dialog (F) | `SetToolGroupEnabled`, `ClearToolGroupError`, `StartMcpAuth`, `ForgetMcpAuth` |
 //! | File tree (E) | `SelectFile`, `SelectDirectory`, `OpenInEditor`, `ShowInExplorer`, `CopyPath`, `SaveAsPdf`, `Rename`, `Move`, `Delete`, `CreateDirectory`, `CreateDocument`, `RunSkillPrompt`, `MergePrompt` |
 //! | Dialog confirmations (F) | `ConfirmMove`, `ConfirmCreateDirectory`, `ConfirmCreateDocument`, `ConfirmRename`, `StartBatch`, `CancelBatch` |
@@ -76,6 +76,11 @@ pub enum UserCommand {
     ChangeTableWidthStrategy(DeficitStrategy),
     /// Set the tag filter (`None` clears it).
     SelectTagFilter(Option<String>),
+    /// Start the OAuth sign-in flow for an LLM provider key
+    /// (e.g. `OPENAI_CHATGPT_PROVIDER_KEY`).
+    StartLlmOAuth(String),
+    /// Clear stored OAuth credentials for an LLM provider key.
+    SignOutLlmOAuth(String),
 
     // ── Tools dialog — per-group controls (surface F) ──────────────────
     /// Enable or disable a tool group (internal family or MCP server).

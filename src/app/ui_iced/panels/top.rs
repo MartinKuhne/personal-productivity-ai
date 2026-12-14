@@ -692,6 +692,38 @@ pub fn build_menu_entries(view_model: &TopBarViewModel) -> Vec<MenuEntry> {
             });
         }
     }
+    if view_model.chatgpt_oauth_configured
+        || view_model.chatgpt_signed_in
+        || view_model.chatgpt_signing_in
+    {
+        let auth_entry = if view_model.chatgpt_signing_in {
+            MenuEntry {
+                label: strings::MENU_SIGNING_IN_CHATGPT.to_string(),
+                section: MenuSection::ChatModels,
+                kind: MenuEntryKind::Placeholder,
+                checked: false,
+            }
+        } else if view_model.chatgpt_signed_in {
+            MenuEntry {
+                label: strings::MENU_SIGN_OUT_CHATGPT.to_string(),
+                section: MenuSection::ChatModels,
+                kind: MenuEntryKind::Action(UserCommand::SignOutLlmOAuth(
+                    crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+                )),
+                checked: false,
+            }
+        } else {
+            MenuEntry {
+                label: strings::MENU_SIGN_IN_CHATGPT.to_string(),
+                section: MenuSection::ChatModels,
+                kind: MenuEntryKind::Action(UserCommand::StartLlmOAuth(
+                    crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+                )),
+                checked: false,
+            }
+        };
+        entries.push(auth_entry);
+    }
 
     // Table wrap algorithm submenu (UI-066).
     entries.push(submenu_entry(MenuSection::TableWrap));
@@ -768,6 +800,12 @@ pub struct TopBarViewModel {
     pub show_background_logs: bool,
     /// Whether the Agent Debug window is currently shown.
     pub show_agent_debug: bool,
+    /// Whether at least one configured model uses the ChatGPT OAuth backend.
+    pub chatgpt_oauth_configured: bool,
+    /// Whether a ChatGPT OAuth session is currently signed in.
+    pub chatgpt_signed_in: bool,
+    /// Whether a ChatGPT OAuth sign-in flow is currently in progress.
+    pub chatgpt_signing_in: bool,
 }
 
 impl TopBarViewModel {
@@ -811,6 +849,20 @@ impl TopBarViewModel {
         }
         chat_models.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let chatgpt_oauth_configured = app
+            .config()
+            .models
+            .values()
+            .any(|cfg| cfg.backend == crate::config::LlmBackendKind::ChatGptOAuth);
+        let chatgpt_signed_in = app
+            .orchestrator
+            .dialogs
+            .is_llm_signed_in(crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY);
+        let chatgpt_signing_in = app
+            .orchestrator
+            .dialogs
+            .is_llm_oauth_in_progress(crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY);
+
         Self {
             indexing_finished: app.workspace().indexing_finished,
             file_count: app.workspace().all_files.len(),
@@ -826,6 +878,9 @@ impl TopBarViewModel {
                 .unwrap()
                 .show_background_logs,
             show_agent_debug: app.orchestrator.agent_panel_state.show_debug_window,
+            chatgpt_oauth_configured,
+            chatgpt_signed_in,
+            chatgpt_signing_in,
         }
     }
 
