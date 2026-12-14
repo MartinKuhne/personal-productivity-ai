@@ -21,16 +21,17 @@
 //! scopes, while keeping the same redirect URI / client_id.
 //! Unit tests live in the sibling `flow_tests.rs` sidecar.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use super::client::OAuthClient;
+pub use super::client::PreRegisteredClient;
 use super::discovery::{
     DISCOVERY_TIMEOUT, discover_authorization_server_metadata, discover_resource_metadata,
 };
 use super::pkce::{
     AuthorizationUrlInputs, PkcePair, State, build_authorization_url, percent_encode,
 };
+pub use super::redirect::BrowserOverride;
 use super::redirect::{LoopbackServer, open_browser, start};
 use super::store::{StoredToken, TokenStore};
 use super::types::{
@@ -79,12 +80,6 @@ pub struct OAuthFlowInputs {
     pub browser_override: Option<BrowserOverride>,
 }
 
-/// Test-seam closure for the OAuth browser step. See
-/// [`OAuthFlowInputs::browser_override`]. `Send + Sync` so the
-/// flow can hold it in the same struct as the loopback server
-/// without lifetime gymnastics.
-pub type BrowserOverride = Arc<dyn Fn(&str) -> Result<(), OAuthError> + Send + Sync>;
-
 // Manual `Debug` impl: the derived form would try to format
 // `Arc<dyn Fn>`, which isn't `Debug`. In practice the
 // `browser_override` is a test-only field; we print its
@@ -118,15 +113,6 @@ impl Clone for OAuthFlowInputs {
             browser_override: self.browser_override.clone(),
         }
     }
-}
-
-/// Pre-registered OAuth client. Comes from the MCP server's
-/// `headers: { Authorization: "Bearer <client_id>:<client_secret>" }`
-/// convention, or from out-of-band setup.
-#[derive(Debug, Clone)]
-pub struct PreRegisteredClient {
-    pub client_id: String,
-    pub client_secret: Option<String>,
 }
 
 /// Output of one OAuth flow run. Includes the freshly minted token

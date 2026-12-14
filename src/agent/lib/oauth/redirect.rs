@@ -1,5 +1,5 @@
-//! Loopback HTTP callback server for the OAuth 2.1 authorization
-//! code flow (RFC 8252 §7.3).
+//! Loopback HTTP callback server for OAuth 2.1 authorization code flows
+//! (RFC 8252 §7.3).
 //!
 //! For a desktop/native app, the standard "open browser to auth URL,
 //! receive redirect" pattern uses a local HTTP server bound to
@@ -14,13 +14,10 @@
 //! not accessible from other network adapters". We follow that
 //! strictly.
 //!
-//! Spec: MCP §4.9: "Use only `localhost` or HTTPS redirect URIs".
-//! Loopback HTTP to 127.0.0.1 is allowed by §4.9 explicitly.
-//!
 //! The server is single-shot: it serves one request, returns a
 //! "you can close this window now" HTML page, and shuts itself
 //! down. Anything other than the configured callback path gets a
-//! 404 so the browser prefetches (`/`, `/favicon.ico`) do not
+//! 404 so browser prefetches (`/`, `/favicon.ico`) do not
 //! consume the one-shot; the server keeps listening until the
 //! callback arrives or the timeout elapses. Every reply is framed
 //! with the `Content-Length` of the HTML document it actually
@@ -36,6 +33,13 @@ use std::time::Duration;
 
 use super::types::OAuthError;
 use url::Url;
+
+/// Test-seam closure for the OAuth browser launch step.
+///
+/// Production code invokes [`open_browser`] to open the system browser; tests
+/// can inject a [`BrowserOverride`] closure that performs an HTTP redirect
+/// sequence against a mock authorization server without launching a GUI browser.
+pub type BrowserOverride = Arc<dyn Fn(&str) -> Result<(), OAuthError> + Send + Sync>;
 
 /// Default path on the loopback server. RFC 8252 §7.3 says any path
 /// is fine; the client picks one and the redirect URI uses the same.
@@ -441,6 +445,7 @@ fn handle_connection(
     }))
 }
 
+/// Parse an `application/x-www-form-urlencoded` query string into a key-value map.
 pub(crate) fn parse_query(q: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
     for pair in q.split('&') {

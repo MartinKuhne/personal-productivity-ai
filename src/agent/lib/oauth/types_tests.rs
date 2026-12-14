@@ -621,6 +621,10 @@ fn oauth_error_display_covers_every_variant() {
             "OAuth refresh failed: revoked",
         ),
         (
+            OAuthError::NotSignedIn,
+            crate::strings::ERR_OAUTH_NOT_SIGNED_IN,
+        ),
+        (
             OAuthError::Internal("boom".to_owned()),
             "OAuth internal error: boom",
         ),

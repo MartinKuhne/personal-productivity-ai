@@ -1,46 +1,41 @@
-//! Secure token store for OAuth 2.1 access / refresh tokens.
+//! Secure token store for OAuth 2.1 access / refresh tokens and small
+//! provider metadata entries.
 //!
 //! Tokens are kept in two layers:
 //!
-//! 1. **In-memory cache**, keyed by the canonical MCP server URL.
-//!    Thread-safe via a single `Mutex<HashMap>`. The hot path
-//!    (`get`) only touches this layer.
-//! 2. **Disk persistence** as a JSON file in the user's app data
-//!    directory. The file is written with the most restrictive
-//!    permissions the OS supports (0600 on POSIX; ACL on Windows)
-//!    and the tokens live in a single object keyed by MCP server
-//!    URL. We do not encrypt at rest today — a follow-up could
-//!    wrap the file with `keyring` or `age`. The MCP spec §4.9
-//!    says tokens MUST be stored securely; file-level permissions
-//!    are a reasonable baseline for a desktop app.
+//! 1. **In-memory cache**, keyed by a canonical resource URI or provider key.
+//!    Thread-safe via a single `Mutex<Inner>`. The hot path (`get`) only
+//!    touches this layer.
+//! 2. **Disk persistence** as a JSON file in a caller-injected directory
+//!    (`RUST-024`, `RUST-006`). The file is written atomically via a sibling
+//!    temp file and with restrictive OS permissions (`0600` on POSIX;
+//!    best-effort ACL on Windows).
 //!
-//! Tokens carry their own expiry (RFC 6749 §5.1 `expires_in`).
-//! The store applies a small skew window (default 30s) so we
-//! refresh before the server actually rejects the token. Tokens
-//! with no expiry are treated as long-lived (we never proactively
-//! refresh them; we only refresh after a 401 from the resource
-//! server).
-//!
-//! Refresh tokens are kept alongside the access token and used
-//! by the OAuth flow driver when the access token is expired or
-//! when the resource server returns 401 / 403.
+//! Tokens carry their own expiry (RFC 6749 §5.1 `expires_in`). The store
+//! applies a small skew window (default 30s) so callers can refresh
+//! proactively before the server rejects the token. Tokens with no expiry
+//! are treated as long-lived and are only refreshed after a 401.
 //! Unit tests live in the sibling `store_tests.rs` sidecar.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use super::types::{OAuthError, TokenResponse};
 
+/// Placeholder used when redacting token values in [`fmt::Debug`] output (`[NFR-009]`).
+const REDACTED: &str = "[REDACTED]";
+
 /// How long before the advertised expiry we treat the token as
 /// already expired. Lets us refresh proactively without racing the
 /// resource server's clock.
 pub const DEFAULT_EXPIRY_SKEW: Duration = Duration::from_secs(30);
 
-/// File name we use for the on-disk token store, written under
-/// the user data dir supplied at [`TokenStore::open`].
+/// Default file name used for the on-disk MCP token store, written under
+/// the directory supplied to [`TokenStore::open`].
 pub const TOKEN_STORE_FILE_NAME: &str = "mcp-oauth-tokens.json";
 
 /// Schema version of the on-disk file. Bumped if we ever change
@@ -49,7 +44,7 @@ pub const TOKEN_STORE_FILE_NAME: &str = "mcp-oauth-tokens.json";
 pub const STORE_SCHEMA_VERSION: u32 = 1;
 
 /// One persisted token entry.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredToken {
     /// The access token.
     pub access_token: String,
@@ -77,6 +72,23 @@ pub struct StoredToken {
     /// `(AS, client, resource)` triple the refresh must use.
     #[serde(default)]
     pub issuer: Option<String>,
+}
+
+impl fmt::Debug for StoredToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredToken")
+            .field("access_token", &REDACTED)
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| REDACTED),
+            )
+            .field("scope", &self.scope)
+            .field("client_id", &self.client_id)
+            .field("issuer", &self.issuer)
+            .finish()
+    }
 }
 
 impl StoredToken {
@@ -107,7 +119,7 @@ impl StoredToken {
 
     /// `true` if this token is past its expiry (with the supplied
     /// skew applied). Tokens with no expiry are never considered
-    /// expired by this method — we still respond to 401/403 from
+    /// expired by this method — callers still respond to 401/403 from
     /// the resource server.
     pub fn is_expired(&self, now: std::time::SystemTime, skew: Duration) -> bool {
         match self.expires_at {
@@ -125,34 +137,55 @@ impl StoredToken {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OnDiskStore {
     schema_version: u32,
-    /// Keyed by the canonical MCP server resource URI.
+    /// Keyed by the canonical resource URI or provider key.
     tokens: HashMap<String, StoredToken>,
+    /// Optional non-secret string metadata persisted alongside tokens
+    /// (for example a stable `ext_agent_host_id` URN).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    metadata: HashMap<String, String>,
 }
 
-/// Thread-safe in-memory + on-disk token store. Cheap to clone via
-/// the inner `Arc` once we move to a `tokio::sync::RwLock` later;
-/// for now we use a single `Mutex` because the hot path is rare
-/// and contention is bounded by the rate of MCP tool calls.
+/// Thread-safe in-memory + on-disk token store.
 pub struct TokenStore {
     inner: Mutex<Inner>,
     path: Option<PathBuf>,
     skew: Duration,
 }
 
+impl fmt::Debug for TokenStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let token_count = self.inner.lock().map(|i| i.tokens.len()).unwrap_or(0);
+        f.debug_struct("TokenStore")
+            .field("path", &self.path)
+            .field("skew", &self.skew)
+            .field("token_count", &token_count)
+            .finish()
+    }
+}
+
 struct Inner {
     tokens: HashMap<String, StoredToken>,
+    metadata: HashMap<String, String>,
     dirty: bool,
 }
 
 impl TokenStore {
-    /// Open (or create) a token store rooted at `dir`. The
-    /// returned store is in-memory only; tokens are persisted
-    /// lazily on the next `put` call.
+    /// Open (or create) a token store rooted at `dir` using the default
+    /// [`TOKEN_STORE_FILE_NAME`]. Tokens are persisted lazily on [`Self::flush`]
+    /// or drop.
     pub fn open(dir: &Path) -> Result<Self, OAuthError> {
-        let path = dir.join(TOKEN_STORE_FILE_NAME);
-        let tokens = if path.exists() {
+        Self::open_named(dir, TOKEN_STORE_FILE_NAME)
+    }
+
+    /// Open (or create) a token store stored at `dir.join(file_name)`.
+    ///
+    /// If the existing file is unreadable or corrupt, the store degrades to
+    /// empty (logging a warning) so application startup is never blocked.
+    pub fn open_named(dir: &Path, file_name: &str) -> Result<Self, OAuthError> {
+        let path = dir.join(file_name);
+        let (tokens, metadata) = if path.exists() {
             match Self::read_disk(&path) {
-                Ok(s) => s,
+                Ok(parsed) => (parsed.tokens, parsed.metadata),
                 Err(e) => {
                     // Treat an unreadable store as "no tokens"; the
                     // user would rather log in again than see the
@@ -160,17 +193,18 @@ impl TokenStore {
                     tracing::warn!(
                         path = %path.display(),
                         error = %e,
-                        "could not read MCP token store; starting empty"
+                        "could not read OAuth token store; starting empty"
                     );
-                    HashMap::new()
+                    (HashMap::new(), HashMap::new())
                 }
             }
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new())
         };
         Ok(Self {
             inner: Mutex::new(Inner {
                 tokens,
+                metadata,
                 dirty: false,
             }),
             path: Some(path),
@@ -185,6 +219,7 @@ impl TokenStore {
         Self {
             inner: Mutex::new(Inner {
                 tokens: HashMap::new(),
+                metadata: HashMap::new(),
                 dirty: false,
             }),
             path: None,
@@ -193,14 +228,18 @@ impl TokenStore {
     }
 
     /// Set the expiry skew used by [`StoredToken::is_expired`]. Default
-    /// is [`DEFAULT_EXPIRY_SKEW`]. Tests can shorten it.
+    /// is [`DEFAULT_EXPIRY_SKEW`]. Tests can shorten or lengthen it.
     pub fn set_skew(&mut self, skew: Duration) {
         self.skew = skew;
     }
 
-    /// Look up the token for a given MCP server resource URL.
-    /// Returns `None` if there is no token; callers should
-    /// initiate the OAuth flow on `None`.
+    /// Return the expiry skew currently configured on this store.
+    pub fn skew(&self) -> Duration {
+        self.skew
+    }
+
+    /// Look up the token for a given resource URL or provider key.
+    /// Returns `None` if there is no token.
     pub fn get(&self, resource: &str) -> Option<StoredToken> {
         self.inner.lock().ok()?.tokens.get(resource).cloned()
     }
@@ -215,7 +254,7 @@ impl TokenStore {
         }
     }
 
-    /// Store a token for the given MCP server resource URL. Marks
+    /// Store a token for the given resource URL or provider key. Marks
     /// the store dirty; the next call to [`Self::flush`] (or
     /// drop) writes to disk.
     pub fn put(&self, resource: &str, token: StoredToken) {
@@ -225,15 +264,22 @@ impl TokenStore {
         }
     }
 
-    /// Remove the token for the given resource URL. The next
-    /// MCP call against that resource will re-trigger the OAuth
-    /// flow.
+    /// Remove the token for the given key in memory. Marks the store dirty if
+    /// an entry was present.
     pub fn invalidate(&self, resource: &str) {
         if let Ok(mut inner) = self.inner.lock()
             && inner.tokens.remove(resource).is_some()
         {
             inner.dirty = true;
         }
+    }
+
+    /// Remove the token for `key` and persist the change immediately to disk.
+    ///
+    /// Idempotent: removing a missing key succeeds without rewriting disk.
+    pub fn remove(&self, key: &str) -> Result<(), OAuthError> {
+        self.invalidate(key);
+        self.flush()
     }
 
     /// Forget every token. Used when the user signs out or the
@@ -245,6 +291,45 @@ impl TokenStore {
             inner.tokens.clear();
             inner.dirty = true;
         }
+    }
+
+    /// Read a persisted non-secret metadata value by key.
+    pub fn get_metadata(&self, key: &str) -> Option<String> {
+        self.inner.lock().ok()?.metadata.get(key).cloned()
+    }
+
+    /// Set a non-secret metadata value in memory and mark the store dirty.
+    pub fn set_metadata(&self, key: &str, value: String) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.metadata.insert(key.to_owned(), value);
+            inner.dirty = true;
+        }
+    }
+
+    /// Return an existing metadata value for `key`, or compute, store, and
+    /// persist a new one via `make_value`.
+    pub fn get_or_create_metadata<F>(&self, key: &str, make_value: F) -> Result<String, OAuthError>
+    where
+        F: FnOnce() -> String,
+    {
+        let (value, created) = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| OAuthError::Internal("token store lock poisoned".to_owned()))?;
+            if let Some(existing) = inner.metadata.get(key) {
+                (existing.clone(), false)
+            } else {
+                let generated = make_value();
+                inner.metadata.insert(key.to_owned(), generated.clone());
+                inner.dirty = true;
+                (generated, true)
+            }
+        };
+        if created {
+            self.flush()?;
+        }
+        Ok(value)
     }
 
     /// Write the current state to disk if anything has changed.
@@ -265,6 +350,7 @@ impl TokenStore {
             OnDiskStore {
                 schema_version: STORE_SCHEMA_VERSION,
                 tokens: inner.tokens.clone(),
+                metadata: inner.metadata.clone(),
             }
         };
         write_disk(&path, &snapshot)?;
@@ -274,7 +360,7 @@ impl TokenStore {
         Ok(())
     }
 
-    fn read_disk(path: &Path) -> Result<HashMap<String, StoredToken>, OAuthError> {
+    fn read_disk(path: &Path) -> Result<OnDiskStore, OAuthError> {
         let body = std::fs::read_to_string(path)
             .map_err(|e| OAuthError::Transport(format!("read token store: {e}")))?;
         let parsed: OnDiskStore = serde_json::from_str(&body)
@@ -285,7 +371,7 @@ impl TokenStore {
                 parsed.schema_version, STORE_SCHEMA_VERSION
             )));
         }
-        Ok(parsed.tokens)
+        Ok(parsed)
     }
 }
 
@@ -294,7 +380,7 @@ impl Drop for TokenStore {
         if let Err(e) = self.flush() {
             tracing::warn!(
                 error = %e,
-                "failed to flush MCP token store on drop"
+                "failed to flush OAuth token store on drop"
             );
         }
     }
@@ -319,11 +405,8 @@ fn write_disk(path: &Path, store: &OnDiskStore) -> Result<(), OAuthError> {
     Ok(())
 }
 
-/// Set restrictive file permissions. POSIX: `0600`. Windows: ACL
-/// is harder; we do the best we can by removing inheritance and
-/// granting the current user full control. If the platform-specific
-/// call fails we keep the file but log a warning; the JSON file
-/// is on the user's local machine either way.
+/// Set restrictive file permissions. POSIX: `0600`. Windows: best-effort
+/// ACL tightening via `icacls`.
 fn set_owner_only_permissions(path: &Path) -> Result<(), OAuthError> {
     #[cfg(unix)]
     {
