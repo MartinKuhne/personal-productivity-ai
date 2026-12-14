@@ -33,6 +33,7 @@
 use crate::bus::events::user_command::UserCommand;
 use crate::markdown::ToCEntry;
 use crate::markdown::parse_markdown_to_events;
+use crate::markdown::table_width::DeficitStrategy;
 use crate::ui::theme::Palette;
 use crate::ui_iced::about::about_card;
 use crate::ui_iced::agent::agent_panel;
@@ -40,6 +41,7 @@ use crate::ui_iced::app::{AppState, OverlayLayer, TooltipId};
 use crate::ui_iced::batch_dialog::{BatchDialogViewModel, batch_modal};
 use crate::ui_iced::dialogs::dialog_card;
 use crate::ui_iced::editor::editor_modal;
+use crate::ui_iced::find_dialog::FindDialogViewModel;
 use crate::ui_iced::layout;
 use crate::ui_iced::message::{LayoutMessage, Message, MovableCard};
 use crate::ui_iced::overlay::modal_centered;
@@ -60,6 +62,7 @@ use hoarfrost::widget::button_widget::Button;
 use iced::Length;
 use iced::Size;
 use iced::widget::{column, container, mouse_area, scrollable, stack, text};
+use std::path::PathBuf;
 
 /// Vertical gap between the layout bands, in logical pixels.
 const BAND_SPACING_PIXELS: f32 = 8.0;
@@ -135,13 +138,29 @@ fn center_body(state: &AppState) -> iced::Element<'_, Message> {
     center_panel_rendered(&state.models.center, document)
 }
 
+/// Builds a [`RenderContext`] from explicit document-rendering inputs, wiring
+/// the active table-wrap strategy, the real Fira Sans glyph measurer, and any
+/// active in-document find highlight state.
+pub(crate) fn build_document_render_context<'a>(
+    strategy: DeficitStrategy,
+    loaded_path: Option<PathBuf>,
+    find: &'a FindDialogViewModel,
+) -> RenderContext<'a> {
+    let mut ctx = RenderContext::new(strategy, loaded_path)
+        .with_measurer(IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD));
+    if let Some(term) = find.active_search_term() {
+        ctx = ctx.with_search(term).with_active_match(find.match_index);
+    }
+    ctx
+}
+
 /// Builds the [`RenderContext`] for the live document view, wiring the active
-/// table-wrap strategy and the real Fira Sans glyph measurer.
-pub(crate) fn document_render_context(state: &AppState) -> RenderContext<'static> {
+/// table-wrap strategy, the real Fira Sans glyph measurer, and any active
+/// in-document find highlight state.
+pub(crate) fn document_render_context(state: &AppState) -> RenderContext<'_> {
     let tabs = &state.app.orchestrator.tabs;
     let strategy = state.app.orchestrator.config.deficit_strategy();
-    RenderContext::new(strategy, tabs.loaded_path.clone())
-        .with_measurer(IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD))
+    build_document_render_context(strategy, tabs.loaded_path.clone(), &state.models.find)
 }
 
 /// The active document rendered through the markdown path
@@ -152,14 +171,13 @@ pub(crate) fn document_render_context(state: &AppState) -> RenderContext<'static
 fn document_body(state: &AppState) -> iced::Element<'static, Message> {
     let tabs = &state.app.orchestrator.tabs;
     let width = document_width(state);
-    let strategy = state.app.orchestrator.config.deficit_strategy();
     let ctx = document_render_context(state);
     if let Some((front_matter_rows, blocks)) = state.document_cache.get_if_matching(
         &tabs.current_markdown,
         tabs.current_yaml.as_ref(),
         tabs.loaded_path.as_ref(),
-        strategy,
         width,
+        &ctx,
     ) {
         return render_cached_document(front_matter_rows, blocks, &ctx);
     }
@@ -420,6 +438,9 @@ fn overlay_element(layer: OverlayLayer, state: &AppState) -> iced::Element<'_, M
         OverlayLayer::AgentDebug => movable_overlay_layer(MovableCard::AgentDebug, state, |host| {
             crate::ui_iced::agent_debug::agent_debug_movable_card(host, &state.models.debug)
         }),
+        OverlayLayer::FindDialog => {
+            crate::ui_iced::find_dialog::find_dialog_overlay(&state.models.find)
+        }
         OverlayLayer::Tools => crate::ui_iced::tools_dialog::tools_modal(
             &state.models.tools,
             state.viewport,

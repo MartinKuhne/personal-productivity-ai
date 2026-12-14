@@ -361,7 +361,10 @@ fn reduce_overlay(state: &mut AppState, message: OverlayMessage) {
             }
 
             // Then proceed with normal z-band escape handling
-            state.overlay.close_topmost();
+            if state.overlay.close_topmost() == Some(crate::ui_iced::app::CLOSED_LAYER_FIND_DIALOG)
+            {
+                publish_and_drain(state, UserCommand::CloseFindDialog);
+            }
         }
         OverlayMessage::ModifiersChanged { shift } => {
             if shift {
@@ -420,6 +423,9 @@ fn finish_frame(state: &mut AppState) -> Vec<Task<Message>> {
 
     state.rebuild_view_models();
     tasks.extend(follow_scroll_tasks(state));
+    if let Some(scroll_task) = consume_search_scroll_task(state) {
+        tasks.push(scroll_task);
+    }
     sync_persisted_panel_widths(state);
 
     tasks
@@ -636,6 +642,25 @@ fn snap_to_end(id: &'static str) -> Task<Message> {
     operation::snap_to_end(id)
 }
 
+/// Consumes a pending [`crate::ui::SearchJump`] once the document markdown is
+/// loaded and converts it into a [`operation::snap_to`] task aimed at the
+/// document viewer scrollable.
+fn consume_search_scroll_task(state: &mut AppState) -> Option<Task<Message>> {
+    if state.app.orchestrator.tabs.current_markdown.is_empty() {
+        return None;
+    }
+    let jump = state.app.orchestrator.tabs.scroll_to_search.take()?;
+    let ratio = crate::ui::find_dialog::match_scroll_ratio(
+        &state.app.orchestrator.tabs.current_markdown,
+        &jump.query,
+        jump.match_index,
+    )?;
+    Some(operation::snap_to(
+        crate::ui_iced::panels::center::DOCUMENT_VIEWER_SCROLLABLE_ID,
+        operation::RelativeOffset { x: 0.0, y: ratio },
+    ))
+}
+
 /// Keep the persisted snapshot's panel widths in step with the live
 /// [`crate::ui::PanelLayout`] so the next close-time save writes current
 /// values.
@@ -756,6 +781,24 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
             publish_and_drain(state, UserCommand::OpenAboutDialog);
             state.overlay.about.open_about();
             Vec::new()
+        }
+        command @ (UserCommand::OpenFindDialog
+        | UserCommand::CloseFindDialog
+        | UserCommand::SetFindQuery(_)
+        | UserCommand::FindNext
+        | UserCommand::FindPrevious) => {
+            publish_and_drain(state, command);
+            state.overlay.find_open = state.app.orchestrator.dialogs.find_dialog_open;
+            let mut tasks = Vec::new();
+            if state.app.orchestrator.dialogs.find_focus_requested {
+                state.app.orchestrator.dialogs.find_focus_requested = false;
+                tasks.push(iced::advanced::widget::operate(
+                    iced::advanced::widget::operation::focusable::focus::<Message>(
+                        iced::widget::Id::from(crate::ui_iced::find_dialog::FIND_DIALOG_INPUT_ID),
+                    ),
+                ));
+            }
+            tasks
         }
         UserCommand::CancelBatch => {
             publish_and_drain(state, UserCommand::CancelBatch);

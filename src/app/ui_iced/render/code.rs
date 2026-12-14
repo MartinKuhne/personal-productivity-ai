@@ -19,6 +19,7 @@ use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::{Message, RenderMessage};
 use crate::ui_iced::panels::top::phosphor_font;
+use crate::ui_iced::render::inline::{SpanModel, highlight_spans, rich_text_block};
 use hoarfrost::token::typography;
 use hoarfrost::token::{shape, size, space};
 use hoarfrost::widget::button::ButtonVariant;
@@ -105,6 +106,9 @@ pub struct CodeBlockModel {
     /// The message the copy button emits — always
     /// [`RenderMessage::CopyCodeRequested`] carrying [`Self::content`].
     pub copy_message: Message,
+    /// Optional search-highlighted monospace spans when an active find query
+    /// matches this code block. `None` renders the plain monospace text widget.
+    pub highlight_spans: Option<Vec<SpanModel>>,
 }
 
 /// Builds the code-block model for one fence.
@@ -116,7 +120,38 @@ pub fn code_block_model(language: Option<&str>, content: &str) -> CodeBlockModel
         copy_message: Message::Render(RenderMessage::CopyCodeRequested {
             content: content.to_owned(),
         }),
+        highlight_spans: None,
     }
+}
+
+/// Builds a code-block model with optional search-match highlighting spans.
+#[must_use]
+pub fn code_block_model_with_search(
+    language: Option<&str>,
+    content: &str,
+    query_lower: Option<&str>,
+    is_active: bool,
+    palette: Palette,
+) -> CodeBlockModel {
+    let mut model = code_block_model(language, content);
+    if let Some(term) = query_lower
+        && !term.is_empty()
+        && content.to_lowercase().contains(term)
+    {
+        let base_span = SpanModel {
+            text: content.to_owned(),
+            size: CODE_TEXT_SIZE,
+            color: palette.text,
+            font: Font::MONOSPACE,
+            highlight: None,
+            search_highlight: false,
+            underline: false,
+            strikethrough: false,
+            link: None,
+        };
+        model.highlight_spans = Some(highlight_spans(vec![base_span], term, is_active, palette));
+    }
+    model
 }
 
 /// Whether the language caption renders.
@@ -151,13 +186,20 @@ pub fn code_block(model: &CodeBlockModel) -> Element<'static, Message> {
     .line_height(typography::CAPTION.iced_line_height())
     .color(palette.text_muted);
 
-    let body = text(model.content.clone())
-        .font(Font::MONOSPACE)
-        .size(CODE_TEXT_SIZE)
-        .line_height(CODE_RUNG.iced_line_height())
-        .color(palette.text)
-        .width(Length::Fill)
-        .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+    let body: Element<'static, Message> = match model.highlight_spans.as_deref() {
+        Some(spans) if !spans.is_empty() => rich_text_block(spans, None)
+            .line_height(CODE_RUNG.iced_line_height())
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+        _ => text(model.content.clone())
+            .font(Font::MONOSPACE)
+            .size(CODE_TEXT_SIZE)
+            .line_height(CODE_RUNG.iced_line_height())
+            .color(palette.text)
+            .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+    };
 
     let copy = Button::icon_only(
         ButtonVariant::Ghost,
@@ -171,7 +213,7 @@ pub fn code_block(model: &CodeBlockModel) -> Element<'static, Message> {
     .compact()
     .palette(Palette::pro());
 
-    let row = Row::with_children(vec![body.into(), copy.into()])
+    let row = Row::with_children(vec![body, copy.into()])
         .spacing(CODE_SPACING)
         .align_y(Alignment::Start);
 

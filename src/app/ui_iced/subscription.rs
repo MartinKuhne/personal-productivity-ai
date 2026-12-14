@@ -411,6 +411,7 @@ fn keyboard_events() -> iced::Subscription<Message> {
     iced::Subscription::batch([
         iced::event::listen_with(escape_to_message),
         iced::event::listen_with(modifiers_to_message),
+        iced::event::listen_with(find_shortcut_to_message),
     ])
 }
 
@@ -550,6 +551,35 @@ fn modifiers_to_message(
         _ => return None,
     };
     Some(Message::Overlay(OverlayMessage::ModifiersChanged { shift }))
+}
+
+/// Pure `Ctrl+F` / `Cmd+F` → [`crate::bus::events::user_command::UserCommand::OpenFindDialog`] mapping for the
+/// keyboard lane.
+///
+/// Accepted under both `Status::Ignored` and `Status::Captured` so pressing
+/// `Ctrl+F` opens or re-focuses the find bar even when a widget inside the
+/// document viewer or the find bar itself already holds focus.
+///
+/// [RUST-020]: pure.
+#[must_use]
+pub fn find_shortcut_to_message(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = event
+    else {
+        return None;
+    };
+    if !(modifiers.command() || modifiers.control()) || modifiers.alt() {
+        return None;
+    }
+    match key {
+        iced::keyboard::Key::Character(ref c) if c.eq_ignore_ascii_case("f") => Some(
+            Message::Command(crate::bus::events::user_command::UserCommand::OpenFindDialog),
+        ),
+        _ => None,
+    }
 }
 
 /// Reports a lag on `source`: a `tracing::warn!` carrying the dropped

@@ -250,3 +250,14 @@ fn test_ui_strings_use_phosphor_icons() {
         "AGENT_SESSION_HEADER should not use raw robot emoji"
     );
 }
+
+#[test]
+fn test_find_dialog_strings() {
+    assert_eq!(FIND_DIALOG_TITLE, "Find in Document");
+    assert_eq!(FIND_INPUT_HINT, "Search...");
+    assert_eq!(FIND_NEXT_BUTTON, "Next");
+    assert_eq!(FIND_PREV_BUTTON, "Prev");
+    assert_eq!(FIND_NO_MATCHES, "No matches");
+    assert_eq!(FIND_NO_DOCUMENT, "No document open");
+    assert_eq!(FIND_MATCH_STATUS_FORMAT, "{} of {}");
+}
