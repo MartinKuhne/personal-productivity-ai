@@ -620,3 +620,951 @@ fn test_simulator_scrim_click_emits_close_requested() {
     let messages: Vec<Message> = ui.into_messages().collect();
     assert!(messages.contains(&Message::Options(OptionsDialogMessage::CloseRequested)));
 }
+
+// ---------------------------------------------------------------------------
+// Tier 2: Full-app `view(&state)` + `update(&mut state, msg)` interaction tests
+// ---------------------------------------------------------------------------
+
+mod full_app_tier2 {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use hoarfrost::test_helpers::screenshot;
+    use iced::{Point, Rectangle, Size};
+    use iced_test::selector::Candidate;
+
+    use super::*;
+    use crate::bus::core::Bus;
+    use crate::bus::events::config::ConfigArrived;
+    use crate::config::{
+        AppConfig, CalDavClient, ContentLibrary, InMemoryConfigStorage, JmapClient, LlmConfig,
+        McpServerConfig, McpServerEntry, ToolGroupsConfig,
+    };
+    use crate::markdown::table_width::DeficitStrategy;
+    use crate::ui::PersistedUiState;
+    use crate::ui::options::{ERR_REQUIRED, OptionsSection};
+    use crate::ui::strings;
+    use crate::ui::theme::Palette;
+    use crate::ui_iced::app::{AppState, build_state};
+    use crate::ui_iced::message::{Message, OptionsDialogMessage, OverlayMessage};
+    use crate::ui_iced::panels::top::strategy_label;
+    use crate::ui_iced::persisted::InMemoryUiStateStorage;
+    use crate::ui_iced::update::update;
+    use crate::ui_iced::view::view;
+
+    type Sim<'a> = iced_test::Simulator<'a, Message, iced::Theme, iced::Renderer>;
+
+    const VIEWPORT: Size = Size::new(1000.0, 700.0);
+
+    const MODEL_SECRET: &str = "sk-live-secret-model-key-999";
+    const JMAP_SECRET: &str = "jmap-live-secret-token-888";
+    const CALDAV_SECRET: &str = "caldav-live-secret-pass-777";
+
+    /// Build a realistic `AppConfig` with populated models, JMAP, CalDAV,
+    /// content libraries, and untouched non-Options fields (`tool_groups`,
+    /// `mcp_servers`, `max_tokens`, etc.).
+    fn rich_sample_config() -> AppConfig {
+        let mut models = HashMap::new();
+        models.insert(
+            "gemini-flash".to_string(),
+            LlmConfig {
+                model: "google/gemini-2.5-flash".to_string(),
+                api_url: "https://openrouter.ai/api/v1".to_string(),
+                api_key: MODEL_SECRET.to_string(),
+                cost: Some(2),
+                use_case: vec![
+                    "chat".to_string(),
+                    "vision".to_string(),
+                    "custom_tag".to_string(),
+                ],
+            },
+        );
+        models.insert(
+            "local-embed".to_string(),
+            LlmConfig {
+                model: "nomic-embed-text".to_string(),
+                api_url: "http://localhost:11434/v1".to_string(),
+                api_key: String::new(),
+                cost: None,
+                use_case: vec!["embeddings".to_string()],
+            },
+        );
+
+        let mut jmap_clients = HashMap::new();
+        jmap_clients.insert(
+            "fastmail".to_string(),
+            JmapClient {
+                url: "https://api.fastmail.com/jmap/session".to_string(),
+                token: JMAP_SECRET.to_string(),
+            },
+        );
+
+        let mut caldav_clients = HashMap::new();
+        caldav_clients.insert(
+            "work".to_string(),
+            CalDavClient {
+                url: "https://caldav.example.com/dav/work/".to_string(),
+                username: "alice@example.com".to_string(),
+                password: CALDAV_SECRET.to_string(),
+            },
+        );
+
+        let content_libraries = vec![
+            ContentLibrary {
+                root_folder: "/workspace/notes".to_string(),
+                name: "Personal Notes".to_string(),
+                kind: "text".to_string(),
+                readonly: false,
+                priority: 10,
+            },
+            ContentLibrary {
+                root_folder: "/workspace/reference".to_string(),
+                name: "Reference Archive".to_string(),
+                kind: "text".to_string(),
+                readonly: true,
+                priority: 5,
+            },
+        ];
+
+        let tool_groups = ToolGroupsConfig {
+            filesystem: true,
+            web: false,
+            browser: true,
+            ..ToolGroupsConfig::default()
+        };
+
+        let mut mcp_servers = HashMap::new();
+        mcp_servers.insert(
+            "docs".to_string(),
+            McpServerEntry::from(McpServerConfig::Sse {
+                url: "https://mcp.example.com/sse".to_string(),
+                headers: HashMap::new(),
+                oauth: None,
+            }),
+        );
+
+        AppConfig {
+            models,
+            searxng_url: Some("http://localhost:8090".to_string()),
+            jmap_clients,
+            caldav_clients,
+            content_libraries,
+            inline_editor_enabled: true,
+            table_width_strategy: DeficitStrategy::LagrangePenalty.to_config().to_string(),
+            selected_chat_model: Some("gemini-flash".to_string()),
+            max_tokens: 4096,
+            tool_groups,
+            mcp_servers,
+            ..AppConfig::default()
+        }
+    }
+
+    /// Construct a real `AppState` backed strictly by `InMemoryConfigStorage`
+    /// and `InMemoryUiStateStorage` ([RUST-006]), returning the config storage
+    /// handle so tests can assert exact persisted writes.
+    fn app_state_with_storage(config: AppConfig) -> (AppState, Arc<InMemoryConfigStorage>) {
+        let config_storage = Arc::new(InMemoryConfigStorage::new());
+        let ui_storage = Arc::new(InMemoryUiStateStorage::new());
+        let bus = Bus::<ConfigArrived>::new();
+        let mut state = build_state(
+            config,
+            &bus,
+            config_storage.clone(),
+            ui_storage,
+            PersistedUiState::default(),
+        );
+        state.viewport = VIEWPORT;
+        state.rebuild_view_models();
+        (state, config_storage)
+    }
+
+    fn full_sim(state: &AppState) -> Sim<'_> {
+        iced_test::Simulator::with_size(iced::Settings::default(), VIEWPORT, view(state))
+    }
+
+    fn click_point(ui: &mut Sim<'_>, position: Point) {
+        ui.point_at(position);
+        let _ = ui.simulate([
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                iced::mouse::Button::Left,
+            )),
+        ]);
+    }
+
+    /// Run an interaction closure against the real `view(&state)`, then feed
+    /// every emitted message through the real `update(&mut state, msg)`.
+    fn drive<F>(state: &mut AppState, interact: F) -> Vec<Message>
+    where
+        F: FnOnce(&mut Sim<'_>),
+    {
+        let emitted: Vec<Message> = {
+            let mut ui = full_sim(state);
+            interact(&mut ui);
+            ui.into_messages().collect()
+        };
+        for message in emitted.clone() {
+            let _ = update(state, message);
+        }
+        emitted
+    }
+
+    fn find_text_bounds(ui: &mut Sim<'_>, label: &str) -> Rectangle {
+        ui.find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content, bounds, ..
+            } if content == label => Some(bounds),
+            _ => None,
+        })
+        .unwrap_or_else(|err| panic!("expected text {label:?} in view: {err:?}"))
+    }
+
+    fn find_focusable_bounds(ui: &mut Sim<'_>, focus_id: &str) -> Rectangle {
+        let wanted = iced::widget::Id::from(focus_id.to_string());
+        ui.find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Focusable {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == wanted => Some(bounds),
+            _ => None,
+        })
+        .unwrap_or_else(|err| panic!("expected focusable id {focus_id:?} in view: {err:?}"))
+    }
+
+    fn find_text_input_bounds(ui: &mut Sim<'_>, input_id: &str) -> Rectangle {
+        let wanted = iced::widget::Id::from(input_id.to_string());
+        ui.find(|candidate: Candidate<'_>| match candidate {
+            Candidate::TextInput {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == wanted => Some(bounds),
+            _ => None,
+        })
+        .unwrap_or_else(|err| panic!("expected TextInput id {input_id:?} in view: {err:?}"))
+    }
+
+    fn click_text(state: &mut AppState, label: &str) -> Vec<Message> {
+        drive(state, |ui| {
+            let bounds = find_text_bounds(ui, label);
+            click_point(ui, bounds.center());
+        })
+    }
+
+    fn click_focus_id(state: &mut AppState, focus_id: &str) -> Vec<Message> {
+        drive(state, |ui| {
+            let bounds = find_focusable_bounds(ui, focus_id);
+            click_point(ui, bounds.center());
+        })
+    }
+
+    /// Focus a `TextInput` by its stable widget ID, clear its existing text
+    /// (`Ctrl+A` + `Backspace`), and type `replacement`, reducing every emitted
+    /// message through `update`.
+    fn replace_input_text(state: &mut AppState, input_id: &str, replacement: &str) {
+        let _ = drive(state, |ui| {
+            let bounds = find_text_input_bounds(ui, input_id);
+            click_point(ui, bounds.center());
+            let _ = ui.simulate([
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                    iced::keyboard::Modifiers::COMMAND,
+                )),
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Character("a".into()),
+                    modified_key: iced::keyboard::Key::Character("a".into()),
+                    physical_key: iced::keyboard::key::Physical::Code(
+                        iced::keyboard::key::Code::KeyA,
+                    ),
+                    location: iced::keyboard::Location::Standard,
+                    modifiers: iced::keyboard::Modifiers::COMMAND,
+                    text: None,
+                    repeat: false,
+                }),
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                    iced::keyboard::Modifiers::empty(),
+                )),
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace),
+                    modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace),
+                    physical_key: iced::keyboard::key::Physical::Code(
+                        iced::keyboard::key::Code::Backspace,
+                    ),
+                    location: iced::keyboard::Location::Standard,
+                    modifiers: iced::keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+            ]);
+            if !replacement.is_empty() {
+                let _ = ui.typewrite(replacement);
+            }
+        });
+    }
+
+    fn has_text_containing(ui: &mut Sim<'_>, needle: &str) -> bool {
+        ui.find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Text { content, .. } if content.contains(needle) => Some(()),
+            _ => None,
+        })
+        .is_ok()
+    }
+
+    /// Open Options through the real top-bar hamburger menu (`☰` → `"Options..."`).
+    fn open_options_via_hamburger(state: &mut AppState) {
+        let _ = click_text(state, strings::HAMBURGER_MENU_BUTTON);
+        assert!(
+            state.overlay.hamburger_open,
+            "clicking hamburger must open the menu"
+        );
+        let _ = click_text(state, strings::MENU_OPTIONS);
+        assert!(
+            !state.overlay.hamburger_open,
+            "clicking Options... must close the hamburger menu"
+        );
+        assert!(
+            state.overlay.options.is_open(),
+            "clicking Options... must open the Options modal"
+        );
+    }
+
+    /// End-to-end: opening Options from the hamburger menu, editing all three
+    /// General settings, verifying validation refusal on bad URL, saving, and
+    /// verifying both `InMemoryConfigStorage` and live `AppState`.
+    #[test]
+    fn tier2_open_from_hamburger_edit_general_and_save() {
+        let (mut state, config_storage) = app_state_with_storage(rich_sample_config());
+        open_options_via_hamburger(&mut state);
+
+        // Verify General section is visible in full-window view.
+        {
+            let mut ui = full_sim(&state);
+            assert!(ui.find(strings::OPTIONS_DIALOG_TITLE).is_ok());
+            assert!(ui.find(strings::OPTIONS_SEARXNG_URL_LABEL).is_ok());
+            assert!(ui.find(strings::OPTIONS_INLINE_EDITOR_LABEL).is_ok());
+            assert!(ui.find(strings::OPTIONS_TABLE_STRATEGY_LABEL).is_ok());
+        }
+
+        // Invalid SearXNG URL disables Save and shows inline error.
+        replace_input_text(&mut state, OPTIONS_SEARXNG_URL_INPUT_ID, "ftp://not-http");
+        assert!(!state.overlay.options.draft().unwrap().can_save());
+        let _ = click_text(&mut state, strings::SAVE_BUTTON);
+        assert!(
+            state.overlay.options.is_open(),
+            "disabled Save must not close the dialog on invalid URL"
+        );
+        assert!(
+            config_storage.saved_configs().is_empty(),
+            "invalid General form must not persist"
+        );
+
+        // Enter valid URL, toggle inline editor off, select WaterFillRatio radio option.
+        replace_input_text(
+            &mut state,
+            OPTIONS_SEARXNG_URL_INPUT_ID,
+            "https://searx.internal.example",
+        );
+        let _ = click_text(&mut state, strings::OPTIONS_INLINE_EDITOR_LABEL);
+        let _ = click_text(&mut state, strategy_label(DeficitStrategy::WaterFillRatio));
+
+        // Save via the real Save button.
+        let _ = click_focus_id(&mut state, OPTIONS_SAVE_BUTTON_ID);
+        assert!(
+            !state.overlay.options.is_open(),
+            "Save must close the Options dialog"
+        );
+
+        let persisted = config_storage
+            .latest_config()
+            .expect("Save must persist AppConfig to InMemoryConfigStorage");
+        assert_eq!(
+            persisted.searxng_url.as_deref(),
+            Some("https://searx.internal.example")
+        );
+        assert!(!persisted.inline_editor_enabled);
+        assert_eq!(
+            persisted.table_width_strategy,
+            DeficitStrategy::WaterFillRatio.to_config()
+        );
+
+        // Live AppState must match persisted config.
+        assert_eq!(state.app.config().searxng_url, persisted.searxng_url);
+        assert!(!state.app.config().inline_editor_enabled);
+        assert!(!state.app.orchestrator.inline_editor_enabled);
+        assert_eq!(
+            state.app.config().table_width_strategy,
+            DeficitStrategy::WaterFillRatio.to_config()
+        );
+    }
+
+    /// End-to-end consistent Add / Edit (with key rename) / Remove (cancel +
+    /// confirm) across ALL four list sections, verifying Save persists every
+    /// change while preserving untouched `AppConfig` fields.
+    #[test]
+    fn tier2_all_four_list_sections_crud_and_untouched_fields_preserved() {
+        let initial = rich_sample_config();
+        let expected_tool_groups = initial.tool_groups.clone();
+        let expected_mcp_servers = initial.mcp_servers.clone();
+        let expected_max_tokens = initial.max_tokens;
+        let (mut state, config_storage) = app_state_with_storage(initial);
+
+        open_options_via_hamburger(&mut state);
+
+        // ── 1. Models: Add (validation -> valid), Edit (rename key), Remove (cancel -> confirm)
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_MODELS);
+        assert_eq!(
+            state.overlay.options.draft().unwrap().active_section,
+            OptionsSection::Models
+        );
+
+        // Add with empty required fields -> shows ERR_REQUIRED and stays open.
+        let _ = click_focus_id(&mut state, OPTIONS_ADD_ITEM_BUTTON_ID);
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(state.overlay.options.has_active_item_editor());
+        assert!(
+            !state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .item_errors
+                .is_empty(),
+            "submitting empty model form must record item_errors"
+        );
+        {
+            let mut ui = full_sim(&state);
+            assert!(
+                has_text_containing(&mut ui, ERR_REQUIRED),
+                "empty required fields must render inline validation feedback"
+            );
+        }
+
+        // Fill valid model fields and save item.
+        replace_input_text(&mut state, OPTIONS_FIELD_NAME_ID, "claude-sonnet");
+        replace_input_text(
+            &mut state,
+            OPTIONS_FIELD_MODEL_ID,
+            "anthropic/claude-sonnet-4",
+        );
+        replace_input_text(
+            &mut state,
+            OPTIONS_FIELD_URL_ID,
+            "https://openrouter.ai/api/v1",
+        );
+        replace_input_text(&mut state, OPTIONS_FIELD_SECRET_ID, "sk-added-secret");
+        replace_input_text(&mut state, OPTIONS_FIELD_COST_ID, "15");
+        let _ = click_text(&mut state, strings::OPTIONS_USE_CASE_VISION_LABEL);
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(!state.overlay.options.has_active_item_editor());
+        assert!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .models
+                .contains_key("claude-sonnet")
+        );
+
+        // Edit "gemini-flash" (sorted index 1 after "claude-sonnet") and rename to "flash-renamed".
+        let _ = click_focus_id(&mut state, &row_edit_id(SLUG_MODELS, 1));
+        replace_input_text(&mut state, OPTIONS_FIELD_NAME_ID, "flash-renamed");
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        let models_draft = &state.overlay.options.draft().unwrap().models;
+        assert!(
+            !models_draft.contains_key("gemini-flash"),
+            "old model key must be removed on rename"
+        );
+        let renamed_model = models_draft
+            .get("flash-renamed")
+            .expect("new model key must be inserted on rename");
+        assert!(
+            renamed_model.use_case.contains(&"custom_tag".to_string()),
+            "custom use case must be preserved across edit"
+        );
+
+        // Remove "local-embed" (sorted index 2): Cancel keeps it, Confirm Remove deletes it.
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_MODELS, 2));
+        assert!(state.overlay.options.has_active_item_editor());
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_CANCEL_BUTTON_ID);
+        assert!(!state.overlay.options.has_active_item_editor());
+        assert!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .models
+                .contains_key("local-embed"),
+            "Cancel on remove banner must preserve model"
+        );
+
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_MODELS, 2));
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_REMOVE_BUTTON_ID);
+        assert!(
+            !state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .models
+                .contains_key("local-embed"),
+            "Confirm Remove must delete model"
+        );
+
+        // ── 2. JMAP: Add (validation -> valid), Edit (rename key), Remove (cancel -> confirm)
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_JMAP);
+        let _ = click_focus_id(&mut state, OPTIONS_ADD_ITEM_BUTTON_ID);
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(state.overlay.options.has_active_item_editor());
+        {
+            let mut ui = full_sim(&state);
+            assert!(has_text_containing(&mut ui, ERR_REQUIRED));
+        }
+
+        replace_input_text(&mut state, OPTIONS_FIELD_NAME_ID, "backup-mail");
+        replace_input_text(
+            &mut state,
+            OPTIONS_FIELD_URL_ID,
+            "https://jmap.backup.example/session",
+        );
+        replace_input_text(&mut state, OPTIONS_FIELD_SECRET_ID, "jmap-backup-secret");
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .jmap_clients
+                .contains_key("backup-mail")
+        );
+
+        // Rename "fastmail" (sorted index 1) -> "primary-mail".
+        let _ = click_focus_id(&mut state, &row_edit_id(SLUG_JMAP, 1));
+        replace_input_text(&mut state, OPTIONS_FIELD_NAME_ID, "primary-mail");
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(
+            !state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .jmap_clients
+                .contains_key("fastmail")
+        );
+        assert!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .jmap_clients
+                .contains_key("primary-mail")
+        );
+
+        // Remove "backup-mail" (sorted index 0): cancel then confirm.
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_JMAP, 0));
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_CANCEL_BUTTON_ID);
+        assert!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .jmap_clients
+                .contains_key("backup-mail")
+        );
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_JMAP, 0));
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_REMOVE_BUTTON_ID);
+        assert!(
+            !state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .jmap_clients
+                .contains_key("backup-mail")
+        );
+
+        // ── 3. CalDAV: Add (validation -> valid), Edit (rename key), Remove (cancel -> confirm)
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_CALDAV);
+        let _ = click_focus_id(&mut state, OPTIONS_ADD_ITEM_BUTTON_ID);
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(state.overlay.options.has_active_item_editor());
+        {
+            let mut ui = full_sim(&state);
+            assert!(has_text_containing(&mut ui, ERR_REQUIRED));
+        }
+
+        replace_input_text(&mut state, OPTIONS_FIELD_NAME_ID, "personal-cal");
+        replace_input_text(
+            &mut state,
+            OPTIONS_FIELD_URL_ID,
+            "https://caldav.personal.example/dav/",
+        );
+        replace_input_text(&mut state, OPTIONS_FIELD_USERNAME_ID, "bob");
+        replace_input_text(&mut state, OPTIONS_FIELD_SECRET_ID, "caldav-bob-pass");
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .caldav_clients
+                .contains_key("personal-cal")
+        );
+
+        // Rename "work" (sorted index 1) -> "office-cal".
+        let _ = click_focus_id(&mut state, &row_edit_id(SLUG_CALDAV, 1));
+        replace_input_text(&mut state, OPTIONS_FIELD_NAME_ID, "office-cal");
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(
+            !state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .caldav_clients
+                .contains_key("work")
+        );
+        assert!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .caldav_clients
+                .contains_key("office-cal")
+        );
+
+        // Remove "personal-cal" (sorted index 1 after "office-cal"): cancel then confirm.
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_CALDAV, 1));
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_CANCEL_BUTTON_ID);
+        assert!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .caldav_clients
+                .contains_key("personal-cal")
+        );
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_CALDAV, 1));
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_REMOVE_BUTTON_ID);
+        assert!(
+            !state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .caldav_clients
+                .contains_key("personal-cal")
+        );
+
+        // ── 4. Libraries: Add (validation -> valid), Edit, Remove (cancel -> confirm)
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_LIBRARIES);
+        let _ = click_focus_id(&mut state, OPTIONS_ADD_ITEM_BUTTON_ID);
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert!(state.overlay.options.has_active_item_editor());
+        {
+            let mut ui = full_sim(&state);
+            assert!(has_text_containing(&mut ui, ERR_REQUIRED));
+        }
+
+        replace_input_text(&mut state, OPTIONS_FIELD_NAME_ID, "Project Docs");
+        replace_input_text(&mut state, OPTIONS_FIELD_ROOT_FOLDER_ID, "/workspace/docs");
+        replace_input_text(&mut state, OPTIONS_FIELD_KIND_ID, "text");
+        replace_input_text(&mut state, OPTIONS_FIELD_PRIORITY_ID, "20");
+        let _ = click_text(&mut state, strings::OPTIONS_LIBRARY_READONLY_LABEL);
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert_eq!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .content_libraries
+                .len(),
+            3
+        );
+
+        // Edit library index 2 ("Project Docs") -> update priority to 25.
+        let _ = click_focus_id(&mut state, &row_edit_id(SLUG_LIBRARIES, 2));
+        replace_input_text(&mut state, OPTIONS_FIELD_PRIORITY_ID, "25");
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_SAVE_BUTTON_ID);
+        assert_eq!(
+            state.overlay.options.draft().unwrap().content_libraries[2].priority,
+            25
+        );
+
+        // Remove library index 1 ("Reference Archive"): cancel then confirm.
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_LIBRARIES, 1));
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_CANCEL_BUTTON_ID);
+        assert_eq!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .content_libraries
+                .len(),
+            3
+        );
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_LIBRARIES, 1));
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_REMOVE_BUTTON_ID);
+        assert_eq!(
+            state
+                .overlay
+                .options
+                .draft()
+                .unwrap()
+                .content_libraries
+                .len(),
+            2
+        );
+
+        // ── Save whole dialog and verify persistence + untouched fields ─────
+        let _ = click_focus_id(&mut state, OPTIONS_SAVE_BUTTON_ID);
+        assert!(!state.overlay.options.is_open());
+
+        let persisted = config_storage
+            .latest_config()
+            .expect("Save must write updated AppConfig to InMemoryConfigStorage");
+
+        assert!(persisted.models.contains_key("claude-sonnet"));
+        assert!(persisted.models.contains_key("flash-renamed"));
+        assert!(!persisted.models.contains_key("gemini-flash"));
+        assert!(!persisted.models.contains_key("local-embed"));
+        // Stale selected_chat_model ("gemini-flash") cleared on rename/removal.
+        assert_eq!(persisted.selected_chat_model, None);
+
+        assert!(persisted.jmap_clients.contains_key("primary-mail"));
+        assert!(!persisted.jmap_clients.contains_key("fastmail"));
+        assert!(!persisted.jmap_clients.contains_key("backup-mail"));
+
+        assert!(persisted.caldav_clients.contains_key("office-cal"));
+        assert!(!persisted.caldav_clients.contains_key("work"));
+        assert!(!persisted.caldav_clients.contains_key("personal-cal"));
+
+        assert_eq!(persisted.content_libraries.len(), 2);
+        assert_eq!(persisted.content_libraries[1].name, "Project Docs");
+        assert_eq!(persisted.content_libraries[1].priority, 25);
+        assert!(!persisted.content_libraries[1].readonly);
+
+        // Untouched AppConfig fields MUST be preserved byte-for-byte.
+        assert_eq!(persisted.tool_groups, expected_tool_groups);
+        assert_eq!(persisted.mcp_servers, expected_mcp_servers);
+        assert_eq!(persisted.max_tokens, expected_max_tokens);
+        assert_eq!(state.app.config().tool_groups, expected_tool_groups);
+        assert_eq!(state.app.config().mcp_servers, expected_mcp_servers);
+        assert_eq!(state.app.config().max_tokens, expected_max_tokens);
+    }
+
+    /// Cancelling the Options dialog discards all pending General and list
+    /// edits without writing anything to `InMemoryConfigStorage`.
+    #[test]
+    fn tier2_cancel_discards_all_edits_without_persisting() {
+        let initial = rich_sample_config();
+        let (mut state, config_storage) = app_state_with_storage(initial.clone());
+
+        open_options_via_hamburger(&mut state);
+        replace_input_text(
+            &mut state,
+            OPTIONS_SEARXNG_URL_INPUT_ID,
+            "https://discarded.example",
+        );
+        let _ = click_text(&mut state, strings::OPTIONS_INLINE_EDITOR_LABEL);
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_MODELS);
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_MODELS, 0));
+        let _ = click_focus_id(&mut state, OPTIONS_CONFIRM_REMOVE_BUTTON_ID);
+        assert_eq!(state.overlay.options.draft().unwrap().models.len(), 1);
+
+        // Click footer Cancel.
+        let _ = click_focus_id(&mut state, OPTIONS_CANCEL_BUTTON_ID);
+        assert!(!state.overlay.options.is_open());
+        assert!(
+            config_storage.saved_configs().is_empty(),
+            "Cancel must not persist anything"
+        );
+        assert_eq!(state.app.config().searxng_url, initial.searxng_url);
+        assert_eq!(
+            state.app.config().inline_editor_enabled,
+            initial.inline_editor_enabled
+        );
+        assert_eq!(state.app.config().models, initial.models);
+    }
+
+    /// Two-step Escape: cancels an open item sub-editor or remove confirmation
+    /// banner first without closing the modal; a second Escape closes the modal
+    /// without persisting.
+    #[test]
+    fn tier2_two_step_escape_cancels_subeditor_and_confirm_before_closing_modal() {
+        let (mut state, config_storage) = app_state_with_storage(rich_sample_config());
+        open_options_via_hamburger(&mut state);
+
+        // Case A: Escape cancels an open Add/Edit form first.
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_MODELS);
+        let _ = click_focus_id(&mut state, OPTIONS_ADD_ITEM_BUTTON_ID);
+        assert!(state.overlay.options.has_active_item_editor());
+
+        let _ = update(&mut state, Message::Overlay(OverlayMessage::EscapePressed));
+        assert!(
+            state.overlay.options.is_open(),
+            "first Escape must keep Options modal open"
+        );
+        assert!(
+            !state.overlay.options.has_active_item_editor(),
+            "first Escape must cancel the item form"
+        );
+        {
+            let mut ui = full_sim(&state);
+            assert!(
+                ui.find(strings::OPTIONS_DIALOG_TITLE).is_ok(),
+                "Options modal must remain rendered after first Escape"
+            );
+        }
+
+        // Case B: Escape cancels an open Remove confirmation banner first.
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_MODELS, 0));
+        assert!(state.overlay.options.has_active_item_editor());
+
+        let _ = update(&mut state, Message::Overlay(OverlayMessage::EscapePressed));
+        assert!(state.overlay.options.is_open());
+        assert!(!state.overlay.options.has_active_item_editor());
+
+        // Second Escape closes the modal cleanly.
+        let _ = update(&mut state, Message::Overlay(OverlayMessage::EscapePressed));
+        assert!(
+            !state.overlay.options.is_open(),
+            "second Escape must close the Options modal"
+        );
+        assert!(config_storage.saved_configs().is_empty());
+        {
+            let mut ui = full_sim(&state);
+            assert!(
+                ui.find(strings::OPTIONS_DIALOG_TITLE).is_err(),
+                "closed Options modal must no longer render"
+            );
+        }
+    }
+
+    /// Secret redaction: `api_key`, `token`, and `password` must never leak
+    /// into rendered list row summaries, `Debug` output of state/view-model/
+    /// messages/updates, or across section switches.
+    #[test]
+    fn tier2_secrets_never_leak_into_rendered_rows_or_debug_logs() {
+        let (mut state, _) = app_state_with_storage(rich_sample_config());
+        open_options_via_hamburger(&mut state);
+
+        let secrets = [MODEL_SECRET, JMAP_SECRET, CALDAV_SECRET];
+
+        // Check every list section's rendered view for secret leakage.
+        for label in [
+            strings::OPTIONS_SECTION_MODELS,
+            strings::OPTIONS_SECTION_JMAP,
+            strings::OPTIONS_SECTION_CALDAV,
+            strings::OPTIONS_SECTION_LIBRARIES,
+        ] {
+            let _ = click_text(&mut state, label);
+            let mut ui = full_sim(&state);
+            for secret in secrets {
+                assert!(
+                    ui.find(|candidate: Candidate<'_>| match candidate {
+                        Candidate::Text { content, .. } if content.contains(secret) => Some(()),
+                        _ => None,
+                    })
+                    .is_err(),
+                    "secret {secret:?} leaked into rendered text of section {label:?}"
+                );
+            }
+        }
+
+        // Check Show/Hide toggle in Models Edit form, and verify Debug redaction.
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_MODELS);
+        let _ = click_focus_id(&mut state, &row_edit_id(SLUG_MODELS, 0));
+        assert!(!state.overlay.options.secret_revealed());
+        let _ = click_focus_id(&mut state, OPTIONS_FIELD_SECRET_TOGGLE_ID);
+        assert!(state.overlay.options.secret_revealed());
+        let _ = click_focus_id(&mut state, OPTIONS_FIELD_SECRET_TOGGLE_ID);
+        assert!(!state.overlay.options.secret_revealed());
+
+        let state_debug = format!("{state:?}");
+        let vm_debug = format!("{:?}", state.models.options);
+        let update_payload = state
+            .overlay
+            .options
+            .draft()
+            .unwrap()
+            .to_options_update()
+            .expect("valid draft");
+        let update_debug = format!("{update_payload:?}");
+        let msg_debug = format!(
+            "{:?}",
+            Message::Options(OptionsDialogMessage::ItemSecretChanged(
+                MODEL_SECRET.to_string()
+            ))
+        );
+
+        for (source, text) in [
+            ("AppState", state_debug),
+            ("OptionsDialogViewModel", vm_debug),
+            ("OptionsUpdate", update_debug),
+            ("ItemSecretChanged", msg_debug),
+        ] {
+            for secret in secrets {
+                assert!(
+                    !text.contains(secret),
+                    "secret leaked into {source} Debug output"
+                );
+            }
+        }
+    }
+
+    /// Captures full-window (`1000 × 700`, `pixel_scale = 1.0`, dark theme)
+    /// screenshots of the Options dialog into `FASTMD_CAPTURE_OPTIONS_DIR` for
+    /// visual audit. Ignored by default so normal `cargo nextest` runs never
+    /// write outside `TempDir` ([RUST-006]).
+    #[test]
+    #[ignore = "visual audit capture; run with FASTMD_CAPTURE_OPTIONS_DIR=<dir> --ignored"]
+    fn capture_options_dialog_visual_audit_screenshots() {
+        let out_dir = PathBuf::from(
+            std::env::var("FASTMD_CAPTURE_OPTIONS_DIR")
+                .expect("set FASTMD_CAPTURE_OPTIONS_DIR to capture screenshots"),
+        );
+        std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+        let clear = Palette::pro().surface_base;
+        let save_shot = |state: &AppState, filename: &str| {
+            let rgba = screenshot(VIEWPORT, 1.0, clear, view(state));
+            let img =
+                image::RgbaImage::from_raw(VIEWPORT.width as u32, VIEWPORT.height as u32, rgba)
+                    .expect("valid RGBA dimensions");
+            img.save(out_dir.join(filename))
+                .unwrap_or_else(|e| panic!("failed to save {filename}: {e}"));
+        };
+
+        let (mut state, _) = app_state_with_storage(rich_sample_config());
+        open_options_via_hamburger(&mut state);
+
+        // 1. General section
+        save_shot(&state, "options_general.png");
+
+        // 2. Models list browsing
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_MODELS);
+        save_shot(&state, "options_models_list.png");
+
+        // 3. Models Edit form (masked API key + Show/Hide toggle, cost, use-cases)
+        let _ = click_focus_id(&mut state, &row_edit_id(SLUG_MODELS, 0));
+        save_shot(&state, "options_models_edit.png");
+        let _ = click_focus_id(&mut state, OPTIONS_ITEM_CANCEL_BUTTON_ID);
+
+        // 4. Libraries section with inline Remove confirmation banner + populated rows
+        let _ = click_text(&mut state, strings::OPTIONS_SECTION_LIBRARIES);
+        let _ = click_focus_id(&mut state, &row_remove_id(SLUG_LIBRARIES, 1));
+        save_shot(&state, "options_libraries_remove.png");
+    }
+}

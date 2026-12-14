@@ -34,10 +34,11 @@
 //! # Secrets
 //!
 //! Row subtitles come from the domain's `format_*_summary` helpers, which
-//! never include `api_key`, `token` or `password`. Secret inputs use
-//! [`InputKind::Password`] and chain `.masked(..)` **before** `.palette(..)`:
-//! hoarfrost 0.14.1's `masked` does not re-sync the inner editor, while
-//! `palette` and `invalid` do, so the mask must be set first.
+//! never include `api_key`, `token` or `password`. Secret inputs chain
+//! `.masked(..)` **before** `.palette(..)`: hoarfrost 0.14.1's `masked` does
+//! not re-sync the inner editor, while `palette` and `invalid` do, so the mask
+//! must be set first. An explicit `Show` / `Hide` button beside the input
+//! toggles visibility cleanly without rendering an unsupported emoji glyph.
 //!
 //! Unit tests live in the sibling `options_dialog_tests.rs` sidecar.
 
@@ -773,9 +774,12 @@ fn text_field<'a>(spec: TextFieldSpec, value: &str, errors: &[FieldError]) -> El
     )
 }
 
-/// Build a secret field: masked until revealed, with a Show/Hide toggle.
+/// Build a secret field: masked until revealed, with an explicit Show/Hide toggle.
 ///
 /// `.masked(..)` is chained **before** `.palette(..)`; see the module docs.
+/// Uses `InputKind::TextEntry` rather than `InputKind::Password` with
+/// `.on_reveal(..)` so the framework's emoji reveal glyph (missing in Fira
+/// Sans) does not render beside our labelled `Show` / `Hide` button.
 fn secret_field<'a>(
     label: &'static str,
     placeholder: &'static str,
@@ -785,14 +789,13 @@ fn secret_field<'a>(
     error: Option<&'static str>,
 ) -> Element<'a, Message> {
     let input = TextInput::new(
-        InputKind::Password,
+        InputKind::TextEntry,
         placeholder,
         value,
         |text| msg(OptionsDialogMessage::ItemSecretChanged(text)),
         OPTIONS_FIELD_SECRET_ID,
     )
     .masked(!revealed)
-    .on_reveal(msg(OptionsDialogMessage::ToggleSecretReveal))
     .width(Length::Fill)
     .palette(Palette::pro());
     let input = if error.is_some() {
@@ -1195,13 +1198,15 @@ fn section_heading(label: &'static str) -> Element<'static, Message> {
 }
 
 /// The right pane's one shared scrollable.
+///
+/// Reserves `space::LG` on the right so the vertical scrollbar never overlaps
+/// text-input borders or right-aligned `"Optional"` hints.
 fn scrollable_pane(content: Element<'_, Message>) -> Element<'_, Message> {
     scrollable(
         container(content)
             .width(Length::Fill)
             .padding(iced::Padding {
-                right: space::SM,
-                bottom: space::SM,
+                right: space::LG,
                 ..iced::Padding::ZERO
             }),
     )
@@ -1320,9 +1325,22 @@ pub fn render_list_section<'a>(
 
     let region: Element<'a, Message> = match panel {
         ListPanel::Browsing => list_region(rows, text.empty, true),
-        ListPanel::Form { title, body } => list_item_form(title, body, frame),
+        ListPanel::Form { title, body } => container(list_item_form(title, body, frame))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(iced::Padding {
+                right: space::LG,
+                ..iced::Padding::ZERO
+            })
+            .into(),
         ListPanel::Confirm { label } => Column::with_children(vec![
-            remove_confirm_banner(&label),
+            container(remove_confirm_banner(&label))
+                .width(Length::Fill)
+                .padding(iced::Padding {
+                    right: space::LG,
+                    ..iced::Padding::ZERO
+                })
+                .into(),
             list_region(rows, text.empty, false),
         ])
         .spacing(space::SM)
@@ -1331,7 +1349,7 @@ pub fn render_list_section<'a>(
     };
 
     Column::with_children(vec![header, region])
-        .spacing(space::MD)
+        .spacing(space::SM)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -1360,10 +1378,17 @@ fn list_section_header(
         )
         .into(),
     );
-    Row::with_children(cells)
-        .spacing(space::SM)
-        .align_y(Alignment::Center)
-        .into()
+    container(
+        Row::with_children(cells)
+            .spacing(space::SM)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding(iced::Padding {
+        right: space::LG,
+        ..iced::Padding::ZERO
+    })
+    .into()
 }
 
 /// The scrollable row list, or the explicit empty-state placeholder.
@@ -1373,7 +1398,13 @@ fn list_region(
     actions_enabled: bool,
 ) -> Element<'static, Message> {
     if rows.is_empty() {
-        return list_empty_state(empty);
+        return container(list_empty_state(empty))
+            .width(Length::Fill)
+            .padding(iced::Padding {
+                right: space::LG,
+                ..iced::Padding::ZERO
+            })
+            .into();
     }
     let rows = rows
         .into_iter()
@@ -1453,7 +1484,7 @@ pub fn list_entry_row(row: ListRowSpec, actions_enabled: bool) -> Element<'stati
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(list_tile::TWO_LINE_HEIGHT))
+    .height(Length::Shrink)
     .padding(iced::Padding::from([
         list_tile::PADDING_VERTICAL,
         list_tile::PADDING_HORIZONTAL,
@@ -1509,12 +1540,12 @@ pub fn list_item_form<'a>(
             modal_divider(frame).into(),
             actions.into(),
         ])
-        .spacing(space::SM)
+        .spacing(space::XS)
         .height(Length::Fill),
     )
     .width(Length::Fill)
     .height(Length::Fill)
-    .padding(space::MD)
+    .padding(iced::Padding::from([space::SM, space::MD]))
     .style(panel_style(Palette::fastmd_dark().border_strong))
     .into()
 }
@@ -1538,7 +1569,7 @@ pub fn remove_confirm_banner(label: &str) -> Element<'static, Message> {
                 strings::CANCEL_BUTTON,
                 msg(OptionsDialogMessage::CancelListAction),
                 OPTIONS_CONFIRM_CANCEL_BUTTON_ID,
-                strings::OPTIONS_CANCEL_TOOLTIP,
+                strings::OPTIONS_ITEM_CANCEL_TOOLTIP,
                 true,
             )
             .into(),
@@ -1738,12 +1769,34 @@ fn libraries_section(
     )
 }
 
-/// A column of form fields on the form-row spacing rung.
+/// A column of form fields on the compact form-row spacing rung.
 fn form_column(fields: Vec<Element<'_, Message>>) -> Element<'_, Message> {
     Column::with_children(fields)
-        .spacing(space::SM)
+        .spacing(space::XS)
         .width(Length::Fill)
         .into()
+}
+
+/// Two form fields placed side by side with proportional widths so multi-field
+/// item forms fit cleanly inside the modal viewport without clipping below the
+/// fold.
+fn field_pair<'a>(
+    left: Element<'a, Message>,
+    left_portion: u16,
+    right: Element<'a, Message>,
+    right_portion: u16,
+) -> Element<'a, Message> {
+    Row::with_children(vec![
+        container(left)
+            .width(Length::FillPortion(left_portion))
+            .into(),
+        container(right)
+            .width(Length::FillPortion(right_portion))
+            .into(),
+    ])
+    .spacing(space::MD)
+    .width(Length::Fill)
+    .into()
 }
 
 /// The shared name field.
@@ -1799,7 +1852,7 @@ fn model_form_fields<'a>(
     revealed: bool,
 ) -> Element<'a, Message> {
     let use_case_error = first_error_for(errors, OptionsField::ModelUseCase);
-    let use_cases = Row::with_children(vec![
+    let use_cases_controls = Row::with_children(vec![
         checkbox(
             strings::OPTIONS_USE_CASE_CHAT_LABEL,
             model.use_case_chat,
@@ -1822,33 +1875,88 @@ fn model_form_fields<'a>(
     .spacing(space::MD)
     .align_y(Alignment::Center);
 
-    let mut fields = vec![
-        name_field(
-            strings::OPTIONS_MODEL_NAME_LABEL,
-            strings::OPTIONS_MODEL_NAME_PLACEHOLDER,
-            OptionsField::ModelName,
-            &model.name,
-            errors,
+    let palette = Palette::pro();
+    let use_case_header =
+        form_field::resolve_header(strings::OPTIONS_MODEL_USE_CASES_LABEL, true, None, &palette);
+    let mut header_cells: Vec<Element<'a, Message>> = vec![
+        rung(
+            use_case_header.label,
+            typography::UI_COMPACT,
+            use_case_header.label_colour,
+        )
+        .into(),
+    ];
+    if let Some(mark) = use_case_header.marker {
+        header_cells.push(rung(mark, typography::UI_COMPACT, use_case_header.marker_colour).into());
+    }
+    let mut use_case_band: Vec<Element<'a, Message>> = vec![
+        Row::with_children(header_cells)
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into(),
+        use_cases_controls.into(),
+    ];
+    if let Some(err) = use_case_error {
+        use_case_band.push(rung(err, typography::CAPTION, Palette::fastmd_dark().error).into());
+    } else if !model.extra_use_cases.is_empty() {
+        use_case_band.push(
+            rung(
+                strings::format_options_extra_use_cases(&model.extra_use_cases),
+                typography::CAPTION,
+                Palette::fastmd_dark().text_muted,
+            )
+            .into(),
+        );
+    }
+
+    form_column(vec![
+        field_pair(
+            name_field(
+                strings::OPTIONS_MODEL_NAME_LABEL,
+                strings::OPTIONS_MODEL_NAME_PLACEHOLDER,
+                OptionsField::ModelName,
+                &model.name,
+                errors,
+            ),
+            2,
+            text_field(
+                TextFieldSpec {
+                    label: strings::OPTIONS_MODEL_ID_LABEL,
+                    placeholder: strings::OPTIONS_MODEL_ID_PLACEHOLDER,
+                    helper: None,
+                    required: true,
+                    focus_id: OPTIONS_FIELD_MODEL_ID,
+                    field: OptionsField::ModelId,
+                    on_input: OptionsDialogMessage::ItemModelIdChanged,
+                },
+                &model.model,
+                errors,
+            ),
+            3,
         ),
-        text_field(
-            TextFieldSpec {
-                label: strings::OPTIONS_MODEL_ID_LABEL,
-                placeholder: strings::OPTIONS_MODEL_ID_PLACEHOLDER,
-                helper: None,
-                required: true,
-                focus_id: OPTIONS_FIELD_MODEL_ID,
-                field: OptionsField::ModelId,
-                on_input: OptionsDialogMessage::ItemModelIdChanged,
-            },
-            &model.model,
-            errors,
-        ),
-        url_field(
-            strings::OPTIONS_MODEL_API_URL_LABEL,
-            strings::OPTIONS_MODEL_API_URL_PLACEHOLDER,
-            OptionsField::ModelApiUrl,
-            &model.api_url,
-            errors,
+        field_pair(
+            url_field(
+                strings::OPTIONS_MODEL_API_URL_LABEL,
+                strings::OPTIONS_MODEL_API_URL_PLACEHOLDER,
+                OptionsField::ModelApiUrl,
+                &model.api_url,
+                errors,
+            ),
+            3,
+            text_field(
+                TextFieldSpec {
+                    label: strings::OPTIONS_MODEL_COST_LABEL,
+                    placeholder: strings::OPTIONS_MODEL_COST_PLACEHOLDER,
+                    helper: None,
+                    required: false,
+                    focus_id: OPTIONS_FIELD_COST_ID,
+                    field: OptionsField::ModelCost,
+                    on_input: OptionsDialogMessage::ItemCostChanged,
+                },
+                &model.cost_input,
+                errors,
+            ),
+            1,
         ),
         secret_field(
             strings::OPTIONS_MODEL_API_KEY_LABEL,
@@ -1858,39 +1966,11 @@ fn model_form_fields<'a>(
             revealed,
             None,
         ),
-        text_field(
-            TextFieldSpec {
-                label: strings::OPTIONS_MODEL_COST_LABEL,
-                placeholder: strings::OPTIONS_MODEL_COST_PLACEHOLDER,
-                helper: Some(strings::OPTIONS_MODEL_COST_HELPER),
-                required: false,
-                focus_id: OPTIONS_FIELD_COST_ID,
-                field: OptionsField::ModelCost,
-                on_input: OptionsDialogMessage::ItemCostChanged,
-            },
-            &model.cost_input,
-            errors,
-        ),
-        field(
-            strings::OPTIONS_MODEL_USE_CASES_LABEL,
-            true,
-            None,
-            None,
-            use_case_error,
-            use_cases.into(),
-        ),
-    ];
-    if !model.extra_use_cases.is_empty() {
-        fields.push(
-            rung(
-                strings::format_options_extra_use_cases(&model.extra_use_cases),
-                typography::CAPTION,
-                Palette::fastmd_dark().text_muted,
-            )
+        Column::with_children(use_case_band)
+            .spacing(form_field::BAND_GAP)
+            .width(Length::Fill)
             .into(),
-        );
-    }
-    form_column(fields)
+    ])
 }
 
 /// The JMAP Add / Edit field column.
@@ -1932,31 +2012,35 @@ fn caldav_form_fields<'a>(
     revealed: bool,
 ) -> Element<'a, Message> {
     form_column(vec![
-        name_field(
-            strings::OPTIONS_ACCOUNT_NAME_LABEL,
-            strings::OPTIONS_CALDAV_NAME_PLACEHOLDER,
-            OptionsField::CalDavName,
-            &client.name,
-            errors,
+        field_pair(
+            name_field(
+                strings::OPTIONS_ACCOUNT_NAME_LABEL,
+                strings::OPTIONS_CALDAV_NAME_PLACEHOLDER,
+                OptionsField::CalDavName,
+                &client.name,
+                errors,
+            ),
+            1,
+            text_field(
+                TextFieldSpec {
+                    label: strings::OPTIONS_CALDAV_USERNAME_LABEL,
+                    placeholder: strings::OPTIONS_CALDAV_USERNAME_PLACEHOLDER,
+                    helper: None,
+                    required: true,
+                    focus_id: OPTIONS_FIELD_USERNAME_ID,
+                    field: OptionsField::CalDavUsername,
+                    on_input: OptionsDialogMessage::ItemUsernameChanged,
+                },
+                &client.username,
+                errors,
+            ),
+            1,
         ),
         url_field(
             strings::OPTIONS_SERVER_URL_LABEL,
             strings::OPTIONS_CALDAV_URL_PLACEHOLDER,
             OptionsField::CalDavUrl,
             &client.url,
-            errors,
-        ),
-        text_field(
-            TextFieldSpec {
-                label: strings::OPTIONS_CALDAV_USERNAME_LABEL,
-                placeholder: strings::OPTIONS_CALDAV_USERNAME_PLACEHOLDER,
-                helper: None,
-                required: true,
-                focus_id: OPTIONS_FIELD_USERNAME_ID,
-                field: OptionsField::CalDavUsername,
-                on_input: OptionsDialogMessage::ItemUsernameChanged,
-            },
-            &client.username,
             errors,
         ),
         secret_field(
@@ -1976,51 +2060,59 @@ fn library_form_fields<'a>(
     errors: &[FieldError],
 ) -> Element<'a, Message> {
     form_column(vec![
-        name_field(
-            strings::OPTIONS_LIBRARY_NAME_LABEL,
-            strings::OPTIONS_LIBRARY_NAME_PLACEHOLDER,
-            OptionsField::LibraryName,
-            &lib.name,
-            errors,
+        field_pair(
+            name_field(
+                strings::OPTIONS_LIBRARY_NAME_LABEL,
+                strings::OPTIONS_LIBRARY_NAME_PLACEHOLDER,
+                OptionsField::LibraryName,
+                &lib.name,
+                errors,
+            ),
+            2,
+            text_field(
+                TextFieldSpec {
+                    label: strings::OPTIONS_LIBRARY_ROOT_FOLDER_LABEL,
+                    placeholder: strings::OPTIONS_LIBRARY_ROOT_FOLDER_PLACEHOLDER,
+                    helper: None,
+                    required: true,
+                    focus_id: OPTIONS_FIELD_ROOT_FOLDER_ID,
+                    field: OptionsField::LibraryRootFolder,
+                    on_input: OptionsDialogMessage::ItemRootFolderChanged,
+                },
+                &lib.root_folder,
+                errors,
+            ),
+            3,
         ),
-        text_field(
-            TextFieldSpec {
-                label: strings::OPTIONS_LIBRARY_ROOT_FOLDER_LABEL,
-                placeholder: strings::OPTIONS_LIBRARY_ROOT_FOLDER_PLACEHOLDER,
-                helper: None,
-                required: true,
-                focus_id: OPTIONS_FIELD_ROOT_FOLDER_ID,
-                field: OptionsField::LibraryRootFolder,
-                on_input: OptionsDialogMessage::ItemRootFolderChanged,
-            },
-            &lib.root_folder,
-            errors,
-        ),
-        text_field(
-            TextFieldSpec {
-                label: strings::OPTIONS_LIBRARY_KIND_LABEL,
-                placeholder: strings::OPTIONS_LIBRARY_KIND_PLACEHOLDER,
-                helper: Some(strings::OPTIONS_LIBRARY_KIND_HELPER),
-                required: true,
-                focus_id: OPTIONS_FIELD_KIND_ID,
-                field: OptionsField::LibraryKind,
-                on_input: OptionsDialogMessage::ItemKindChanged,
-            },
-            &lib.kind,
-            errors,
-        ),
-        text_field(
-            TextFieldSpec {
-                label: strings::OPTIONS_LIBRARY_PRIORITY_LABEL,
-                placeholder: strings::OPTIONS_LIBRARY_PRIORITY_PLACEHOLDER,
-                helper: Some(strings::OPTIONS_LIBRARY_PRIORITY_HELPER),
-                required: true,
-                focus_id: OPTIONS_FIELD_PRIORITY_ID,
-                field: OptionsField::LibraryPriority,
-                on_input: OptionsDialogMessage::ItemPriorityChanged,
-            },
-            &lib.priority_input,
-            errors,
+        field_pair(
+            text_field(
+                TextFieldSpec {
+                    label: strings::OPTIONS_LIBRARY_KIND_LABEL,
+                    placeholder: strings::OPTIONS_LIBRARY_KIND_PLACEHOLDER,
+                    helper: Some(strings::OPTIONS_LIBRARY_KIND_HELPER),
+                    required: true,
+                    focus_id: OPTIONS_FIELD_KIND_ID,
+                    field: OptionsField::LibraryKind,
+                    on_input: OptionsDialogMessage::ItemKindChanged,
+                },
+                &lib.kind,
+                errors,
+            ),
+            2,
+            text_field(
+                TextFieldSpec {
+                    label: strings::OPTIONS_LIBRARY_PRIORITY_LABEL,
+                    placeholder: strings::OPTIONS_LIBRARY_PRIORITY_PLACEHOLDER,
+                    helper: Some(strings::OPTIONS_LIBRARY_PRIORITY_HELPER),
+                    required: true,
+                    focus_id: OPTIONS_FIELD_PRIORITY_ID,
+                    field: OptionsField::LibraryPriority,
+                    on_input: OptionsDialogMessage::ItemPriorityChanged,
+                },
+                &lib.priority_input,
+                errors,
+            ),
+            1,
         ),
         field(
             strings::OPTIONS_LIBRARY_READONLY_SECTION_LABEL,
