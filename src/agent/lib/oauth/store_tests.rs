@@ -354,3 +354,55 @@ fn stored_token_serde_round_trip() {
     assert!(minimal.client_id.is_none(), "client_id defaults to None");
     assert!(minimal.issuer.is_none(), "issuer defaults to None");
 }
+
+#[test]
+fn open_named_persists_under_custom_filename_and_remove_persists_deletion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_name = "llm-oauth-tokens.json";
+    let store = TokenStore::open_named(dir.path(), custom_name).expect("open_named");
+    let token = StoredToken::from_response(&fake_response(), SystemTime::now(), None, None);
+    store.put("openai_chatgpt", token.clone());
+    store.flush().expect("flush");
+    assert!(dir.path().join(custom_name).exists());
+    assert!(!dir.path().join(TOKEN_STORE_FILE_NAME).exists());
+
+    // Remove persists immediately without requiring an extra flush call.
+    store.remove("openai_chatgpt").expect("remove");
+    assert!(store.get("openai_chatgpt").is_none());
+    drop(store);
+
+    let reopened = TokenStore::open_named(dir.path(), custom_name).expect("reopen");
+    assert!(reopened.get("openai_chatgpt").is_none());
+    // Idempotent removal of absent key succeeds.
+    reopened.remove("missing").expect("idempotent remove");
+}
+
+#[test]
+fn metadata_persists_and_survives_token_removal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = TokenStore::open_named(dir.path(), "llm-oauth-tokens.json").expect("open");
+    let first = store
+        .get_or_create_metadata("ext_agent_host_id", || "urn:uuid:host-1".to_owned())
+        .expect("create metadata");
+    assert_eq!(first, "urn:uuid:host-1");
+
+    // Second call returns the persisted value without invoking the generator.
+    let second = store
+        .get_or_create_metadata("ext_agent_host_id", || "urn:uuid:should-not-run".to_owned())
+        .expect("read existing metadata");
+    assert_eq!(second, "urn:uuid:host-1");
+
+    store.put(
+        "openai_chatgpt",
+        StoredToken::from_response(&fake_response(), SystemTime::now(), None, None),
+    );
+    store.remove("openai_chatgpt").expect("remove token");
+    drop(store);
+
+    let reopened = TokenStore::open_named(dir.path(), "llm-oauth-tokens.json").expect("reopen");
+    assert!(reopened.get("openai_chatgpt").is_none());
+    assert_eq!(
+        reopened.get_metadata("ext_agent_host_id").as_deref(),
+        Some("urn:uuid:host-1")
+    );
+}

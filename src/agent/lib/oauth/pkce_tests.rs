@@ -115,3 +115,62 @@ fn authorization_url_preserves_existing_query() {
     assert!(url.contains("foo=bar&"));
     assert!(url.contains("client_id=c&") || url.contains("client_id=c"));
 }
+
+#[test]
+fn authorization_url_with_extra_params_appends_encoded_pairs() {
+    let pkce = PkcePair::generate();
+    let url = build_authorization_url_with_extra_params(
+        &AuthorizationUrlInputs {
+            authorization_endpoint: "https://auth.openai.com/api/accounts/authorize",
+            client_id: "dynamic_agent_client",
+            redirect_uri: "http://127.0.0.1:4321/callback",
+            state: "st",
+            pkce: &pkce,
+            scope: Some("openid offline_access"),
+            resource: "https://api.openai.com/v1",
+        },
+        &[
+            ("agent_name_hint", "FastMD Desktop"),
+            ("ext_agent_host_id", "urn:uuid:abc-123"),
+            ("   ", "ignored"),
+        ],
+    )
+    .expect("url must build");
+    assert!(url.contains("agent_name_hint=FastMD+Desktop"), "got {url}");
+    assert!(
+        url.contains("ext_agent_host_id=urn%3Auuid%3Aabc-123"),
+        "got {url}"
+    );
+    assert!(!url.contains("ignored"), "blank extra key must be skipped");
+}
+
+#[test]
+fn authorization_url_with_extra_params_rejects_empty_endpoint() {
+    let pkce = PkcePair::generate();
+    let err = build_authorization_url_with_extra_params(
+        &AuthorizationUrlInputs {
+            authorization_endpoint: "   ",
+            client_id: "c",
+            redirect_uri: "http://127.0.0.1:1/cb",
+            state: "s",
+            pkce: &pkce,
+            scope: None,
+            resource: "",
+        },
+        &[],
+    )
+    .expect_err("empty endpoint must fail");
+    assert!(matches!(err, OAuthError::Internal(_)), "got {err:?}");
+}
+
+#[test]
+fn pkce_and_state_debug_redact_secrets() {
+    let pkce = PkcePair::generate();
+    let state = State::generate();
+    let pkce_dbg = format!("{pkce:?}");
+    let state_dbg = format!("{state:?}");
+    assert!(!pkce_dbg.contains(&pkce.verifier));
+    assert!(pkce_dbg.contains("[REDACTED]"));
+    assert!(!state_dbg.contains(state.as_str()));
+    assert!(state_dbg.contains("[REDACTED]"));
+}

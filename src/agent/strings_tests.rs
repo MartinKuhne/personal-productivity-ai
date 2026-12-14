@@ -134,3 +134,26 @@ fn error_messages_are_non_empty_and_free_of_trailing_whitespace() {
         );
     }
 }
+
+#[test]
+fn oauth_and_chatgpt_error_messages_are_non_empty_and_trimmed() {
+    for (name, message) in [
+        ("ERR_OAUTH_NOT_SIGNED_IN", ERR_OAUTH_NOT_SIGNED_IN),
+        ("ERR_CHATGPT_NOT_SIGNED_IN", ERR_CHATGPT_NOT_SIGNED_IN),
+        ("ERR_CHATGPT_AUTH_EXPIRED", ERR_CHATGPT_AUTH_EXPIRED),
+        ("ERR_CHATGPT_NO_REFRESH_TOKEN", ERR_CHATGPT_NO_REFRESH_TOKEN),
+        ("ERR_CHATGPT_RATE_LIMITED", ERR_CHATGPT_RATE_LIMITED),
+        ("ERR_CHATGPT_SIGN_IN_FAILED", ERR_CHATGPT_SIGN_IN_FAILED),
+    ] {
+        assert!(!message.is_empty(), "{name} must not be empty");
+        assert_eq!(
+            message,
+            message.trim_end(),
+            "{name} must not carry trailing whitespace: {message:?}"
+        );
+    }
+    assert_eq!(
+        crate::lib::oauth::OAuthError::NotSignedIn.to_string(),
+        ERR_OAUTH_NOT_SIGNED_IN
+    );
+}

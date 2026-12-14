@@ -1,49 +1,82 @@
-//! OAuth client registration strategies (MCP spec §4.4).
+//! OAuth client registration strategies (RFC 7591 / MCP spec §4.4).
 //!
-//! The spec lists four strategies in priority order:
+//! Resolves OAuth client credentials in priority order:
 //!
-//! 1. **Pre-registered** — the user (or operator) supplies a
-//!    client_id (and optionally a client_secret) out of band.
-//!    The credentials live in the MCP server config.
-//! 2. **Client ID Metadata Documents (CIDM)** — the client hosts
-//!    a metadata document at an HTTPS URL; that URL IS the
-//!    `client_id`. Servers that support it (signalled by
-//!    `client_id_metadata_document_supported: true` in their
-//!    metadata) treat the URL as the client_id and fetch the
-//!    document to learn `redirect_uris` and other client
-//!    metadata.
-//! 3. **Dynamic Client Registration (RFC 7591)** — the client
-//!    POSTs a registration request to the server's
-//!    `registration_endpoint` and receives a client_id (and
-//!    possibly a client_secret).
-//! 4. **Manual** — prompt the user to register. Out of scope
-//!    for this round; we surface a clear error instead.
+//! 1. **Pre-registered** — caller supplies a `client_id` (and optionally a
+//!    `client_secret`) out of band.
+//! 2. **Client ID Metadata Documents (CIDM)** — reserved slot for hosted
+//!    metadata documents.
+//! 3. **Dynamic Client Registration (RFC 7591)** — POSTs a registration
+//!    request to the server's `registration_endpoint`.
+//! 4. **Manual** — returns a clear [`OAuthError::ClientRegistration`] error.
 //!
-//! This module implements 1, 2 (scaffolding only — we don't
-//! actually host a CIDM document yet), and 3. Strategy 2 is
-//! wired in as a stub that selects the URL as the client_id;
-//! full hosting of the document is a future round.
 //! Unit tests live in the sibling `client_tests.rs` sidecar.
 
 use std::collections::HashMap;
+use std::fmt;
 
-use super::super::session::{CLIENT_NAME, CLIENT_TITLE, CLIENT_VERSION};
 use super::types::{
     AuthorizationServerMetadata, ClientRegistrationRequest, ClientRegistrationResponse, OAuthError,
 };
 
-use super::flow::PreRegisteredClient;
+/// Placeholder used when redacting client secrets in [`fmt::Debug`] output (`[NFR-009]`).
+const REDACTED: &str = "[REDACTED]";
 
-/// Resolved OAuth client ready to use. `client_id` is what we
-/// pass on the auth + token requests. `client_secret` is only
-/// present for confidential clients (which we are not by
-/// default). `extra_headers` carries any per-client headers the
-/// caller should attach to the token request (e.g. DPoP, mTLS).
-#[derive(Debug, Clone)]
-pub struct OAuthClient {
+/// Software identifier sent during RFC 7591 Dynamic Client Registration.
+const CLIENT_NAME: &str = "fastmd";
+
+/// Human-readable client title sent during RFC 7591 Dynamic Client Registration.
+const CLIENT_TITLE: &str = "FastMD";
+
+/// Crate version sent during RFC 7591 Dynamic Client Registration.
+const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Pre-registered OAuth client credentials supplied out of band.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PreRegisteredClient {
+    /// Pre-registered OAuth `client_id`.
     pub client_id: String,
+    /// Optional OAuth `client_secret` for confidential clients.
     pub client_secret: Option<String>,
+}
+
+impl fmt::Debug for PreRegisteredClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreRegisteredClient")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| REDACTED),
+            )
+            .finish()
+    }
+}
+
+/// Resolved OAuth client ready to use. `client_id` is passed on the
+/// authorization and token requests. `client_secret` is only present
+/// for confidential clients. `extra_headers` carries any per-client
+/// headers the caller should attach to the token request.
+#[derive(Clone)]
+pub struct OAuthClient {
+    /// Resolved OAuth `client_id`.
+    pub client_id: String,
+    /// Optional OAuth `client_secret` for confidential clients.
+    pub client_secret: Option<String>,
+    /// Extra HTTP headers to attach to token endpoint requests.
     pub extra_headers: HashMap<String, String>,
+}
+
+impl fmt::Debug for OAuthClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthClient")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("extra_header_count", &self.extra_headers.len())
+            .finish()
+    }
 }
 
 impl OAuthClient {
@@ -62,12 +95,7 @@ impl OAuthClient {
                 extra_headers: HashMap::new(),
             });
         }
-        // 2. Client ID Metadata Document. The server signals
-        //    support via `client_id_metadata_document_supported`.
-        //    We don't host such a document today; if the user
-        //    has supplied one in config, the pre-registered
-        //    branch above is the right entry point. This branch
-        //    is here so the priority order is explicit.
+        // 2. Client ID Metadata Document (future).
         // 3. Dynamic Client Registration.
         if as_metadata.registration_endpoint.is_some() {
             return register_dynamic(as_metadata, resource);
@@ -143,10 +171,6 @@ fn register_dynamic(
     };
     let body = serde_json::to_string(&request)
         .map_err(|e| OAuthError::Internal(format!("serialize registration request: {e}")))?;
-    // reqwest's blocking client does not raise on 4xx/5xx by default,
-    // so the response is always available for body inspection. We
-    // branch on the status code so the OAuth error body can still
-    // be parsed out of a 4xx response.
     let resp = reqwest::blocking::Client::new()
         .post(endpoint)
         .header("Accept", "application/json")
