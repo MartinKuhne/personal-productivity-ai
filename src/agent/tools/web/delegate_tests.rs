@@ -488,13 +488,13 @@ fn test_tool_web_delegate_routes_chatgpt_oauth_through_llm_client() {
     );
 
     let err = tool_web_delegate(&config, "research rust", &cache)
-        .expect_err("Wave 1 ChatGptOAuth transport returns pending integration error");
+        .expect_err("ChatGptOAuth without configured token store dir returns config error");
     assert!(
         !err.contains("API key not set"),
         "ChatGptOAuth must pass select_chat_model without static API key, got: {err}"
     );
     assert!(
-        err.contains("ChatGPT OAuth transport pending integration"),
-        "web_delegate must route through LLMClient transport, got: {err}"
+        err.contains(crate::strings::ERR_CHATGPT_NOT_SIGNED_IN),
+        "web_delegate must route through wired ChatGptOAuth LLMClient transport, got: {err}"
     );
 }

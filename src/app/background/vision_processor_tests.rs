@@ -291,15 +291,15 @@ async fn test_process_image_routes_chatgpt_oauth_through_llm_client() {
         Some(temp_dir.path().to_path_buf()),
     )
     .await
-    .expect_err("Wave 1 ChatGptOAuth vision request must hit pending integration error");
+    .expect_err("signed-out ChatGptOAuth vision request must fail with not-signed-in error");
 
     assert!(
         err.contains("API request failed"),
         "expected standard vision error prefix, got: {err}"
     );
     assert!(
-        err.contains("ChatGPT OAuth transport pending integration"),
-        "vision_processor must route through LLMClient transport, got: {err}"
+        err.contains(crate::agent::strings::ERR_CHATGPT_NOT_SIGNED_IN),
+        "vision_processor must route through wired ChatGptOAuth LLMClient transport, got: {err}"
     );
 
     // Ensure background log entries were emitted (analyzing + error).
