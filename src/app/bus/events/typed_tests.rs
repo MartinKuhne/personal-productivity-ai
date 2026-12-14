@@ -33,6 +33,22 @@ fn from_mcp_auth_event_wraps_variant() {
 }
 
 #[test]
+fn from_llm_auth_event_wraps_variant() {
+    let ev: BackgroundEvent = LlmAuthEvent::Completed {
+        provider: "openai_chatgpt".to_owned(),
+        error: Some("cancelled".to_owned()),
+    }
+    .into();
+    assert!(matches!(
+        ev,
+        BackgroundEvent::LlmAuth(LlmAuthEvent::Completed {
+            ref provider,
+            error: Some(ref msg),
+        }) if provider == "openai_chatgpt" && msg == "cancelled"
+    ));
+}
+
+#[test]
 fn sender_calls_repaint_callback_after_delivery() {
     let (tx, mut rx) = tokio::sync::broadcast::channel(16);
     let sender = BackgroundEventSender::new(tx);

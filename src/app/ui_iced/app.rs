@@ -2035,7 +2035,7 @@ pub fn build_state(
     let (mut panes, band) = layout::middle_band_state();
     layout::apply_pane_widths(&mut panes, &band, &layout, viewport.width);
 
-    let app = FastMdApp::from_parts(
+    let mut app = FastMdApp::from_parts(
         crate::orchestrator::AppOrchestrator {
             content_libraries: config.content_libraries.clone(),
             rx: inert_rx,
@@ -2081,6 +2081,7 @@ pub fn build_state(
         layout,
         persisted,
     );
+    app.orchestrator.refresh_llm_auth_status();
 
     // The view-model half is seeded here so `view` is renderable from the
     // very first frame; every later frame re-snapshots it at the end of

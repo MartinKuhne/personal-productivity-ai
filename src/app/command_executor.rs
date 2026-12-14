@@ -431,6 +431,110 @@ impl AppOrchestrator {
                     .mcp_manager()
                     .mark_needs_auth(&name, false);
             }
+            UserCommand::StartLlmOAuth(provider) => {
+                if self.dialogs.is_llm_oauth_in_progress(&provider) {
+                    return;
+                }
+                self.dialogs.set_llm_oauth_in_progress(&provider);
+                self.record_llm_auth_log(crate::ui::strings::LLM_OAUTH_SIGN_IN_STARTED.to_string());
+
+                let Some(dir) = self.llm_oauth_token_store_dir() else {
+                    tracing::error!(
+                        error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_STORE_FAILED,
+                        provider = %provider,
+                        "No configuration directory available for LLM OAuth token storage"
+                    );
+                    let _ = self.tx.send(
+                        crate::bus::events::typed::LlmAuthEvent::Completed {
+                            provider,
+                            error: Some(crate::ui::strings::LLM_OAUTH_NO_CONFIG_DIR.to_string()),
+                        }
+                        .into(),
+                    );
+                    return;
+                };
+
+                let oauth_cfg = self.chatgpt_oauth_config();
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let error = match crate::agent::lib::llm_oauth::ChatGptOAuthClient::open_in_dir(
+                        &dir, oauth_cfg,
+                    ) {
+                        Ok(client) => match crate::agent::tools::blocking::block_on(async {
+                            client.sign_in().await
+                        }) {
+                            Ok(_token) => {
+                                tracing::info!(provider = %provider, "LLM OAuth flow completed");
+                                None
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_SIGN_IN_FAILED,
+                                    provider = %provider,
+                                    error = %err,
+                                    "LLM OAuth flow failed"
+                                );
+                                Some(err.to_string())
+                            }
+                        },
+                        Err(err) => {
+                            tracing::error!(
+                                error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_STORE_FAILED,
+                                provider = %provider,
+                                error = %err,
+                                "Failed to open LLM OAuth token store"
+                            );
+                            Some(err.to_string())
+                        }
+                    };
+                    let _ = tx.send(
+                        crate::bus::events::typed::LlmAuthEvent::Completed { provider, error }
+                            .into(),
+                    );
+                });
+            }
+            UserCommand::SignOutLlmOAuth(provider) => {
+                if let Some(dir) = self.llm_oauth_token_store_dir() {
+                    let oauth_cfg = self.chatgpt_oauth_config();
+                    match crate::agent::lib::llm_oauth::ChatGptOAuthClient::open_in_dir(
+                        &dir, oauth_cfg,
+                    )
+                    .and_then(|client| client.sign_out())
+                    {
+                        Ok(()) => {
+                            self.dialogs.set_llm_signed_in(&provider, false);
+                            tracing::info!(
+                                provider = %provider,
+                                "Cleared LLM OAuth credentials on sign-out"
+                            );
+                            self.record_llm_auth_log(
+                                crate::ui::strings::LLM_OAUTH_SIGNED_OUT.to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            self.dialogs.set_llm_signed_in(&provider, false);
+                            tracing::error!(
+                                error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_STORE_FAILED,
+                                provider = %provider,
+                                error = %err,
+                                "Failed to clear LLM OAuth credentials on sign-out"
+                            );
+                            self.record_llm_auth_log(
+                                crate::ui::strings::format_llm_oauth_sign_out_failed(
+                                    &err.to_string(),
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    self.dialogs.set_llm_signed_in(&provider, false);
+                    tracing::info!(
+                        provider = %provider,
+                        "Signed out of LLM OAuth provider (no token store directory configured)"
+                    );
+                    self.record_llm_auth_log(crate::ui::strings::LLM_OAUTH_SIGNED_OUT.to_string());
+                }
+            }
             UserCommand::StartBatch {
                 config,
                 prompt_text,

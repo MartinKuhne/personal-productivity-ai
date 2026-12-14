@@ -941,3 +941,95 @@ fn submenu_label_uses_the_required_right_arrow_cue() {
         "Windows... >"
     );
 }
+
+#[test]
+fn view_model_snapshots_chatgpt_oauth_flags() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+    use crate::config::LlmBackendKind;
+
+    let default_vm = view_model_with_models();
+    assert!(!default_vm.chatgpt_oauth_configured);
+    assert!(!default_vm.chatgpt_signed_in);
+    assert!(!default_vm.chatgpt_signing_in);
+
+    let mut models = HashMap::new();
+    models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            ..Default::default()
+        },
+    );
+    let mut app = test_app_with_config(AppConfig {
+        models,
+        ..AppConfig::default()
+    });
+    app.orchestrator
+        .dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, true);
+    app.orchestrator
+        .dialogs
+        .set_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY);
+
+    let vm = TopBarViewModel::from_app(&app);
+    assert!(vm.chatgpt_oauth_configured);
+    assert!(vm.chatgpt_signed_in);
+    assert!(vm.chatgpt_signing_in);
+}
+
+#[test]
+fn build_menu_entries_appends_chatgpt_auth_entry_by_state() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let base = view_model_with_models();
+    let base_chat_entries: Vec<MenuEntry> = build_menu_entries(&base)
+        .into_iter()
+        .filter(|e| e.section == MenuSection::ChatModels)
+        .collect();
+    assert_eq!(
+        base_chat_entries.len(),
+        2,
+        "default config must not append any ChatGPT auth row"
+    );
+
+    let mut sign_in_vm = base.clone();
+    sign_in_vm.chatgpt_oauth_configured = true;
+    let sign_in_entries: Vec<MenuEntry> = build_menu_entries(&sign_in_vm)
+        .into_iter()
+        .filter(|e| e.section == MenuSection::ChatModels)
+        .collect();
+    let last = sign_in_entries.last().expect("sign-in entry");
+    assert_eq!(last.label, strings::MENU_SIGN_IN_CHATGPT);
+    assert_eq!(
+        last.kind,
+        MenuEntryKind::Action(UserCommand::StartLlmOAuth(
+            OPENAI_CHATGPT_PROVIDER_KEY.to_string()
+        ))
+    );
+
+    let mut signing_in_vm = sign_in_vm.clone();
+    signing_in_vm.chatgpt_signing_in = true;
+    let signing_in_entries: Vec<MenuEntry> = build_menu_entries(&signing_in_vm)
+        .into_iter()
+        .filter(|e| e.section == MenuSection::ChatModels)
+        .collect();
+    let last = signing_in_entries.last().expect("signing-in entry");
+    assert_eq!(last.label, strings::MENU_SIGNING_IN_CHATGPT);
+    assert_eq!(last.kind, MenuEntryKind::Placeholder);
+
+    let mut sign_out_vm = sign_in_vm;
+    sign_out_vm.chatgpt_signed_in = true;
+    let sign_out_entries: Vec<MenuEntry> = build_menu_entries(&sign_out_vm)
+        .into_iter()
+        .filter(|e| e.section == MenuSection::ChatModels)
+        .collect();
+    let last = sign_out_entries.last().expect("sign-out entry");
+    assert_eq!(last.label, strings::MENU_SIGN_OUT_CHATGPT);
+    assert_eq!(
+        last.kind,
+        MenuEntryKind::Action(UserCommand::SignOutLlmOAuth(
+            OPENAI_CHATGPT_PROVIDER_KEY.to_string()
+        ))
+    );
+}

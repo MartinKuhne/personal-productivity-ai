@@ -2647,6 +2647,12 @@ fn apply_background_event(state: &mut AppState, event: &BackgroundEvent) {
                 .orchestrator
                 .handle_mcp_auth_event(auth_event.clone());
         }
+        BackgroundEvent::LlmAuth(auth_event) => {
+            state
+                .app
+                .orchestrator
+                .handle_llm_auth_event(auth_event.clone());
+        }
     }
 }
 
@@ -2688,6 +2694,7 @@ fn apply_config_arrival(state: &mut AppState, config: &AppConfig) {
         .map(|lib| lib.name.clone())
         .collect();
     state.app.orchestrator.config = config.clone();
+    state.app.orchestrator.refresh_llm_auth_status();
     tracing::info!(
         name = "config.arrived",
         "FastMdApp populated from ConfigArrived event"
