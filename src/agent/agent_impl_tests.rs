@@ -1235,9 +1235,217 @@ fn test_run_agent_chatgpt_oauth_passes_api_key_check_without_api_key() {
     assert!(
         events.iter().any(|e| matches!(
             e,
-            AgentObserverEvent::Failed(err) if err.contains("ChatGPT OAuth transport pending integration")
+            AgentObserverEvent::Failed(err) if err.contains(crate::strings::ERR_CHATGPT_NOT_SIGNED_IN)
         )),
-        "Wave 1 ChatGptOAuth must reach LLMClient pending integration error; events: {:?}",
+        "ChatGptOAuth without configured token store dir must fail with not-signed-in config error; events: {:?}",
         events
+    );
+}
+
+#[test]
+fn test_run_agent_chatgpt_oauth_end_to_end_multi_turn_tool_call_and_sse() {
+    use crate::config::LlmBackendKind;
+    use crate::lib::llm_oauth::{LLM_TOKEN_STORE_FILE_NAME, OPENAI_CHATGPT_PROVIDER_KEY};
+    use crate::lib::oauth::{StoredToken, TokenStore};
+    use std::collections::HashMap;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = TokenStore::open_named(dir.path(), LLM_TOKEN_STORE_FILE_NAME).unwrap();
+    let future_exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3600;
+    store.put(
+        OPENAI_CHATGPT_PROVIDER_KEY,
+        StoredToken {
+            access_token: "e2e-oauth-access-token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: Some(future_exp),
+            refresh_token: Some("e2e-refresh-token".to_string()),
+            scope: vec!["openid".to_string(), "offline_access".to_string()],
+            client_id: None,
+            issuer: None,
+        },
+    );
+    store.flush().unwrap();
+
+    // Drive wiremock on a dedicated runtime outside LLMClient's OnceLock runtime.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+
+        // Turn 1: Responses API returns a function_call item for `read_tags`.
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(header("authorization", "Bearer e2e-oauth-access-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "resp_turn_1",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_oauth_1",
+                    "name": "read_tags",
+                    "arguments": "{}"
+                }],
+                "usage": {
+                    "input_tokens": 50,
+                    "output_tokens": 12,
+                    "total_tokens": 62
+                }
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Turn 2: Responses API returns SSE stream with reasoning + assistant text + usage.
+        let turn2_sse = concat!(
+            "event: response.reasoning_summary_text.delta\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Inspected workspace tags.\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Tags checked via \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ChatGPT OAuth!\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_turn_2\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":120,\"output_tokens\":30,\"total_tokens\":150,\"input_tokens_details\":{\"cached_tokens\":40},\"output_tokens_details\":{\"reasoning_tokens\":12}}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/responses"))
+            .and(header("authorization", "Bearer e2e-oauth-access-token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(turn2_sse, "text/event-stream"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        server
+    });
+
+    let mut models = HashMap::new();
+    models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: format!("{}/responses", server.uri()),
+            api_key: String::new(),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    let config = AgentConfigBuilder::new()
+        .with_config_path(dir.path().join("config.yaml"))
+        .with_models(models)
+        .build();
+    let (mut ctx, recorded) = make_ctx(config);
+    ctx.system_prompts = vec!["You are FastMD test assistant.".to_string()];
+
+    let (history, final_turn) = run_agent(ctx);
+    assert_eq!(
+        final_turn, 2,
+        "must complete in 2 turns (tool call + final)"
+    );
+    assert!(!history.is_empty());
+
+    let events = collect_observer_events(&recorded, std::time::Duration::from_secs(5));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentObserverEvent::SessionStarted)),
+        "expected SessionStarted; events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentObserverEvent::ToolCallStarted { id, name, .. }
+                if id == "call_oauth_1" && name == "read_tags"
+        )),
+        "expected ToolCallStarted for read_tags; events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentObserverEvent::ToolResult { id, name, .. }
+                if id == "call_oauth_1" && name == "read_tags"
+        )),
+        "expected ToolResult for read_tags; events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentObserverEvent::Thinking(text) if text.contains("Inspected workspace tags.")
+        )),
+        "expected Thinking reasoning from SSE; events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentObserverEvent::ContentDelta(text)
+                if text.contains("Tags checked via ChatGPT OAuth!")
+        )),
+        "expected ContentDelta from SSE; events: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentObserverEvent::TokenUsage(u)
+                if u.prompt_tokens == 120
+                    && u.completion_tokens == 30
+                    && u.total_tokens == 150
+                    && u.cached_tokens == Some(40)
+                    && u.reasoning_tokens == Some(12)
+        )),
+        "expected Turn 2 TokenUsage from Responses SSE; events: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentObserverEvent::Status(AgentStatus::Done))),
+        "expected Status(Done); events: {events:?}"
+    );
+
+    // Inspect both Responses API wire requests received by wiremock.
+    let requests = rt.block_on(server.received_requests()).unwrap();
+    assert_eq!(requests.len(), 2, "expected exactly 2 Responses API turns");
+
+    let req1: serde_json::Value = requests[0].body_json().unwrap();
+    assert_eq!(req1["model"], "gpt-5");
+    assert_eq!(req1["stream"], true);
+    assert_eq!(req1["instructions"], "You are FastMD test assistant.");
+    assert!(
+        req1["tools"].as_array().is_some_and(|a| !a.is_empty()),
+        "turn 1 must send flattened tools: {req1}"
+    );
+
+    let req2: serde_json::Value = requests[1].body_json().unwrap();
+    let turn2_input = req2["input"]
+        .as_array()
+        .expect("turn 2 must carry input array");
+    assert!(
+        turn2_input.iter().any(|item| {
+            item.get("type").and_then(|v| v.as_str()) == Some("function_call")
+                && item.get("call_id").and_then(|v| v.as_str()) == Some("call_oauth_1")
+                && item.get("name").and_then(|v| v.as_str()) == Some("read_tags")
+        }),
+        "turn 2 input must carry prior function_call item: {req2}"
+    );
+    assert!(
+        turn2_input.iter().any(|item| {
+            item.get("type").and_then(|v| v.as_str()) == Some("function_call_output")
+                && item.get("call_id").and_then(|v| v.as_str()) == Some("call_oauth_1")
+                && item
+                    .get("output")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains(crate::datamark::EXTERNAL_DATA_START))
+        }),
+        "turn 2 input must carry datamarked function_call_output item: {req2}"
     );
 }

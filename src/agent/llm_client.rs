@@ -9,6 +9,14 @@
 use crate::config::{AgentConfig, LlmBackendKind, LlmConfig};
 use crate::error::AgentError;
 use crate::events::TokenUsageInfo;
+use crate::lib::llm_oauth::{ChatGptOAuthClient, ChatGptOAuthConfig};
+use crate::lib::oauth::OAuthError;
+use crate::llm::responses_api::{
+    DEFAULT_CHATGPT_RESPONSES_URL, build_responses_request, send_responses_request,
+};
+use crate::strings::{
+    ERR_CHATGPT_AUTH_EXPIRED, ERR_CHATGPT_NOT_SIGNED_IN, ERR_CHATGPT_RATE_LIMITED,
+};
 use async_openai::{Client, config::OpenAIConfig, error::OpenAIError};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -18,6 +26,18 @@ const REDACTED: &str = "[REDACTED]";
 
 /// Default placeholder API key shipped in example configurations.
 const PLACEHOLDER_API_KEY: &str = "your-api-key-here";
+
+/// `[NFR-004]` error code emitted when a ChatGPT OAuth request has no configured token store directory.
+pub const ERR_CODE_CHATGPT_STORE_MISSING: &str = "LLM-CLIENT-4001";
+
+/// `[NFR-004]` error code emitted when opening the token store or fetching a ChatGPT OAuth access token fails.
+pub const ERR_CODE_CHATGPT_AUTH_FAILED: &str = "LLM-CLIENT-4002";
+
+/// `[NFR-004]` error code emitted when reactive refresh or post-refresh retry fails with HTTP 401.
+pub const ERR_CODE_CHATGPT_AUTH_EXPIRED: &str = "LLM-CLIENT-4003";
+
+/// `[NFR-004]` error code emitted when the ChatGPT Responses API returns HTTP 429 rate limiting.
+pub const ERR_CODE_CHATGPT_RATE_LIMITED: &str = "LLM-CLIENT-4004";
 
 /// Parse an OpenAI- or Anthropic-shaped `usage` JSON object into [`TokenUsageInfo`].
 pub fn parse_usage_block(usage: &serde_json::Value) -> Option<TokenUsageInfo> {
@@ -114,6 +134,7 @@ pub struct LLMClient {
     transport: LlmTransport,
     model_name: String,
     max_tokens: u32,
+    oauth_token_endpoint: Option<String>,
 }
 
 /// Merge leading consecutive `role=system` messages into a single message.
@@ -180,7 +201,32 @@ impl LLMClient {
             transport,
             model_name: model_cfg.model.clone(),
             max_tokens,
+            oauth_token_endpoint: None,
         }
+    }
+
+    /// Override the Responses API endpoint URL and/or OAuth token endpoint for a
+    /// [`LlmTransport::ChatGptOAuth`] client.
+    ///
+    /// Primarily intended for local integration tests (e.g. pointing at `wiremock`
+    /// servers without touching live OpenAI endpoints) or custom OAuth gateways.
+    pub fn with_chatgpt_oauth_override(
+        mut self,
+        endpoint_url: Option<String>,
+        token_endpoint: Option<String>,
+    ) -> Self {
+        if let LlmTransport::ChatGptOAuth {
+            endpoint_url: ref mut ep,
+            ..
+        } = self.transport
+            && endpoint_url.is_some()
+        {
+            *ep = endpoint_url;
+        }
+        if token_endpoint.is_some() {
+            self.oauth_token_endpoint = token_endpoint;
+        }
+        self
     }
 
     /// Construct an `LLMClient` from an [`AgentConfig`].
@@ -299,11 +345,7 @@ impl LLMClient {
             .with_api_key(api_key)
             .with_api_base(api_url.trim_matches('"').trim_end_matches('/'));
 
-        let http_client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(60))
-            .timeout(std::time::Duration::from_secs(1800))
-            .build()
-            .map_err(|e| AgentError::NetworkError(e.to_string()))?;
+        let http_client = build_llm_http_client()?;
 
         let client = Client::build(http_client, config);
 
@@ -333,19 +375,199 @@ impl LLMClient {
 
     /// Execute a chat completion against the ChatGPT OAuth Responses API transport.
     ///
-    /// Isolated into its own helper so Wave 2 can wire `ChatGptOAuthClient` and
-    /// `send_responses_request` into this single method.
+    /// Resolves a valid OAuth bearer token from `token_store_dir` (never launching
+    /// a browser or falling back to platform-default user paths per `RUST-006` /
+    /// `RUST-024`), translates messages/tools into a Responses API payload, and
+    /// handles single-retry reactive refresh on HTTP 401, non-retrying HTTP 429
+    /// rate-limit mapping, and transient 5xx/timeout/network backoff retries.
     async fn chat_completion_chatgpt_oauth(
         &self,
-        _endpoint_url: Option<&str>,
-        _oauth_client_id: Option<&str>,
-        _token_store_dir: Option<&Path>,
-        _messages: &[serde_json::Value],
-        _tools: &serde_json::Value,
+        endpoint_url: Option<&str>,
+        oauth_client_id: Option<&str>,
+        token_store_dir: Option<&Path>,
+        messages: &[serde_json::Value],
+        tools: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
-        Err(AgentError::ConfigError(
-            "ChatGPT OAuth transport pending integration".to_string(),
-        ))
+        let dir = token_store_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                tracing::error!(
+                    name = "agent.llm.chatgpt_store_missing",
+                    error_code = ERR_CODE_CHATGPT_STORE_MISSING,
+                    "ChatGPT OAuth request aborted: no token store directory configured."
+                );
+                AgentError::ConfigError(format!(
+                    "{ERR_CHATGPT_NOT_SIGNED_IN} (no token store directory configured)"
+                ))
+            })?;
+
+        let mut oauth_cfg = ChatGptOAuthConfig::default();
+        if let Some(client_id) = oauth_client_id.map(str::trim).filter(|id| !id.is_empty()) {
+            oauth_cfg.client_id = client_id.to_string();
+        }
+        if let Some(token_ep) = self
+            .oauth_token_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|ep| !ep.is_empty())
+        {
+            oauth_cfg.token_endpoint = token_ep.to_string();
+        }
+
+        let oauth_client = ChatGptOAuthClient::open_in_dir(dir, oauth_cfg).map_err(|e| {
+            tracing::error!(
+                name = "agent.llm.chatgpt_store_open_failed",
+                error_code = ERR_CODE_CHATGPT_AUTH_FAILED,
+                error = %e,
+                "Failed to open ChatGPT OAuth token store."
+            );
+            AgentError::ConfigError(format!("{ERR_CHATGPT_AUTH_EXPIRED} ({e})"))
+        })?;
+
+        let token = fetch_chatgpt_access_token(&oauth_client).await?;
+        let http_client = build_llm_http_client()?;
+        let body =
+            build_responses_request(&self.model_name, messages, tools, self.max_tokens, true);
+        let target_url = endpoint_url
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(DEFAULT_CHATGPT_RESPONSES_URL);
+
+        match send_responses_with_retry(&http_client, target_url, &token, &body).await {
+            Ok(resp) => Ok(resp),
+            Err(AgentError::HttpError { status: 401, .. }) => {
+                self.retry_chatgpt_after_401(&oauth_client, &http_client, target_url, &body)
+                    .await
+            }
+            Err(AgentError::HttpError { status: 429, body }) => {
+                Err(map_chatgpt_rate_limit_error(&body))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Perform a single reactive OAuth token refresh after an HTTP 401 and retry
+    /// the Responses API request once with the refreshed bearer token.
+    async fn retry_chatgpt_after_401(
+        &self,
+        oauth_client: &ChatGptOAuthClient,
+        http_client: &reqwest::Client,
+        target_url: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError> {
+        tracing::warn!(
+            name = "agent.llm.chatgpt_401_refresh",
+            "ChatGPT Responses API returned HTTP 401; attempting single OAuth token refresh."
+        );
+        let refreshed_token = oauth_client
+            .force_refresh_access_token()
+            .await
+            .map_err(|e| {
+                tracing::error!(
+                    name = "agent.llm.chatgpt_force_refresh_failed",
+                    error_code = ERR_CODE_CHATGPT_AUTH_EXPIRED,
+                    error = %e,
+                    "ChatGPT OAuth force-refresh failed after HTTP 401."
+                );
+                AgentError::ConfigError(ERR_CHATGPT_AUTH_EXPIRED.to_string())
+            })?;
+
+        match send_responses_with_retry(http_client, target_url, &refreshed_token, body).await {
+            Ok(resp) => Ok(resp),
+            Err(AgentError::HttpError { status: 401, .. }) => {
+                tracing::error!(
+                    name = "agent.llm.chatgpt_401_after_refresh",
+                    error_code = ERR_CODE_CHATGPT_AUTH_EXPIRED,
+                    status = 401u16,
+                    "ChatGPT Responses API rejected refreshed OAuth token with HTTP 401."
+                );
+                Err(AgentError::ConfigError(
+                    ERR_CHATGPT_AUTH_EXPIRED.to_string(),
+                ))
+            }
+            Err(AgentError::HttpError { status: 429, body }) => {
+                Err(map_chatgpt_rate_limit_error(&body))
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+/// Build the shared `reqwest::Client` timeout profile for LLM API calls.
+fn build_llm_http_client() -> Result<reqwest::Client, AgentError> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(60))
+        .timeout(std::time::Duration::from_secs(1800))
+        .build()
+        .map_err(|e| AgentError::NetworkError(e.to_string()))
+}
+
+/// Retrieve a valid ChatGPT OAuth bearer token without ever opening a browser.
+async fn fetch_chatgpt_access_token(
+    oauth_client: &ChatGptOAuthClient,
+) -> Result<String, AgentError> {
+    oauth_client
+        .get_valid_access_token()
+        .await
+        .map_err(|e| match e {
+            OAuthError::NotSignedIn => {
+                AgentError::ConfigError(ERR_CHATGPT_NOT_SIGNED_IN.to_string())
+            }
+            other => {
+                tracing::error!(
+                    name = "agent.llm.chatgpt_token_fetch_failed",
+                    error_code = ERR_CODE_CHATGPT_AUTH_FAILED,
+                    error = %other,
+                    "Failed to acquire valid ChatGPT OAuth access token."
+                );
+                AgentError::ConfigError(format!("{ERR_CHATGPT_AUTH_EXPIRED} ({other})"))
+            }
+        })
+}
+
+/// Retry transient 5xx, timeout, and network errors on the ChatGPT Responses API
+/// while surfacing HTTP 401 and HTTP 429 immediately without burning retries.
+async fn send_responses_with_retry(
+    http_client: &reqwest::Client,
+    target_url: &str,
+    bearer_token: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, AgentError> {
+    retry_with_backoff_async_where(
+        || send_responses_request(http_client, target_url, bearer_token, body),
+        is_retryable_chatgpt_error,
+    )
+    .await
+}
+
+/// Predicate controlling retry eligibility for ChatGPT Responses API calls:
+/// retries transient 5xx, network, and timeout failures, but never retries HTTP 429.
+fn is_retryable_chatgpt_error(err: &AgentError) -> bool {
+    match err {
+        AgentError::HttpError { status: 429, .. } => false,
+        other => other.is_retryable(),
+    }
+}
+
+/// Map an HTTP 429 rate-limit response from the ChatGPT Responses API to a clean,
+/// user-facing error preserving any `Retry-After` detail from the response body.
+fn map_chatgpt_rate_limit_error(raw_body: &str) -> AgentError {
+    let trimmed = raw_body.trim();
+    tracing::error!(
+        name = "agent.llm.chatgpt_rate_limited",
+        error_code = ERR_CODE_CHATGPT_RATE_LIMITED,
+        status = 429u16,
+        detail = %trimmed,
+        "ChatGPT Responses API returned HTTP 429 rate limit."
+    );
+    let message = if trimmed.is_empty() {
+        ERR_CHATGPT_RATE_LIMITED.to_string()
+    } else {
+        format!("{ERR_CHATGPT_RATE_LIMITED} ({trimmed})")
+    };
+    AgentError::HttpError {
+        status: 429,
+        body: message,
     }
 }
 
@@ -403,23 +625,42 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, AgentError>>,
 {
-    retry_with_backoff_async_and_sleep(f, std::time::Duration::from_secs(10), |ms| async move {
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-    })
+    retry_with_backoff_async_where(f, AgentError::is_retryable).await
+}
+
+async fn retry_with_backoff_async_where<F, Fut, P, T>(
+    f: F,
+    should_retry: P,
+) -> Result<T, AgentError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, AgentError>>,
+    P: FnMut(&AgentError) -> bool,
+{
+    retry_with_backoff_async_and_sleep_where(
+        f,
+        should_retry,
+        std::time::Duration::from_secs(10),
+        |ms| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        },
+    )
     .await
 }
 
 /// Async backoff loop shared by [`retry_with_backoff_async`] with injectable
 /// `total_timeout` and `sleep` so the retry/backoff/cap logic is testable
 /// without waiting on real wall-clock sleeps.
-async fn retry_with_backoff_async_and_sleep<F, Fut, S, SFut, T>(
+async fn retry_with_backoff_async_and_sleep_where<F, Fut, P, S, SFut, T>(
     mut f: F,
+    mut should_retry: P,
     total_timeout: std::time::Duration,
     mut sleep: S,
 ) -> Result<T, AgentError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, AgentError>>,
+    P: FnMut(&AgentError) -> bool,
     S: FnMut(u64) -> SFut,
     SFut: Future<Output = ()>,
 {
@@ -430,7 +671,7 @@ where
     loop {
         match f().await {
             Ok(val) => return Ok(val),
-            Err(e) if e.is_retryable() && start.elapsed() < total_timeout => {
+            Err(e) if should_retry(&e) && start.elapsed() < total_timeout => {
                 tracing::warn!(
                     name = "agent.api.retry",
                     error = %e,
@@ -456,11 +697,12 @@ where
     F: FnMut() -> Result<T, AgentError>,
     S: FnMut(u64),
 {
-    get_runtime().block_on(retry_with_backoff_async_and_sleep(
+    get_runtime().block_on(retry_with_backoff_async_and_sleep_where(
         || {
             let res = f();
             async move { res }
         },
+        AgentError::is_retryable,
         total_timeout,
         |ms| {
             sleep(ms);
