@@ -541,9 +541,9 @@ fn scroll_to_header_records_the_target_heading_id() {
     );
 }
 
-/// Reads the three dialog flags a dialog command is expected to touch, as
-/// `(batch, tools, about)`.
-type DialogFlags = fn(&Dialogs) -> (bool, bool, bool);
+/// Reads the four dialog flags a dialog command is expected to touch, as
+/// `(batch, tools, about, options)`.
+type DialogFlags = fn(&Dialogs) -> (bool, bool, bool, bool);
 
 #[test]
 fn open_dialog_commands_set_the_matching_dialog_flag_only() {
@@ -553,6 +553,7 @@ fn open_dialog_commands_set_the_matching_dialog_flag_only() {
                 d.batch_dialog_open,
                 d.tools_dialog_open,
                 d.about_dialog_open,
+                d.options_dialog_open,
             )
         }),
         ("OpenToolsDialog", UserCommand::OpenToolsDialog, |d| {
@@ -560,6 +561,7 @@ fn open_dialog_commands_set_the_matching_dialog_flag_only() {
                 d.batch_dialog_open,
                 d.tools_dialog_open,
                 d.about_dialog_open,
+                d.options_dialog_open,
             )
         }),
         ("OpenAboutDialog", UserCommand::OpenAboutDialog, |d| {
@@ -567,28 +569,38 @@ fn open_dialog_commands_set_the_matching_dialog_flag_only() {
                 d.batch_dialog_open,
                 d.tools_dialog_open,
                 d.about_dialog_open,
+                d.options_dialog_open,
+            )
+        }),
+        ("OpenOptionsDialog", UserCommand::OpenOptionsDialog, |d| {
+            (
+                d.batch_dialog_open,
+                d.tools_dialog_open,
+                d.about_dialog_open,
+                d.options_dialog_open,
             )
         }),
     ];
 
     for (name, cmd, flags) in cases {
         let mut orch = harness();
-        let (before_batch, before_tools, before_about) = flags(&orch.dialogs);
+        let (before_batch, before_tools, before_about, before_options) = flags(&orch.dialogs);
         assert!(
-            !(before_batch || before_tools || before_about),
+            !(before_batch || before_tools || before_about || before_options),
             "{name}: no dialog may start open"
         );
 
         orch.apply_user_command(cmd);
 
-        let (batch, tools, about) = flags(&orch.dialogs);
+        let (batch, tools, about, options) = flags(&orch.dialogs);
         assert!(
-            batch || tools || about,
+            batch || tools || about || options,
             "{name}: exactly one dialog must be open afterwards"
         );
         assert_eq!(batch, name == "OpenBatchDialog", "{name}: batch flag");
         assert_eq!(tools, name == "OpenToolsDialog", "{name}: tools flag");
         assert_eq!(about, name == "OpenAboutDialog", "{name}: about flag");
+        assert_eq!(options, name == "OpenOptionsDialog", "{name}: options flag");
     }
 }
 
@@ -1714,6 +1726,217 @@ fn cancel_batch_closes_the_dialog() {
     orch.apply_user_command(UserCommand::CancelBatch);
 
     assert!(!orch.dialogs.batch_dialog_open);
+}
+
+// ---------------------------------------------------------------------------
+// Options dialog (surface A / F)
+// ---------------------------------------------------------------------------
+
+fn sample_options_update() -> crate::ui::options::OptionsUpdate {
+    let mut models = std::collections::HashMap::new();
+    models.insert(
+        "kept".to_string(),
+        crate::config::LlmConfig {
+            model: "kept-model".to_string(),
+            api_url: "https://api.example.com/v1".to_string(),
+            api_key: "sk-kept".to_string(),
+            cost: Some(2),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+
+    let mut jmap_clients = std::collections::HashMap::new();
+    jmap_clients.insert(
+        "mail".to_string(),
+        crate::config::JmapClient {
+            url: "https://jmap.example.com".to_string(),
+            token: "jmap-tok".to_string(),
+        },
+    );
+
+    let mut caldav_clients = std::collections::HashMap::new();
+    caldav_clients.insert(
+        "cal".to_string(),
+        crate::config::CalDavClient {
+            url: "https://caldav.example.com".to_string(),
+            username: "alice".to_string(),
+            password: "cal-pass".to_string(),
+        },
+    );
+
+    let content_libraries = vec![
+        ContentLibrary {
+            root_folder: "/vault/notes".to_string(),
+            name: "Notes".to_string(),
+            kind: "text".to_string(),
+            readonly: false,
+            priority: 1,
+        },
+        ContentLibrary {
+            root_folder: "/vault/media".to_string(),
+            name: "Media".to_string(),
+            kind: "image".to_string(),
+            readonly: true,
+            priority: 2,
+        },
+    ];
+
+    crate::ui::options::OptionsUpdate {
+        models,
+        searxng_url: Some("https://searx.example.com".to_string()),
+        jmap_clients,
+        caldav_clients,
+        content_libraries,
+        inline_editor_enabled: true,
+        table_width_strategy: DeficitStrategy::LagrangePenalty.to_config().to_string(),
+    }
+}
+
+#[test]
+fn save_options_updates_seven_fields_preserves_untouched_config_persists_and_propagates() {
+    let mut orch = with_mcp_server(harness(), "docs-mcp");
+    let storage = Arc::new(InMemoryConfigStorage::new());
+    orch.config_storage = storage.clone();
+    orch.dialogs.options_dialog_open = true;
+    orch.selection.tree_dirty = false;
+
+    // Populate untouched fields to verify none are clobbered by SaveOptions.
+    orch.config.system_prompt_extension = Some("Always be concise.".to_string());
+    orch.config.system_library_name = Some("Brain".to_string());
+    orch.config.pdf_converter_command = Some(vec!["pdftotext".to_string()]);
+    orch.config.csv_db_path = Some("/data/csv".to_string());
+    orch.config
+        .feature_flags
+        .insert("experimentalFlag".to_string(), true);
+    orch.config.max_tokens = 16384;
+    orch.config.tool_groups.browser = true;
+    orch.config.browser.headless = false;
+    orch.config.trello_client = Some(crate::config::TrelloClient {
+        token: "t-tok".to_string(),
+        api_key: "t-key".to_string(),
+    });
+    orch.config.discord = Some(crate::config::DiscordConfig {
+        bot_token: Some("d-tok".to_string()),
+        ..crate::config::DiscordConfig::default()
+    });
+    orch.config.qdrant_url = Some("http://localhost:6334".to_string());
+    orch.config.qdrant_api_key = Some("q-key".to_string());
+    orch.config.qdrant_collection = Some("my_chunks".to_string());
+    orch.config.web_fetch_allow_private_networks = true;
+    orch.config.selected_chat_model = Some("kept".to_string());
+
+    let update = sample_options_update();
+    orch.apply_user_command(UserCommand::SaveOptions(Box::new(update.clone())));
+
+    // Dialog closed & all 7 edited fields applied.
+    assert!(!orch.dialogs.options_dialog_open);
+    assert_eq!(orch.config.models, update.models);
+    assert_eq!(orch.config.searxng_url, update.searxng_url);
+    assert_eq!(orch.config.jmap_clients, update.jmap_clients);
+    assert_eq!(orch.config.caldav_clients, update.caldav_clients);
+    assert_eq!(orch.config.content_libraries, update.content_libraries);
+    assert_eq!(
+        orch.config.inline_editor_enabled,
+        update.inline_editor_enabled
+    );
+    assert_eq!(
+        orch.config.table_width_strategy,
+        update.table_width_strategy
+    );
+
+    // Valid selected_chat_model survives.
+    assert_eq!(orch.config.selected_chat_model.as_deref(), Some("kept"));
+
+    // Untouched fields preserved verbatim.
+    assert_eq!(
+        orch.config.system_prompt_extension.as_deref(),
+        Some("Always be concise.")
+    );
+    assert_eq!(orch.config.system_library_name.as_deref(), Some("Brain"));
+    assert_eq!(
+        orch.config.pdf_converter_command.as_deref(),
+        Some(&["pdftotext".to_string()][..])
+    );
+    assert_eq!(orch.config.csv_db_path.as_deref(), Some("/data/csv"));
+    assert_eq!(
+        orch.config.feature_flags.get("experimentalFlag"),
+        Some(&true)
+    );
+    assert_eq!(orch.config.max_tokens, 16384);
+    assert!(orch.config.tool_groups.browser);
+    assert!(!orch.config.browser.headless);
+    assert!(orch.config.mcp_servers.contains_key("docs-mcp"));
+    assert!(orch.config.trello_client.is_some());
+    assert!(orch.config.discord.is_some());
+    assert_eq!(
+        orch.config.qdrant_url.as_deref(),
+        Some("http://localhost:6334")
+    );
+    assert_eq!(orch.config.qdrant_api_key.as_deref(), Some("q-key"));
+    assert_eq!(orch.config.qdrant_collection.as_deref(), Some("my_chunks"));
+    assert!(orch.config.web_fetch_allow_private_networks);
+
+    // Live subsystem propagation.
+    assert!(orch.inline_editor_enabled);
+    assert_eq!(orch.content_libraries, update.content_libraries);
+    assert!(orch.selection.tree_dirty);
+    assert_eq!(
+        orch.dialogs.batch_dialog_config.available_dirs,
+        vec![PathBuf::from("/vault/notes"), PathBuf::from("/vault/media")]
+    );
+    assert_eq!(
+        orch.dialogs.batch_dialog_config.available_dir_labels,
+        vec!["Notes".to_string(), "Media".to_string()]
+    );
+    let agent_cfg = orch.agent.agent_config();
+    assert_eq!(agent_cfg.models(), &update.models);
+    assert_eq!(agent_cfg.searxng_url(), Some("https://searx.example.com"));
+    assert_eq!(agent_cfg.jmap_clients(), &update.jmap_clients);
+    assert_eq!(agent_cfg.caldav_clients(), &update.caldav_clients);
+    assert_eq!(
+        agent_cfg.content_libraries(),
+        update.content_libraries.as_slice()
+    );
+
+    // Persisted once via injected storage handler.
+    let saved = storage.saved_configs();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].models, update.models);
+    assert_eq!(saved[0].searxng_url, update.searxng_url);
+    assert_eq!(saved[0].content_libraries, update.content_libraries);
+}
+
+#[test]
+fn save_options_clears_selected_chat_model_when_selected_key_was_removed() {
+    let mut orch = harness();
+    orch.config.selected_chat_model = Some("removed-model".to_string());
+
+    let update = sample_options_update();
+    orch.apply_user_command(UserCommand::SaveOptions(Box::new(update)));
+
+    assert_eq!(
+        orch.config.selected_chat_model, None,
+        "stale selected_chat_model must be cleared when its key is absent"
+    );
+    assert_eq!(orch.agent.agent_config().selected_chat_model(), None);
+}
+
+#[test]
+fn save_options_still_propagates_in_memory_when_persistence_fails() {
+    let mut orch = harness();
+    orch.config_storage = Arc::new(FailingConfigStorage);
+    orch.dialogs.options_dialog_open = true;
+
+    let update = sample_options_update();
+    orch.apply_user_command(UserCommand::SaveOptions(Box::new(update.clone())));
+
+    assert!(!orch.dialogs.options_dialog_open);
+    assert!(orch.inline_editor_enabled);
+    assert_eq!(orch.config.models, update.models);
+    assert_eq!(orch.config.searxng_url, update.searxng_url);
+    assert_eq!(orch.content_libraries, update.content_libraries);
+    assert!(orch.selection.tree_dirty);
 }
 
 // ---------------------------------------------------------------------------

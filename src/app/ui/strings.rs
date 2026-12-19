@@ -28,6 +28,9 @@ pub const TOOLS_BUTTON: &str = "Tools...";
 /// Label for the tools dialog entry in the hamburger menu.
 pub const MENU_TOOLS: &str = "Tools...";
 
+/// Label for the options dialog entry in the hamburger menu ([UI-061e]).
+pub const MENU_OPTIONS: &str = "Options...";
+
 /// Title of the tools dialog modal.
 pub const TOOLS_DIALOG_TITLE: &str = "Tools";
 
@@ -1033,6 +1036,290 @@ pub const LIST_BULLET: &str = "\u{2022}";
 
 /// Separator rendered between an ordered list item's ordinal and its text.
 pub const ORDERED_LIST_MARKER_SUFFIX: &str = ". ";
+
+// ── Options Dialog ─────────────────────────────────────────────────────────
+/// Title of the Options dialog modal.
+pub const OPTIONS_DIALOG_TITLE: &str = "Options";
+
+/// Tooltip on the Options dialog header close (`×`) button.
+pub const OPTIONS_CLOSE_TOOLTIP: &str = "Close options dialog";
+
+/// Tooltip on the Options dialog footer Save button.
+pub const OPTIONS_SAVE_TOOLTIP: &str = "Save options";
+
+/// Tooltip on the Options dialog footer Cancel button.
+pub const OPTIONS_CANCEL_TOOLTIP: &str = "Discard changes and close";
+
+/// Footer hint shown when a list item form or removal prompt is open and blocks
+/// saving the whole dialog.
+pub const OPTIONS_FINISH_ITEM_EDIT_HINT: &str = "Finish or cancel the item edit before saving.";
+
+/// Navigation rail label for the General settings section.
+pub const OPTIONS_SECTION_GENERAL: &str = "General";
+
+/// Navigation rail label for the LLM Models settings section.
+pub const OPTIONS_SECTION_MODELS: &str = "Models";
+
+/// Navigation rail label for the JMAP Clients settings section.
+pub const OPTIONS_SECTION_JMAP: &str = "JMAP";
+
+/// Navigation rail label for the CalDAV Clients settings section.
+pub const OPTIONS_SECTION_CALDAV: &str = "CalDAV";
+
+/// Navigation rail label for the Content Libraries settings section.
+pub const OPTIONS_SECTION_LIBRARIES: &str = "Libraries";
+
+/// Header hint for optional fields in the Options dialog.
+pub const OPTIONS_OPTIONAL_HINT: &str = "Optional";
+
+/// Field label for the SearXNG endpoint URL setting.
+pub const OPTIONS_SEARXNG_URL_LABEL: &str = "SearXNG URL";
+
+/// Placeholder shown in the SearXNG URL input.
+pub const OPTIONS_SEARXNG_URL_PLACEHOLDER: &str = "http://localhost:8090";
+
+/// Helper caption under the SearXNG URL input.
+pub const OPTIONS_SEARXNG_URL_HELPER: &str = "Leave blank to disable SearXNG web search.";
+
+/// Field label for the inline editor setting.
+pub const OPTIONS_INLINE_EDITOR_SECTION_LABEL: &str = "Inline Editor";
+
+/// Checkbox label for enabling the built-in inline Markdown editor.
+pub const OPTIONS_INLINE_EDITOR_LABEL: &str = "Enable built-in inline Markdown editor";
+
+/// Helper caption under the inline editor checkbox.
+pub const OPTIONS_INLINE_EDITOR_HELPER: &str =
+    "Edit Markdown files inside FastMD instead of opening an external editor.";
+
+/// Field label for the table-width wrapping strategy setting.
+pub const OPTIONS_TABLE_STRATEGY_LABEL: &str = "Table Wrap Algorithm";
+
+/// Helper caption under the table-width wrapping strategy radio group.
+pub const OPTIONS_TABLE_STRATEGY_HELPER: &str =
+    "Algorithm used when wrapping wide Markdown tables.";
+
+/// Button label to edit an existing list item in the Options dialog.
+pub const OPTIONS_EDIT_ITEM_BUTTON: &str = "Edit";
+
+/// Button label to remove an existing list item in the Options dialog.
+pub const OPTIONS_REMOVE_ITEM_BUTTON: &str = "Remove";
+
+/// Button label to commit an item Add/Edit sub-form in the Options dialog.
+pub const OPTIONS_SAVE_ITEM_BUTTON: &str = "Save Item";
+
+/// Button label to confirm removal of a list item in the Options dialog.
+pub const OPTIONS_CONFIRM_REMOVE_BUTTON: &str = "Confirm Remove";
+
+/// Button label to reveal a masked secret input.
+pub const OPTIONS_SECRET_SHOW_BUTTON: &str = "Show";
+
+/// Button label to hide a revealed secret input.
+pub const OPTIONS_SECRET_HIDE_BUTTON: &str = "Hide";
+
+/// Tooltip on the Show secret button.
+pub const OPTIONS_SECRET_SHOW_TOOLTIP: &str = "Show secret value";
+
+/// Tooltip on the Hide secret button.
+pub const OPTIONS_SECRET_HIDE_TOOLTIP: &str = "Hide secret value";
+
+/// Tooltip on a list row's Edit button.
+pub const OPTIONS_EDIT_ITEM_TOOLTIP: &str = "Edit item";
+
+/// Tooltip on a list row's Remove button.
+pub const OPTIONS_REMOVE_ITEM_TOOLTIP: &str = "Remove item";
+
+/// Tooltip on an item sub-form's Save Item button.
+pub const OPTIONS_SAVE_ITEM_TOOLTIP: &str = "Apply item changes";
+
+/// Tooltip on an item sub-form's Cancel button.
+pub const OPTIONS_ITEM_CANCEL_TOOLTIP: &str = "Cancel item edit";
+
+/// Tooltip on the inline remove-confirmation Confirm Remove button.
+pub const OPTIONS_CONFIRM_REMOVE_TOOLTIP: &str = "Confirm removing this item";
+
+/// Formats the inline remove-confirmation prompt for `label`, e.g.
+/// `Remove "gpt-4o"?`.
+#[must_use]
+pub fn format_options_remove_confirm(label: &str) -> String {
+    format!("Remove \"{label}\"?")
+}
+
+/// Button and form title for adding a new LLM model.
+pub const OPTIONS_ADD_MODEL: &str = "Add Model";
+
+/// Form title for editing an existing LLM model.
+pub const OPTIONS_EDIT_MODEL: &str = "Edit Model";
+
+/// Tooltip on the Add Model button.
+pub const OPTIONS_ADD_MODEL_TOOLTIP: &str = "Add a new LLM model";
+
+/// Empty-state message when no LLM models are configured.
+pub const OPTIONS_MODELS_EMPTY: &str = "No models configured. Click Add Model to create one.";
+
+/// Button and form title for adding a new JMAP client.
+pub const OPTIONS_ADD_JMAP: &str = "Add JMAP Client";
+
+/// Form title for editing an existing JMAP client.
+pub const OPTIONS_EDIT_JMAP: &str = "Edit JMAP Client";
+
+/// Tooltip on the Add JMAP Client button.
+pub const OPTIONS_ADD_JMAP_TOOLTIP: &str = "Add a new JMAP email client";
+
+/// Empty-state message when no JMAP clients are configured.
+pub const OPTIONS_JMAP_EMPTY: &str =
+    "No JMAP clients configured. Click Add JMAP Client to create one.";
+
+/// Button and form title for adding a new CalDAV client.
+pub const OPTIONS_ADD_CALDAV: &str = "Add CalDAV Client";
+
+/// Form title for editing an existing CalDAV client.
+pub const OPTIONS_EDIT_CALDAV: &str = "Edit CalDAV Client";
+
+/// Tooltip on the Add CalDAV Client button.
+pub const OPTIONS_ADD_CALDAV_TOOLTIP: &str = "Add a new CalDAV / CardDAV client";
+
+/// Empty-state message when no CalDAV clients are configured.
+pub const OPTIONS_CALDAV_EMPTY: &str =
+    "No CalDAV clients configured. Click Add CalDAV Client to create one.";
+
+/// Button and form title for adding a new content library.
+pub const OPTIONS_ADD_LIBRARY: &str = "Add Library";
+
+/// Form title for editing an existing content library.
+pub const OPTIONS_EDIT_LIBRARY: &str = "Edit Library";
+
+/// Tooltip on the Add Library button.
+pub const OPTIONS_ADD_LIBRARY_TOOLTIP: &str = "Add a new content library";
+
+/// Empty-state message when no content libraries are configured.
+pub const OPTIONS_LIBRARIES_EMPTY: &str =
+    "No content libraries configured. Click Add Library to create one.";
+
+/// Field label for a model's unique alias name.
+pub const OPTIONS_MODEL_NAME_LABEL: &str = "Name";
+
+/// Placeholder for a model's unique alias name.
+pub const OPTIONS_MODEL_NAME_PLACEHOLDER: &str = "e.g. gemini-flash";
+
+/// Field label for a model's provider model identifier.
+pub const OPTIONS_MODEL_ID_LABEL: &str = "Model ID";
+
+/// Placeholder for a model's provider model identifier.
+pub const OPTIONS_MODEL_ID_PLACEHOLDER: &str = "e.g. google/gemini-2.5-flash";
+
+/// Field label for a model's API endpoint URL.
+pub const OPTIONS_MODEL_API_URL_LABEL: &str = "API URL";
+
+/// Placeholder for a model's API endpoint URL.
+pub const OPTIONS_MODEL_API_URL_PLACEHOLDER: &str = "https://openrouter.ai/api/v1";
+
+/// Field label for a model's API key.
+pub const OPTIONS_MODEL_API_KEY_LABEL: &str = "API Key";
+
+/// Placeholder for a model's API key.
+pub const OPTIONS_MODEL_API_KEY_PLACEHOLDER: &str = "Optional for local endpoints";
+
+/// Field label for a model's optional integer cost.
+pub const OPTIONS_MODEL_COST_LABEL: &str = "Cost";
+
+/// Placeholder for a model's optional integer cost.
+pub const OPTIONS_MODEL_COST_PLACEHOLDER: &str = "0";
+
+/// Helper caption under a model's optional integer cost input.
+pub const OPTIONS_MODEL_COST_HELPER: &str = "Optional integer; leave blank if unset.";
+
+/// Field label for a model's use-case checkboxes.
+pub const OPTIONS_MODEL_USE_CASES_LABEL: &str = "Use Cases";
+
+/// Checkbox label for the `"chat"` model use case.
+pub const OPTIONS_USE_CASE_CHAT_LABEL: &str = "Chat";
+
+/// Checkbox label for the `"embeddings"` model use case.
+pub const OPTIONS_USE_CASE_EMBEDDINGS_LABEL: &str = "Embeddings";
+
+/// Checkbox label for the `"vision"` model use case.
+pub const OPTIONS_USE_CASE_VISION_LABEL: &str = "Vision";
+
+/// Formats a caption listing custom model use cases preserved across edits.
+#[must_use]
+pub fn format_options_extra_use_cases(extra: &[String]) -> String {
+    format!("Preserved custom use cases: {}", extra.join(", "))
+}
+
+/// Field label for a JMAP or CalDAV account's unique name.
+pub const OPTIONS_ACCOUNT_NAME_LABEL: &str = "Account Name";
+
+/// Placeholder for a JMAP account name.
+pub const OPTIONS_JMAP_NAME_PLACEHOLDER: &str = "e.g. personal";
+
+/// Field label for a JMAP or CalDAV server URL.
+pub const OPTIONS_SERVER_URL_LABEL: &str = "URL";
+
+/// Placeholder for a JMAP server URL.
+pub const OPTIONS_JMAP_URL_PLACEHOLDER: &str = "https://api.fastmail.com/jmap/session";
+
+/// Field label for a JMAP bearer token.
+pub const OPTIONS_JMAP_TOKEN_LABEL: &str = "Bearer Token";
+
+/// Placeholder for a JMAP bearer token.
+pub const OPTIONS_JMAP_TOKEN_PLACEHOLDER: &str = "Enter bearer token";
+
+/// Placeholder for a CalDAV account name.
+pub const OPTIONS_CALDAV_NAME_PLACEHOLDER: &str = "e.g. work";
+
+/// Placeholder for a CalDAV server URL.
+pub const OPTIONS_CALDAV_URL_PLACEHOLDER: &str = "https://caldav.example.com/dav/";
+
+/// Field label for a CalDAV username.
+pub const OPTIONS_CALDAV_USERNAME_LABEL: &str = "Username";
+
+/// Placeholder for a CalDAV username.
+pub const OPTIONS_CALDAV_USERNAME_PLACEHOLDER: &str = "user@example.com";
+
+/// Field label for a CalDAV password.
+pub const OPTIONS_CALDAV_PASSWORD_LABEL: &str = "Password";
+
+/// Placeholder for a CalDAV password.
+pub const OPTIONS_CALDAV_PASSWORD_PLACEHOLDER: &str = "Enter password";
+
+/// Field label for a content library's display name.
+pub const OPTIONS_LIBRARY_NAME_LABEL: &str = "Name";
+
+/// Placeholder for a content library's display name.
+pub const OPTIONS_LIBRARY_NAME_PLACEHOLDER: &str = "e.g. Notes";
+
+/// Field label for a content library's root folder path.
+pub const OPTIONS_LIBRARY_ROOT_FOLDER_LABEL: &str = "Root Folder";
+
+/// Placeholder for a content library's root folder path.
+pub const OPTIONS_LIBRARY_ROOT_FOLDER_PLACEHOLDER: &str = "/path/to/library";
+
+/// Field label for a content library's kind.
+pub const OPTIONS_LIBRARY_KIND_LABEL: &str = "Kind";
+
+/// Placeholder for a content library's kind.
+pub const OPTIONS_LIBRARY_KIND_PLACEHOLDER: &str = "text";
+
+/// Helper caption under a content library's kind input.
+pub const OPTIONS_LIBRARY_KIND_HELPER: &str = "Standard kinds: text, image";
+
+/// Field label for a content library's integer priority.
+pub const OPTIONS_LIBRARY_PRIORITY_LABEL: &str = "Priority";
+
+/// Placeholder for a content library's integer priority.
+pub const OPTIONS_LIBRARY_PRIORITY_PLACEHOLDER: &str = "0";
+
+/// Helper caption under a content library's priority input.
+pub const OPTIONS_LIBRARY_PRIORITY_HELPER: &str = "Integer priority (default 0).";
+
+/// Field label for a content library's read-only setting.
+pub const OPTIONS_LIBRARY_READONLY_SECTION_LABEL: &str = "Access";
+
+/// Checkbox label for marking a content library read-only.
+pub const OPTIONS_LIBRARY_READONLY_LABEL: &str = "Read-only library";
+
+/// Status badge label shown on read-only content library rows.
+pub const OPTIONS_LIBRARY_READONLY_BADGE: &str = "Read-only";
 
 #[cfg(test)]
 #[path = "strings_tests.rs"]

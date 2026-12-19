@@ -57,6 +57,10 @@ pub struct Dialogs {
     // About dialog
     pub about_dialog_open: bool,
 
+    // Options dialog
+    /// Whether the application Options dialog is open.
+    pub options_dialog_open: bool,
+
     // Find dialog (Ctrl+F)
     /// Whether the in-document find dialog is open.
     pub find_dialog_open: bool,
@@ -110,6 +114,7 @@ impl Dialogs {
 
             tools_dialog_open: false,
             about_dialog_open: false,
+            options_dialog_open: false,
 
             find_dialog_open: false,
             find_query: String::new(),

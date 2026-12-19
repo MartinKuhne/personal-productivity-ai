@@ -463,6 +463,13 @@ fn test_close_topmost_closes_each_layer_in_turn() {
             |o| o.tools.is_open(),
         ),
         (
+            CLOSED_LAYER_OPTIONS,
+            |o| {
+                o.options.open(&crate::config::AppConfig::default());
+            },
+            |o| o.options.is_open(),
+        ),
+        (
             CLOSED_LAYER_AGENT_DEBUG,
             |o| {
                 o.debug.open();
@@ -551,6 +558,7 @@ fn test_close_topmost_walks_the_escape_rank_order() {
     let mut overlay = OverlayState::default();
     open_batch(&mut overlay);
     overlay.about.open_about();
+    overlay.options.open(&crate::config::AppConfig::default());
     overlay.tools.open();
     overlay.debug.open();
     open_dialog(&mut overlay);
@@ -565,6 +573,7 @@ fn test_close_topmost_walks_the_escape_rank_order() {
         // Modal band — escape rank 2, top of band first.
         CLOSED_LAYER_BATCH,
         CLOSED_LAYER_ABOUT,
+        CLOSED_LAYER_OPTIONS,
         CLOSED_LAYER_TOOLS,
         CLOSED_LAYER_DIALOG,
         CLOSED_LAYER_EDITOR,
@@ -579,6 +588,29 @@ fn test_close_topmost_walks_the_escape_rank_order() {
         );
     }
     assert_eq!(overlay.close_topmost(), None, "the stack must run out");
+}
+
+#[test]
+fn test_close_topmost_unwinds_options_item_editor_before_closing_modal() {
+    use crate::ui::options::OptionsSection;
+    use crate::ui_iced::message::OptionsDialogMessage;
+
+    let mut overlay = OverlayState::default();
+    overlay.options.open(&crate::config::AppConfig::default());
+    overlay.options.apply(OptionsDialogMessage::SectionSelected(
+        OptionsSection::Models,
+    ));
+    overlay.options.apply(OptionsDialogMessage::BeginAdd);
+    assert!(overlay.options.has_active_item_editor());
+
+    // First Escape cancels the active item editor and keeps the modal open.
+    assert_eq!(overlay.close_topmost(), None);
+    assert!(overlay.options.is_open());
+    assert!(!overlay.options.has_active_item_editor());
+
+    // Second Escape closes the Options modal itself.
+    assert_eq!(overlay.close_topmost(), Some(CLOSED_LAYER_OPTIONS));
+    assert!(!overlay.options.is_open());
 }
 
 // --- INT-2: the escape-rank bug this increment fixes -----------------------

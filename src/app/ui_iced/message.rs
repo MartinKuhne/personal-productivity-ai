@@ -46,6 +46,8 @@ use crate::bus::events::messages::LogCategory;
 use crate::bus::events::typed::BackgroundEvent;
 use crate::bus::events::user_command::UserCommand;
 use crate::config::AppConfig;
+use crate::markdown::table_width::DeficitStrategy;
+use crate::ui::options::OptionsSection;
 use crate::ui::tree_search::SearchResultEntry;
 use crate::ui_iced::app::TooltipId;
 use hoarfrost::surface::menu::cascade::MenuKey;
@@ -105,6 +107,8 @@ pub enum Message {
     Batch(BatchDialogMessage),
     /// The tools dialog's window visibility (UI-051..UI-060).
     Tools(ToolsDialogMessage),
+    /// The Options dialog's draft editing and list CRUD channel.
+    Options(OptionsDialogMessage),
     /// The agent debug window's own disclosure state (UI-048).
     AgentDebug(AgentDebugMessage),
     /// Inbound *background → UI* notification channel — the only channel
@@ -950,6 +954,138 @@ pub enum ToolsDialogMessage {
     /// The button was released — the resize is over, and the size just reached
     /// becomes the user's own: persisted, and restored on the next open.
     ResizeReleased,
+}
+
+/// Options dialog channel for editing application settings and managing the
+/// four list collections (`models`, `jmap_clients`, `caldav_clients`,
+/// `content_libraries`).
+///
+/// `Debug` redacts [`Self::ItemSecretChanged`] so credentials (`api_key`,
+/// `token`, `password`) never leak into structured logs ([NFR-009]).
+#[derive(Clone, PartialEq)]
+pub enum OptionsDialogMessage {
+    /// Switch the active navigation section on the left category rail.
+    SectionSelected(OptionsSection),
+    /// Update the General `searxng_url` text input.
+    SearxngUrlChanged(String),
+    /// Toggle the General `inline_editor_enabled` setting.
+    InlineEditorToggled(bool),
+    /// Select a General `table_width_strategy` radio option.
+    TableWidthStrategyChanged(DeficitStrategy),
+    /// Open the Add item form for the currently active list section.
+    BeginAdd,
+    /// Open the Edit item form for a configured model key.
+    BeginEditModel(String),
+    /// Open the Edit item form for a configured JMAP client key.
+    BeginEditJmap(String),
+    /// Open the Edit item form for a configured CalDAV client key.
+    BeginEditCalDav(String),
+    /// Open the Edit item form for a configured content library index.
+    BeginEditLibrary(usize),
+    /// Open the inline remove-confirmation banner for a model key.
+    BeginRemoveModel(String),
+    /// Open the inline remove-confirmation banner for a JMAP client key.
+    BeginRemoveJmap(String),
+    /// Open the inline remove-confirmation banner for a CalDAV client key.
+    BeginRemoveCalDav(String),
+    /// Open the inline remove-confirmation banner for a content library index.
+    BeginRemoveLibrary(usize),
+    /// Confirm removal of the pending item in the active list section.
+    ConfirmRemoveItem,
+    /// Cancel the active Add/Edit form or remove-confirmation banner.
+    CancelListAction,
+    /// Validate and commit the active Add/Edit item form into the draft list.
+    CommitListItem,
+    /// Toggle secret masking (`api_key` / `token` / `password`) in the active
+    /// item form.
+    ToggleSecretReveal,
+    /// Update the active item draft's primary name / account name field.
+    ItemNameChanged(String),
+    /// Update the active model draft's provider model identifier field.
+    ItemModelIdChanged(String),
+    /// Update the active item draft's URL field (`api_url` or `url`).
+    ItemUrlChanged(String),
+    /// Update the active item draft's secret field (`api_key`, `token`, or
+    /// `password`). Redacted in `Debug` output ([NFR-009]).
+    ItemSecretChanged(String),
+    /// Update the active model draft's optional integer cost field.
+    ItemCostChanged(String),
+    /// Toggle the active model draft's `"chat"` use case.
+    ItemUseCaseChatToggled(bool),
+    /// Toggle the active model draft's `"embeddings"` use case.
+    ItemUseCaseEmbeddingsToggled(bool),
+    /// Toggle the active model draft's `"vision"` use case.
+    ItemUseCaseVisionToggled(bool),
+    /// Update the active CalDAV draft's username field.
+    ItemUsernameChanged(String),
+    /// Update the active content-library draft's root folder path field.
+    ItemRootFolderChanged(String),
+    /// Update the active content-library draft's kind field.
+    ItemKindChanged(String),
+    /// Update the active content-library draft's priority field.
+    ItemPriorityChanged(String),
+    /// Toggle the active content-library draft's read-only flag.
+    ItemReadonlyToggled(bool),
+    /// Validate General fields and save all edited options.
+    SaveRequested,
+    /// Discard edits and close the Options dialog (scrim click, Cancel, `×`).
+    CloseRequested,
+    /// A press landed on the card's boundary and was absorbed (`UIF-VER-003`).
+    Absorbed,
+}
+
+impl std::fmt::Debug for OptionsDialogMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SectionSelected(s) => f.debug_tuple("SectionSelected").field(s).finish(),
+            Self::SearxngUrlChanged(v) => f.debug_tuple("SearxngUrlChanged").field(v).finish(),
+            Self::InlineEditorToggled(v) => f.debug_tuple("InlineEditorToggled").field(v).finish(),
+            Self::TableWidthStrategyChanged(v) => {
+                f.debug_tuple("TableWidthStrategyChanged").field(v).finish()
+            }
+            Self::BeginAdd => f.write_str("BeginAdd"),
+            Self::BeginEditModel(k) => f.debug_tuple("BeginEditModel").field(k).finish(),
+            Self::BeginEditJmap(k) => f.debug_tuple("BeginEditJmap").field(k).finish(),
+            Self::BeginEditCalDav(k) => f.debug_tuple("BeginEditCalDav").field(k).finish(),
+            Self::BeginEditLibrary(i) => f.debug_tuple("BeginEditLibrary").field(i).finish(),
+            Self::BeginRemoveModel(k) => f.debug_tuple("BeginRemoveModel").field(k).finish(),
+            Self::BeginRemoveJmap(k) => f.debug_tuple("BeginRemoveJmap").field(k).finish(),
+            Self::BeginRemoveCalDav(k) => f.debug_tuple("BeginRemoveCalDav").field(k).finish(),
+            Self::BeginRemoveLibrary(i) => f.debug_tuple("BeginRemoveLibrary").field(i).finish(),
+            Self::ConfirmRemoveItem => f.write_str("ConfirmRemoveItem"),
+            Self::CancelListAction => f.write_str("CancelListAction"),
+            Self::CommitListItem => f.write_str("CommitListItem"),
+            Self::ToggleSecretReveal => f.write_str("ToggleSecretReveal"),
+            Self::ItemNameChanged(v) => f.debug_tuple("ItemNameChanged").field(v).finish(),
+            Self::ItemModelIdChanged(v) => f.debug_tuple("ItemModelIdChanged").field(v).finish(),
+            Self::ItemUrlChanged(v) => f.debug_tuple("ItemUrlChanged").field(v).finish(),
+            Self::ItemSecretChanged(_) => f
+                .debug_tuple("ItemSecretChanged")
+                .field(&"[REDACTED]")
+                .finish(),
+            Self::ItemCostChanged(v) => f.debug_tuple("ItemCostChanged").field(v).finish(),
+            Self::ItemUseCaseChatToggled(v) => {
+                f.debug_tuple("ItemUseCaseChatToggled").field(v).finish()
+            }
+            Self::ItemUseCaseEmbeddingsToggled(v) => f
+                .debug_tuple("ItemUseCaseEmbeddingsToggled")
+                .field(v)
+                .finish(),
+            Self::ItemUseCaseVisionToggled(v) => {
+                f.debug_tuple("ItemUseCaseVisionToggled").field(v).finish()
+            }
+            Self::ItemUsernameChanged(v) => f.debug_tuple("ItemUsernameChanged").field(v).finish(),
+            Self::ItemRootFolderChanged(v) => {
+                f.debug_tuple("ItemRootFolderChanged").field(v).finish()
+            }
+            Self::ItemKindChanged(v) => f.debug_tuple("ItemKindChanged").field(v).finish(),
+            Self::ItemPriorityChanged(v) => f.debug_tuple("ItemPriorityChanged").field(v).finish(),
+            Self::ItemReadonlyToggled(v) => f.debug_tuple("ItemReadonlyToggled").field(v).finish(),
+            Self::SaveRequested => f.write_str("SaveRequested"),
+            Self::CloseRequested => f.write_str("CloseRequested"),
+            Self::Absorbed => f.write_str("Absorbed"),
+        }
+    }
 }
 
 /// Agent debug window channel (UI-048).

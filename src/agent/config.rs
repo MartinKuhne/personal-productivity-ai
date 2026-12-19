@@ -25,7 +25,7 @@ const USE_CASE_EMBEDDINGS: &str = "embeddings";
 // Integration Clients
 // ---------------------------------------------------------------------------
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct JmapClient {
     pub url: String,
     pub token: String,
@@ -40,7 +40,7 @@ impl std::fmt::Debug for JmapClient {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct CalDavClient {
     pub url: String,
     pub username: String,
@@ -91,7 +91,7 @@ pub enum LlmBackendKind {
 }
 
 /// Configuration for a single LLM model entry ([AGENT-005], [CONFIG-006]).
-#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub struct LlmConfig {
     /// The literal model ID to pass to the API (e.g. `google/gemini-2.5-flash:free`).
     pub model: String,
@@ -228,7 +228,7 @@ impl LlmConfig {
 // Content Library & VFS Trait
 // ---------------------------------------------------------------------------
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ContentLibrary {
     pub root_folder: String,
     pub name: String,

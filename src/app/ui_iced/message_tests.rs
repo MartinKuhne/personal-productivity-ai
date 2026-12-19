@@ -1654,3 +1654,27 @@ fn test_movable_grip_presses_are_distinguished_by_handle() {
         }
     }
 }
+
+#[test]
+fn test_options_dialog_message_clone_equality_and_secret_redaction() {
+    use crate::markdown::table_width::DeficitStrategy;
+    use crate::ui::options::OptionsSection;
+    use crate::ui_iced::message::OptionsDialogMessage;
+
+    assert_clone::<OptionsDialogMessage>();
+
+    let secret = OptionsDialogMessage::ItemSecretChanged("sk-secret-token-xyz".to_string());
+    assert_eq!(secret.clone(), secret);
+    let debug = format!("{secret:?}");
+    assert!(!debug.contains("sk-secret-token-xyz"));
+    assert!(debug.contains("[REDACTED]"));
+
+    let m1 = Message::Options(OptionsDialogMessage::SectionSelected(
+        OptionsSection::Models,
+    ));
+    let m2 = Message::Options(OptionsDialogMessage::TableWidthStrategyChanged(
+        DeficitStrategy::LagrangePenalty,
+    ));
+    assert_eq!(m1.clone(), m1);
+    assert_ne!(m1, m2);
+}

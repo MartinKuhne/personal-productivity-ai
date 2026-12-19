@@ -73,8 +73,9 @@ use crate::ui_iced::dialogs::{DialogKind, DialogState};
 use crate::ui_iced::editor::{EditorViewModel, editor_card};
 use crate::ui_iced::hamburger::{
     HAMBURGER_MENU_ID, KEY_ABOUT, KEY_AGENT_DEBUG, KEY_BACKGROUND_OPERATIONS, KEY_BATCH,
-    KEY_CHAT_MODELS, KEY_NO_MODELS, KEY_TABLE_WRAP, KEY_TOOLS, KEY_WINDOWS, RADIO_GROUP_CHAT_MODEL,
-    RADIO_GROUP_TABLE_WRAP, command_for_activation, hamburger_menu, strategy_key,
+    KEY_CHAT_MODELS, KEY_NO_MODELS, KEY_OPTIONS, KEY_TABLE_WRAP, KEY_TOOLS, KEY_WINDOWS,
+    RADIO_GROUP_CHAT_MODEL, RADIO_GROUP_TABLE_WRAP, command_for_activation, hamburger_menu,
+    strategy_key,
 };
 use crate::ui_iced::message::{
     AgentMessage, BatchDialogMessage, DialogMessage, EditorMessage, LayoutMessage, MenuMessage,
@@ -1340,6 +1341,7 @@ fn test_hamburger_row_labels_are_the_bare_model_labels() {
     for label in [
         strings::MENU_BATCH,
         strings::MENU_TOOLS,
+        strings::MENU_OPTIONS,
         strings::MENU_ABOUT,
     ] {
         assert!(
@@ -1465,8 +1467,8 @@ fn test_hamburger_rows_emit_their_commands() {
         .collect();
     assert_eq!(
         root_publishing,
-        [KEY_BATCH, KEY_TOOLS, KEY_ABOUT],
-        "the root card publishes exactly the three dialog actions"
+        [KEY_BATCH, KEY_TOOLS, KEY_OPTIONS, KEY_ABOUT],
+        "the root card publishes exactly the four dialog actions"
     );
     for key in &root_publishing {
         assert!(

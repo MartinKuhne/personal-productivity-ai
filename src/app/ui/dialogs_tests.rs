@@ -16,6 +16,7 @@ fn test_new_dialogs_is_empty() {
     assert!(dm.file_to_rename.is_none());
     assert!(!dm.batch_dialog_open);
     assert!(!dm.about_dialog_open);
+    assert!(!dm.options_dialog_open);
     assert!(!dm.find_dialog_open);
     assert!(dm.find_query.is_empty());
     assert_eq!(dm.find_match_index, 0);

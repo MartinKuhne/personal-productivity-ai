@@ -87,6 +87,7 @@ use crate::ui_iced::layout;
 use crate::ui_iced::logs::{BackgroundLogsViewModel, ScrollSnapshot};
 use crate::ui_iced::menu_surface::{refusal_label, refusal_row};
 use crate::ui_iced::message::{BootMessage, Message, WindowMessage};
+use crate::ui_iced::options_dialog::{OptionsDialogState, OptionsDialogViewModel};
 use crate::ui_iced::os_shell::{OpenerShell, OsShell};
 use crate::ui_iced::panels::center::CenterPanelViewModel;
 use crate::ui_iced::panels::left::LeftPanelViewModel;
@@ -712,6 +713,8 @@ pub struct OverlayState {
     pub debug: AgentDebugWindowState,
     /// The tools dialog window.
     pub tools: ToolsDialogState,
+    /// The Options dialog modal.
+    pub options: OptionsDialogState,
     /// The About card — identity, licence and the third-party credits list
     /// rendered inside it.
     pub about: AboutWindowState,
@@ -884,6 +887,7 @@ impl Default for OverlayState {
             editor: None,
             debug: AgentDebugWindowState::new(),
             tools: ToolsDialogState::new(),
+            options: OptionsDialogState::new(),
             about: AboutWindowState::new(),
             batch: BatchDialogState::new(),
             debug_movable: None,
@@ -1126,6 +1130,12 @@ impl OverlayState {
             SurfaceKind::Modal,
             self.tools.is_open(),
         );
+        sync_surface(
+            &mut self.surfaces,
+            SURFACE_ID_OPTIONS,
+            SurfaceKind::Modal,
+            self.options.is_open(),
+        );
         // `AboutWindowState` holds a single `Option`, so at most one About
         // surface is ever registered. The third-party credits list is not a
         // surface of its own: the owner's ruling moved it inside the About
@@ -1303,6 +1313,7 @@ impl OverlayState {
             dialog,
             dialog_anchor,
             tools,
+            options,
             about,
             batch,
             debug,
@@ -1323,6 +1334,7 @@ impl OverlayState {
             dialog,
             dialog_anchor,
             tools,
+            options,
             about,
             batch,
             debug,
@@ -1365,6 +1377,7 @@ struct ClosableSurfaces<'a> {
     dialog: &'a mut DialogState,
     dialog_anchor: &'a mut Option<iced::Point>,
     tools: &'a mut ToolsDialogState,
+    options: &'a mut OptionsDialogState,
     about: &'a mut AboutWindowState,
     batch: &'a mut BatchDialogState,
     debug: &'a mut AgentDebugWindowState,
@@ -1431,6 +1444,13 @@ impl ClosableSurfaces<'_> {
             }
             SURFACE_ID_DIALOG => (CLOSED_LAYER_DIALOG, self.dialog.close()),
             SURFACE_ID_TOOLS => (CLOSED_LAYER_TOOLS, self.tools.close()),
+            SURFACE_ID_OPTIONS => {
+                if self.options.has_active_item_editor() {
+                    self.options.cancel_active_item_editor();
+                    return UnwindAnswer::Unwound;
+                }
+                (CLOSED_LAYER_OPTIONS, self.options.close())
+            }
             SURFACE_ID_ABOUT => (CLOSED_LAYER_ABOUT, self.about.close()),
             SURFACE_ID_BATCH => (CLOSED_LAYER_BATCH, self.batch.close()),
             SURFACE_ID_AGENT_DEBUG => (CLOSED_LAYER_AGENT_DEBUG, self.debug.close()),
@@ -1535,6 +1555,8 @@ pub enum OverlayLayer {
     FindDialog,
     /// The tools dialog.
     Tools,
+    /// The Options dialog.
+    Options,
     /// The About window, third-party credits list included.
     About,
     /// The batch prompt-processing dialog (topmost).
@@ -1552,6 +1574,10 @@ pub const CLOSED_LAYER_ABOUT: &str = "about";
 /// Layer name [`OverlayState::close_topmost`] reports for the tools dialog
 /// ([UI-056], UI-051..UI-060).
 pub const CLOSED_LAYER_TOOLS: &str = "tools";
+
+/// Layer name [`OverlayState::close_topmost`] reports for the Options dialog
+/// ([UI-056]).
+pub const CLOSED_LAYER_OPTIONS: &str = "options";
 
 /// Layer name [`OverlayState::close_topmost`] reports for the agent debug
 /// window ([UI-056], UI-048).
@@ -1604,6 +1630,9 @@ pub const SURFACE_ID_DIALOG: &str = "overlay.dialog";
 
 /// Registry id for the tools dialog (`Modal`).
 pub const SURFACE_ID_TOOLS: &str = "overlay.tools";
+
+/// Registry id for the Options dialog (`Modal`).
+pub const SURFACE_ID_OPTIONS: &str = "overlay.options";
 
 /// Registry id for the About window (`Modal`).
 ///
@@ -1662,6 +1691,9 @@ pub fn mounted_layers(overlay: &OverlayState, models: &ViewModels) -> Vec<Overla
     if overlay.tools.is_open() {
         layers.push(OverlayLayer::Tools);
     }
+    if overlay.options.is_open() {
+        layers.push(OverlayLayer::Options);
+    }
     if overlay.about.is_about() {
         layers.push(OverlayLayer::About);
     }
@@ -1693,6 +1725,8 @@ pub struct ViewModels {
     pub debug: AgentDebugViewModel,
     /// Tools dialog card.
     pub tools: ToolsDialogViewModel,
+    /// Options dialog card.
+    pub options: OptionsDialogViewModel,
     /// Batch prompt dialog card.
     pub batch: BatchDialogViewModel,
     /// About card.
@@ -1787,6 +1821,12 @@ impl ViewModels {
             ToolsDialogViewModel::empty()
         };
 
+        let options = if overlay.options.is_open() {
+            OptionsDialogViewModel::from_state(&overlay.options)
+        } else {
+            OptionsDialogViewModel::empty()
+        };
+
         Self {
             top: TopBarViewModel::from_app(app),
             left,
@@ -1795,6 +1835,7 @@ impl ViewModels {
             logs: BackgroundLogsViewModel::from_app(app),
             debug,
             tools,
+            options,
             batch,
             about: AboutViewModel::from_build(),
             attributions: AttributionsViewModel::from_catalog(),

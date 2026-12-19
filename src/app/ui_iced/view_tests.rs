@@ -146,6 +146,10 @@ fn test_batch_dialog_is_the_topmost_layer() {
     show_logs(&mut state);
     show_debug(&mut state);
     state.overlay.tools.open();
+    state
+        .overlay
+        .options
+        .open(&crate::config::AppConfig::default());
     state.overlay.about.open_about();
     state.overlay.editor = Some(EditorViewModel::open("/notes/a.md", "body"));
     state.overlay.dialog.open(DialogKind::DeleteConfirm {
@@ -163,6 +167,7 @@ fn test_batch_dialog_is_the_topmost_layer() {
             OverlayLayer::Logs,
             OverlayLayer::AgentDebug,
             OverlayLayer::Tools,
+            OverlayLayer::Options,
             OverlayLayer::About,
             OverlayLayer::Batch,
         ],
@@ -190,6 +195,10 @@ fn test_view_builds_with_every_overlay_mounted() {
     show_logs(&mut state);
     show_debug(&mut state);
     state.overlay.tools.open();
+    state
+        .overlay
+        .options
+        .open(&crate::config::AppConfig::default());
     state.overlay.about.open_about();
     state.overlay.editor = Some(EditorViewModel::open("/notes/a.md", "# Title\n"));
     state.overlay.dialog.open(DialogKind::Rename {

@@ -66,6 +66,9 @@
 //!   built on `iced::widget::table` over the reused tool-group registry, with
 //!   per-row enable / restart / OAuth actions riding the command channel
 //!   (UI-051..UI-060).
+//! - [`options_dialog`] — the Options dialog: category-rail settings modal
+//!   editing General settings and all four list collections via one shared
+//!   Add / Edit / Remove renderer.
 //! - [`agent_debug`] — the agent debug window: the streaming LLM-traffic
 //!   list over the reused `AgentSession` debug-entry buffer, with expansion
 //!   driven by an explicit expanded-id set, the auto-scroll intent rule
@@ -164,6 +167,7 @@ pub mod menu_aim;
 pub mod menu_surface;
 pub mod message;
 pub mod movable_shell;
+pub mod options_dialog;
 pub mod os_shell;
 pub mod overlay;
 pub mod panels;

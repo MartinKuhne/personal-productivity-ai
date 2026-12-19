@@ -335,6 +335,7 @@ fn menu_entries_are_ordered_per_ui_061_to_066() {
     let expected_order: Vec<&str> = vec![
         strings::MENU_BATCH,
         strings::MENU_TOOLS,
+        strings::MENU_OPTIONS,
         strings::MENU_WINDOWS,
         strings::MENU_BACKGROUND_OPERATIONS,
         strings::MENU_AGENT_DEBUG,
@@ -509,6 +510,7 @@ fn every_hamburger_row_maps_to_the_expected_user_command() {
     let expected: Vec<UserCommand> = vec![
         apply_batch_button_click(),
         apply_tools_button_click(),
+        apply_options_button_click(),
         apply_background_logs_toggle(true),
         apply_agent_debug_toggle(true),
         apply_chat_model_selection("model-a".to_string()),

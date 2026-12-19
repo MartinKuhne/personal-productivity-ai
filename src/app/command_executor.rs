@@ -73,6 +73,12 @@ impl AppOrchestrator {
             UserCommand::OpenAboutDialog => {
                 self.dialogs.about_dialog_open = true;
             }
+            UserCommand::OpenOptionsDialog => {
+                self.dialogs.options_dialog_open = true;
+            }
+            UserCommand::SaveOptions(update) => {
+                self.apply_options_update(*update);
+            }
             UserCommand::OpenFindDialog => {
                 self.dialogs.find_dialog_open = true;
                 self.dialogs.find_focus_requested = true;
@@ -709,6 +715,54 @@ impl AppOrchestrator {
                 self.agent_panel_state.debug_auto_scroll = auto;
             }
         }
+    }
+    /// Apply an [`OptionsUpdate`](crate::ui::options::OptionsUpdate) from the
+    /// Options dialog: preserve all untouched configuration fields, clear a
+    /// stale chat model selection if its key was removed, persist through the
+    /// injected [`ConfigStorageHandler`](crate::config::ConfigStorageHandler)
+    /// ([RUST-024]), and propagate live state to subsystems.
+    fn apply_options_update(&mut self, update: crate::ui::options::OptionsUpdate) {
+        let mut new_config = self.config.clone();
+        new_config.models = update.models;
+        new_config.searxng_url = update.searxng_url;
+        new_config.jmap_clients = update.jmap_clients;
+        new_config.caldav_clients = update.caldav_clients;
+        new_config.content_libraries = update.content_libraries;
+        new_config.inline_editor_enabled = update.inline_editor_enabled;
+        new_config.table_width_strategy = update.table_width_strategy;
+
+        if new_config
+            .selected_chat_model
+            .as_deref()
+            .is_some_and(|selected| !new_config.models.contains_key(selected))
+        {
+            new_config.selected_chat_model = None;
+        }
+
+        if let Err(e) = self.config_storage.save_config(&new_config) {
+            tracing::error!(
+                error_code = crate::error_codes::config::SAVE_FAILED,
+                error = %e,
+                "failed to persist AppConfig after saving options"
+            );
+        }
+
+        self.agent.set_agent_config(new_config.to_agent_config());
+        self.inline_editor_enabled = new_config.inline_editor_enabled;
+        self.content_libraries = new_config.content_libraries.clone();
+        self.selection.tree_dirty = true;
+        self.dialogs.batch_dialog_config.available_dirs = new_config
+            .content_libraries
+            .iter()
+            .map(|lib| std::path::PathBuf::from(&lib.root_folder))
+            .collect();
+        self.dialogs.batch_dialog_config.available_dir_labels = new_config
+            .content_libraries
+            .iter()
+            .map(|lib| lib.name.clone())
+            .collect();
+        self.dialogs.options_dialog_open = false;
+        self.config = new_config;
     }
 }
 

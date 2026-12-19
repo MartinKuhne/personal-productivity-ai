@@ -639,3 +639,102 @@ fn a_failed_close_save_is_reported_and_the_window_still_closes() {
         "the close itself must still be handed to the runtime"
     );
 }
+
+// ────────────────────────── Options dialog reducer ─────────────────────────
+
+#[test]
+fn options_dialog_open_edit_and_save_updates_live_config() {
+    use crate::markdown::table_width::DeficitStrategy;
+    use crate::ui::options::OptionsSection;
+    use crate::ui_iced::message::OptionsDialogMessage;
+
+    let mut state = crate::ui_iced::test_helpers::test_app_state();
+    assert!(!state.overlay.options.is_open());
+
+    let _ = update(&mut state, Message::Command(UserCommand::OpenOptionsDialog));
+    assert!(state.overlay.options.is_open());
+
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::SearxngUrlChanged(
+            "https://searx.example.test".to_string(),
+        )),
+    );
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::InlineEditorToggled(false)),
+    );
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::TableWidthStrategyChanged(
+            DeficitStrategy::WaterFillRatio,
+        )),
+    );
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::SectionSelected(
+            OptionsSection::JmapClients,
+        )),
+    );
+    let _ = update(&mut state, Message::Options(OptionsDialogMessage::BeginAdd));
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::ItemNameChanged("mail".to_string())),
+    );
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::ItemUrlChanged(
+            "https://jmap.example.test/session".to_string(),
+        )),
+    );
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::ItemSecretChanged(
+            "tok-secret".to_string(),
+        )),
+    );
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::CommitListItem),
+    );
+    assert_eq!(state.models.options.draft.jmap_clients.len(), 1);
+
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::SaveRequested),
+    );
+    assert!(!state.overlay.options.is_open());
+    assert_eq!(
+        state.app.config().searxng_url.as_deref(),
+        Some("https://searx.example.test")
+    );
+    assert!(!state.app.config().inline_editor_enabled);
+    assert_eq!(
+        state.app.config().table_width_strategy,
+        DeficitStrategy::WaterFillRatio.to_config()
+    );
+    assert!(state.app.config().jmap_clients.contains_key("mail"));
+}
+
+#[test]
+fn options_dialog_cancel_discards_draft_without_mutating_config() {
+    use crate::ui_iced::message::OptionsDialogMessage;
+
+    let mut state = crate::ui_iced::test_helpers::test_app_state();
+    let original_url = state.app.config().searxng_url.clone();
+
+    let _ = update(&mut state, Message::Command(UserCommand::OpenOptionsDialog));
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::SearxngUrlChanged(
+            "https://unsaved.example.test".to_string(),
+        )),
+    );
+    let _ = update(
+        &mut state,
+        Message::Options(OptionsDialogMessage::CloseRequested),
+    );
+
+    assert!(!state.overlay.options.is_open());
+    assert_eq!(state.app.config().searxng_url, original_url);
+}
