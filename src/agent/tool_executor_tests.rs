@@ -384,7 +384,7 @@ fn test_execute_all_denies_mutating_and_skips_group_error_recording() {
     );
     let bus = Arc::new(crate::tools::observer::DefaultFileObserver);
     let cache = Arc::new(crate::tools::registry::cache::ToolCache::new());
-    let executor = ToolExecutorBuilder::new(config, bus, cache, ctx.clone()).build();
+    let executor = ToolExecutorBuilder::new(config.clone(), bus, cache, ctx.clone()).build();
 
     let calls = vec![
         serde_json::json!({ "id": "m1", "function": { "name": "create_note", "arguments": r#"{"path":"MyLib/a.md","content":"hi"}"# }}),
@@ -401,12 +401,10 @@ fn test_execute_all_denies_mutating_and_skips_group_error_recording() {
             .contains(crate::strings::ERR_TOOL_APPROVAL_DENIED_POLICY)
     );
     // Policy denial must NOT pollute the tool group's error badge.
-    assert!(
-        ctx.load()
-            .registry
-            .last_error(&ToolGroupId::Internal(InternalToolGroup::Filesystem))
-            .is_none()
-    );
+    let filesystem = ToolGroupId::Internal(InternalToolGroup::Filesystem);
+    let groups = ctx.load().registry.groups(&config);
+    let fs = groups.iter().find(|g| g.id == filesystem).unwrap();
+    assert!(fs.last_error.is_none());
 }
 
 #[test]
