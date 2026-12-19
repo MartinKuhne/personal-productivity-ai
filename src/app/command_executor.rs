@@ -12,14 +12,14 @@ impl AppOrchestrator {
     ///
     /// Owns *all* side effects of user intent. UI panels publish; this is
     /// the single place that mutates orchestrator state in response.
-    #[tracing::instrument(skip(self), name = "executor.apply_user_command", level = "debug")]
+    #[tracing::instrument(skip_all, name = "executor.apply_user_command", level = "debug")]
     pub fn apply_user_command(&mut self, cmd: UserCommand) {
         match cmd {
             UserCommand::RunAgent(prompt) => self.start_agent_session(prompt),
             UserCommand::ShowModels => {
                 self.agent.set_status("Done".to_string());
                 let models_response =
-                    crate::ui_iced::panels::bottom::format_models_list(&self.config.models);
+                    crate::ui_iced::agent::prompt_input::format_models_list(&self.config.models);
                 self.agent.set_response(models_response);
                 self.agent_panel_state.show_results = true;
             }
@@ -79,8 +79,85 @@ impl AppOrchestrator {
             UserCommand::SaveOptions(update) => {
                 self.apply_options_update(*update);
             }
+            UserCommand::OpenFindDialog => {
+                self.dialogs.find_dialog_open = true;
+                self.dialogs.find_focus_requested = true;
+                if !self.dialogs.find_query.trim().is_empty()
+                    && !self.tabs.current_markdown.is_empty()
+                {
+                    let total = crate::ui::find_dialog::count_document_matches(
+                        &self.tabs.current_markdown,
+                        &self.dialogs.find_query,
+                    );
+                    if total > 0 {
+                        self.tabs.scroll_to_search = Some(crate::ui::tabs::SearchJump::new(
+                            self.dialogs.find_query.clone(),
+                            self.dialogs.find_match_index.min(total - 1),
+                        ));
+                    }
+                }
+            }
+            UserCommand::CloseFindDialog => {
+                self.dialogs.find_dialog_open = false;
+            }
+            UserCommand::SetFindQuery(query) => {
+                self.dialogs.find_query = query.clone();
+                self.dialogs.find_match_index = 0;
+                if !query.trim().is_empty() && !self.tabs.current_markdown.is_empty() {
+                    let total = crate::ui::find_dialog::count_document_matches(
+                        &self.tabs.current_markdown,
+                        &query,
+                    );
+                    if total > 0 {
+                        self.tabs.scroll_to_search =
+                            Some(crate::ui::tabs::SearchJump::new(query, 0));
+                    }
+                }
+            }
+            UserCommand::FindNext => {
+                if !self.dialogs.find_query.trim().is_empty()
+                    && !self.tabs.current_markdown.is_empty()
+                {
+                    let total = crate::ui::find_dialog::count_document_matches(
+                        &self.tabs.current_markdown,
+                        &self.dialogs.find_query,
+                    );
+                    if total > 0 {
+                        self.dialogs.find_match_index = crate::ui::find_dialog::next_match_index(
+                            self.dialogs.find_match_index,
+                            total,
+                        );
+                        self.tabs.scroll_to_search = Some(crate::ui::tabs::SearchJump::new(
+                            self.dialogs.find_query.clone(),
+                            self.dialogs.find_match_index,
+                        ));
+                    }
+                }
+            }
+            UserCommand::FindPrevious => {
+                if !self.dialogs.find_query.trim().is_empty()
+                    && !self.tabs.current_markdown.is_empty()
+                {
+                    let total = crate::ui::find_dialog::count_document_matches(
+                        &self.tabs.current_markdown,
+                        &self.dialogs.find_query,
+                    );
+                    if total > 0 {
+                        self.dialogs.find_match_index = crate::ui::find_dialog::prev_match_index(
+                            self.dialogs.find_match_index,
+                            total,
+                        );
+                        self.tabs.scroll_to_search = Some(crate::ui::tabs::SearchJump::new(
+                            self.dialogs.find_query.clone(),
+                            self.dialogs.find_match_index,
+                        ));
+                    }
+                }
+            }
             UserCommand::ToggleBackgroundLogs(show) => {
-                self.background_manager.lock().unwrap().show_background_logs = show;
+                if let Ok(mut logs) = self.background_manager.lock() {
+                    logs.show_background_logs = show;
+                }
             }
             UserCommand::ToggleAgentDebugWindow(show) => {
                 self.agent_panel_state.show_debug_window = show;
@@ -93,7 +170,11 @@ impl AppOrchestrator {
                 let mut new_config = self.config.clone();
                 if new_config.selected_chat_model.as_deref() != Some(model_name.as_str()) {
                     new_config.selected_chat_model = Some(model_name);
-                    self.agent.set_agent_config(new_config.to_agent_config());
+                    let agent_cfg = match self.config_storage.config_dir() {
+                        Some(dir) => new_config.to_agent_config_with_path(dir.join("config.yaml")),
+                        None => new_config.to_agent_config(),
+                    };
+                    self.agent.set_agent_config(agent_cfg);
                     self.config = new_config;
                 }
             }
@@ -436,6 +517,140 @@ impl AppOrchestrator {
                     .registry
                     .mcp_manager()
                     .mark_needs_auth(&name, false);
+            }
+            UserCommand::StartLlmOAuth(provider) => {
+                if provider != crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY {
+                    tracing::error!(
+                        error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_SIGN_IN_FAILED,
+                        provider = %provider,
+                        "Unsupported LLM OAuth provider requested"
+                    );
+                    let _ = self.tx.send(
+                        crate::bus::events::typed::LlmAuthEvent::Completed {
+                            provider,
+                            error: Some("Unsupported LLM OAuth provider".to_string()),
+                        }
+                        .into(),
+                    );
+                    return;
+                }
+                if self.dialogs.is_llm_oauth_in_progress(&provider) {
+                    return;
+                }
+                self.dialogs.set_llm_oauth_in_progress(&provider);
+                self.record_llm_auth_log(crate::ui::strings::LLM_OAUTH_SIGN_IN_STARTED.to_string());
+
+                let Some(dir) = self.llm_oauth_token_store_dir() else {
+                    tracing::error!(
+                        error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_STORE_FAILED,
+                        provider = %provider,
+                        "No configuration directory available for LLM OAuth token storage"
+                    );
+                    let _ = self.tx.send(
+                        crate::bus::events::typed::LlmAuthEvent::Completed {
+                            provider,
+                            error: Some(crate::ui::strings::LLM_OAUTH_NO_CONFIG_DIR.to_string()),
+                        }
+                        .into(),
+                    );
+                    return;
+                };
+
+                let oauth_cfg = self.chatgpt_oauth_config();
+                let tx = self.tx.clone();
+                let auth_span =
+                    tracing::info_span!("executor.llm_oauth_thread", provider = %provider);
+                std::thread::spawn(move || {
+                    let _enter = auth_span.entered();
+                    let error =
+                        match crate::agent::lib::llm_oauth::ChatGptOAuthClient::shared_in_dir(
+                            &dir, oauth_cfg,
+                        ) {
+                            Ok(client) => match crate::agent::tools::blocking::block_on(async {
+                                client.sign_in().await
+                            }) {
+                                Ok(_token) => {
+                                    tracing::info!(
+                                        provider = %provider,
+                                        "LLM OAuth flow completed"
+                                    );
+                                    None
+                                }
+                                Err(err) => {
+                                    // `ChatGptOAuthClient::sign_in` already emitted the authoritative
+                                    // [NFR-004] ERROR log; keep a single warn here for thread context.
+                                    tracing::warn!(
+                                        provider = %provider,
+                                        error = %err,
+                                        "LLM OAuth sign-in worker exited with error"
+                                    );
+                                    Some(err.to_string())
+                                }
+                            },
+                            Err(err) => {
+                                tracing::warn!(
+                                    provider = %provider,
+                                    error = %err,
+                                    "LLM OAuth worker could not open token store"
+                                );
+                                Some(err.to_string())
+                            }
+                        };
+                    let _ = tx.send(
+                        crate::bus::events::typed::LlmAuthEvent::Completed { provider, error }
+                            .into(),
+                    );
+                });
+            }
+            UserCommand::SignOutLlmOAuth(provider) => {
+                if provider != crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY {
+                    tracing::error!(
+                        error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_STORE_FAILED,
+                        provider = %provider,
+                        "Unsupported LLM OAuth provider requested for sign-out"
+                    );
+                    return;
+                }
+                if let Some(dir) = self.llm_oauth_token_store_dir() {
+                    let oauth_cfg = self.chatgpt_oauth_config();
+                    match crate::agent::lib::llm_oauth::ChatGptOAuthClient::shared_in_dir(
+                        &dir, oauth_cfg,
+                    )
+                    .and_then(|client| client.sign_out())
+                    {
+                        Ok(()) => {
+                            self.dialogs.set_llm_signed_in(&provider, false);
+                            tracing::info!(
+                                provider = %provider,
+                                "Cleared LLM OAuth credentials on sign-out"
+                            );
+                            self.record_llm_auth_log(
+                                crate::ui::strings::LLM_OAUTH_SIGNED_OUT.to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            self.dialogs.set_llm_signed_in(&provider, false);
+                            tracing::error!(
+                                error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_STORE_FAILED,
+                                provider = %provider,
+                                error = %err,
+                                "Failed to clear LLM OAuth credentials on sign-out"
+                            );
+                            self.record_llm_auth_log(
+                                crate::ui::strings::format_llm_oauth_sign_out_failed(
+                                    &err.to_string(),
+                                ),
+                            );
+                        }
+                    }
+                } else {
+                    self.dialogs.set_llm_signed_in(&provider, false);
+                    tracing::info!(
+                        provider = %provider,
+                        "Signed out of LLM OAuth provider (no token store directory configured)"
+                    );
+                    self.record_llm_auth_log(crate::ui::strings::LLM_OAUTH_SIGNED_OUT.to_string());
+                }
             }
             UserCommand::StartBatch {
                 config,

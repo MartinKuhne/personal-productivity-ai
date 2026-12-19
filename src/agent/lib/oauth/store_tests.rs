@@ -354,3 +354,105 @@ fn stored_token_serde_round_trip() {
     assert!(minimal.client_id.is_none(), "client_id defaults to None");
     assert!(minimal.issuer.is_none(), "issuer defaults to None");
 }
+
+#[test]
+fn open_named_persists_under_custom_filename_and_remove_persists_deletion() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_name = "llm-oauth-tokens.json";
+    let store = TokenStore::open_named(dir.path(), custom_name).expect("open_named");
+    let token = StoredToken::from_response(&fake_response(), SystemTime::now(), None, None);
+    store.put("openai_chatgpt", token.clone());
+    store.flush().expect("flush");
+    assert!(dir.path().join(custom_name).exists());
+    assert!(!dir.path().join(TOKEN_STORE_FILE_NAME).exists());
+
+    // Remove persists immediately without requiring an extra flush call.
+    store.remove("openai_chatgpt").expect("remove");
+    assert!(store.get("openai_chatgpt").is_none());
+    drop(store);
+
+    let reopened = TokenStore::open_named(dir.path(), custom_name).expect("reopen");
+    assert!(reopened.get("openai_chatgpt").is_none());
+    // Idempotent removal of absent key succeeds.
+    reopened.remove("missing").expect("idempotent remove");
+}
+
+#[test]
+fn metadata_persists_and_survives_token_removal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = TokenStore::open_named(dir.path(), "llm-oauth-tokens.json").expect("open");
+    let first = store
+        .get_or_create_metadata("ext_agent_host_id", || "urn:uuid:host-1".to_owned())
+        .expect("create metadata");
+    assert_eq!(first, "urn:uuid:host-1");
+
+    // Second call returns the persisted value without invoking the generator.
+    let second = store
+        .get_or_create_metadata("ext_agent_host_id", || "urn:uuid:should-not-run".to_owned())
+        .expect("read existing metadata");
+    assert_eq!(second, "urn:uuid:host-1");
+
+    store.put(
+        "openai_chatgpt",
+        StoredToken::from_response(&fake_response(), SystemTime::now(), None, None),
+    );
+    store.remove("openai_chatgpt").expect("remove token");
+    drop(store);
+
+    let reopened = TokenStore::open_named(dir.path(), "llm-oauth-tokens.json").expect("reopen");
+    assert!(reopened.get("openai_chatgpt").is_none());
+    assert_eq!(
+        reopened.get_metadata("ext_agent_host_id").as_deref(),
+        Some("urn:uuid:host-1")
+    );
+}
+
+#[test]
+fn concurrent_put_and_flush_leaves_no_tmp_files_and_redacts_debug() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = std::sync::Arc::new(
+        TokenStore::open_named(dir.path(), "llm-oauth-tokens.json").expect("open"),
+    );
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let s = std::sync::Arc::clone(&store);
+        handles.push(std::thread::spawn(move || {
+            let mut resp = fake_response();
+            resp.access_token = format!("secret-tok-{i}");
+            s.put(
+                &format!("key-{i}"),
+                StoredToken::from_response(&resp, SystemTime::now(), None, None),
+            );
+            s.flush().expect("concurrent flush must succeed");
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+    store.flush().expect("final flush");
+
+    // Verify Debug output redacts all secret access/refresh tokens (NFR-009).
+    let dbg_store = format!("{store:?}");
+    assert!(!dbg_store.contains("secret-tok-"));
+    let stored = store.get("key-0").expect("key-0 present");
+    let dbg_tok = format!("{stored:?}");
+    assert!(!dbg_tok.contains("secret-tok-0"));
+    assert!(dbg_tok.contains("[REDACTED]"));
+
+    // Verify no leftover `.tmp` files remain and all 8 keys persisted.
+    let tmp_count = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(tmp_count, 0, "atomic flushes must leave zero .tmp files");
+
+    let reopened = TokenStore::open_named(dir.path(), "llm-oauth-tokens.json").expect("reopen");
+    for i in 0..8 {
+        assert_eq!(
+            reopened.get(&format!("key-{i}")).unwrap().access_token,
+            format!("secret-tok-{i}")
+        );
+    }
+}

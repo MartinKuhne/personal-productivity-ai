@@ -10,7 +10,9 @@
 
 use std::collections::HashMap;
 
-use crate::config::{AppConfig, CalDavClient, ContentLibrary, JmapClient, LlmConfig};
+use crate::config::{
+    AppConfig, CalDavClient, ContentLibrary, JmapClient, LlmBackendKind, LlmConfig,
+};
 use crate::markdown::table_width::DeficitStrategy;
 
 /// Placeholder substituted for secrets in `Debug` output ([NFR-009]).
@@ -305,6 +307,14 @@ fn validate_required_url(raw_url: &str, field: OptionsField, errors: &mut Vec<Fi
     }
 }
 
+/// Validate an optional HTTP/HTTPS URL field (empty is allowed).
+fn validate_optional_url(raw_url: &str, field: OptionsField, errors: &mut Vec<FieldError>) {
+    let trimmed = raw_url.trim();
+    if !trimmed.is_empty() && !is_valid_http_url(trimmed) {
+        errors.push(FieldError::new(field, ValidationError::InvalidUrlScheme));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Generic List CRUD State Machine
 // ---------------------------------------------------------------------------
@@ -424,6 +434,10 @@ pub struct ModelDraft {
     pub use_case_vision: bool,
     /// Custom / non-standard use cases preserved across round-trip edits.
     pub extra_use_cases: Vec<String>,
+    /// Transport/auth backend preserved across round-trip edits.
+    pub backend: LlmBackendKind,
+    /// Optional OAuth client ID override preserved across round-trip edits.
+    pub oauth_client_id: Option<String>,
 }
 
 impl std::fmt::Debug for ModelDraft {
@@ -438,6 +452,8 @@ impl std::fmt::Debug for ModelDraft {
             .field("use_case_embeddings", &self.use_case_embeddings)
             .field("use_case_vision", &self.use_case_vision)
             .field("extra_use_cases", &self.extra_use_cases)
+            .field("backend", &self.backend)
+            .field("oauth_client_id", &self.oauth_client_id)
             .finish()
     }
 }
@@ -454,6 +470,8 @@ impl Default for ModelDraft {
             use_case_embeddings: false,
             use_case_vision: false,
             extra_use_cases: Vec::new(),
+            backend: LlmBackendKind::default(),
+            oauth_client_id: None,
         }
     }
 }
@@ -497,6 +515,8 @@ impl ModelDraft {
             use_case_embeddings,
             use_case_vision,
             extra_use_cases,
+            backend: cfg.backend,
+            oauth_client_id: cfg.oauth_client_id.clone(),
         }
     }
 
@@ -525,7 +545,11 @@ impl ModelDraft {
             ));
         }
 
-        validate_required_url(&self.api_url, OptionsField::ModelApiUrl, &mut errors);
+        if self.backend == LlmBackendKind::ChatGptOAuth {
+            validate_optional_url(&self.api_url, OptionsField::ModelApiUrl, &mut errors);
+        } else {
+            validate_required_url(&self.api_url, OptionsField::ModelApiUrl, &mut errors);
+        }
 
         let cost_trimmed = self.cost_input.trim();
         if !cost_trimmed.is_empty() && cost_trimmed.parse::<i32>().is_err() {
@@ -592,8 +616,10 @@ impl ModelDraft {
             self.name.trim().to_string(),
             LlmConfig {
                 model: self.model.trim().to_string(),
+                backend: self.backend,
                 api_url: self.api_url.trim().to_string(),
                 api_key: self.api_key.trim().to_string(),
+                oauth_client_id: self.oauth_client_id.clone(),
                 cost,
                 use_case,
             },

@@ -513,7 +513,7 @@ pub fn execute_tool(
     name: &str,
     args_str: &str,
 ) -> String {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
 

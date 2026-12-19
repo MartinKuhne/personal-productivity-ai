@@ -25,7 +25,7 @@ fn spawn_mock_server(body: impl Into<String>) -> String {
 }
 
 fn ensure_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 fn spawn_sequential_mock_server(bodies: Vec<String>) -> String {
@@ -70,6 +70,7 @@ fn delegate_config(api_url: &str) -> AgentConfig {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     config.searxng_url = None;
@@ -89,6 +90,7 @@ fn test_tool_web_delegate_missing_api_key() {
             api_key: "".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -123,6 +125,7 @@ fn test_tool_web_delegate_mock() {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -259,6 +262,7 @@ fn test_tool_web_delegate_handles_api_error_gracefully() {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -463,4 +467,152 @@ fn test_tool_web_delegate_compresses_previous_turn_web_fetch_results() {
         .unwrap();
     assert!(r3_tool2.contains("DELEGATE_PAGE2_MARKER"));
     assert!(!r3_tool2.contains("\"compressed\":true"));
+}
+
+#[test]
+fn test_tool_web_delegate_routes_chatgpt_oauth_through_llm_client() {
+    use crate::config::LlmBackendKind;
+
+    let cache = crate::tools::registry::cache::ToolCache::new();
+    let mut config = AgentConfig::default();
+    config.models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: String::new(),
+            api_key: String::new(),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+
+    let err = tool_web_delegate(&config, "research rust", &cache)
+        .expect_err("ChatGptOAuth without configured token store dir returns config error");
+    assert!(
+        !err.contains("API key not set"),
+        "ChatGptOAuth must pass select_chat_model without static API key, got: {err}"
+    );
+    assert!(
+        err.contains(crate::strings::ERR_CHATGPT_NOT_SIGNED_IN),
+        "web_delegate must route through wired ChatGptOAuth LLMClient transport, got: {err}"
+    );
+}
+
+#[test]
+fn test_tool_web_delegate_chatgpt_oauth_happy_path_and_signed_out_with_wiremock() {
+    use crate::config::{AgentConfigBuilder, LlmBackendKind};
+    use crate::lib::llm_oauth::{LLM_TOKEN_STORE_FILE_NAME, OPENAI_CHATGPT_PROVIDER_KEY};
+    use crate::lib::oauth::{StoredToken, TokenStore};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+
+    // 1. Signed-out TempDir returns ERR_CHATGPT_NOT_SIGNED_IN without hitting server.
+    let empty_dir = tempfile::TempDir::new().unwrap();
+    let mut models = std::collections::HashMap::new();
+    models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: format!("{}/v1/responses", server.uri()),
+            api_key: String::new(),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    let signed_out_cfg = AgentConfigBuilder::new()
+        .with_models(models.clone())
+        .with_config_path(empty_dir.path().join("config.yaml"))
+        .with_web_fetch_allow_private_networks(true)
+        .build();
+    let cache = crate::tools::registry::cache::ToolCache::new();
+    let signed_out_err = tool_web_delegate(&signed_out_cfg, "fetch local page", &cache)
+        .expect_err("signed-out ChatGptOAuth must fail");
+    assert!(
+        signed_out_err.contains(crate::strings::ERR_CHATGPT_NOT_SIGNED_IN),
+        "got: {signed_out_err}"
+    );
+
+    // 2. Signed-in happy path: Turn 1 requests web_fetch, Turn 2 summarizes.
+    let seeded_dir = tempfile::TempDir::new().unwrap();
+    let store = TokenStore::open_named(seeded_dir.path(), LLM_TOKEN_STORE_FILE_NAME).unwrap();
+    let future_exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3600;
+    store.put(
+        OPENAI_CHATGPT_PROVIDER_KEY,
+        StoredToken {
+            access_token: "delegate-oauth-token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: Some(future_exp),
+            refresh_token: Some("rt-delegate".to_string()),
+            scope: vec!["openid".to_string()],
+            client_id: None,
+            issuer: None,
+        },
+    );
+    store.flush().unwrap();
+
+    let page_url = format!("{}/page.html", server.uri());
+    rt.block_on(async {
+        Mock::given(method("GET"))
+            .and(path("/page.html"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "<html><body><h1>OAuth Delegate Doc</h1><p>Verified content.</p></body></html>",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(header("authorization", "Bearer delegate-oauth-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "call_id": "call_del_1",
+                    "name": "web_fetch",
+                    "arguments": serde_json::json!({"url": page_url}).to_string()
+                }]
+            })))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(header("authorization", "Bearer delegate-oauth-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "OAuth delegate summary"}]
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    });
+
+    let signed_in_cfg = AgentConfigBuilder::new()
+        .with_models(models)
+        .with_config_path(seeded_dir.path().join("config.yaml"))
+        .with_web_fetch_allow_private_networks(true)
+        .build();
+    let resp = tool_web_delegate(&signed_in_cfg, "fetch and summarize the page", &cache)
+        .expect("signed-in ChatGptOAuth web_delegate must succeed");
+    assert_eq!(resp.result, "OAuth delegate summary");
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].name, "web_fetch");
 }

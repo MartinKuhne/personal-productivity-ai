@@ -24,6 +24,7 @@ fn sample_config() -> AppConfig {
             api_key: "sk-top-secret-model-key".to_string(),
             cost: Some(2),
             use_case: vec!["chat".to_string(), "custom_tag".to_string()],
+            ..Default::default()
         },
     );
     let mut jmap_clients = HashMap::new();
@@ -678,6 +679,7 @@ mod full_app_tier2 {
                     "vision".to_string(),
                     "custom_tag".to_string(),
                 ],
+                ..Default::default()
             },
         );
         models.insert(
@@ -688,6 +690,7 @@ mod full_app_tier2 {
                 api_key: String::new(),
                 cost: None,
                 use_case: vec!["embeddings".to_string()],
+                ..Default::default()
             },
         );
 

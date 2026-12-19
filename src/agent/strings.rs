@@ -47,6 +47,34 @@ pub const ERR_API_KEY_INVALID: &str = "API key not set or invalid.";
 /// user-facing.
 pub const ERR_JMAP_JSON_PARSE_PREFIX: &str = "Failed to parse response as JSON";
 
+/// Shown when an OAuth-backed request is attempted with no stored session.
+pub const ERR_OAUTH_NOT_SIGNED_IN: &str = "Not signed in (no OAuth session stored).";
+
+/// Shown when a ChatGPT OAuth model is used before the user has signed in.
+pub const ERR_CHATGPT_NOT_SIGNED_IN: &str =
+    "Not signed in to ChatGPT. Sign in with your ChatGPT account to use this model.";
+
+/// Shown when a ChatGPT OAuth session has expired and refreshing failed.
+pub const ERR_CHATGPT_AUTH_EXPIRED: &str =
+    "Your ChatGPT session has expired. Please sign in again.";
+
+/// Shown when a ChatGPT OAuth session has expired and no refresh token is stored.
+pub const ERR_CHATGPT_NO_REFRESH_TOKEN: &str =
+    "Your ChatGPT session has expired and cannot be refreshed automatically. Please sign in again.";
+
+/// Shown when ChatGPT OAuth or API endpoints return HTTP 429 rate limiting.
+pub const ERR_CHATGPT_RATE_LIMITED: &str =
+    "ChatGPT rate limit exceeded. Please wait a moment and try again.";
+
+/// Shown when the interactive ChatGPT OAuth sign-in flow cannot complete.
+pub const ERR_CHATGPT_SIGN_IN_FAILED: &str = "ChatGPT sign-in failed. Please try signing in again.";
+
+/// Prefix rendered in the browser loopback page when the OAuth server returns an `error` parameter.
+pub const MESSAGE_OAUTH_SERVER_ERROR_PREFIX: &str = "Authorization server returned error";
+
+/// Label rendered before the `error_description` value on the browser OAuth error page.
+pub const MESSAGE_OAUTH_SERVER_ERROR_DESC_LABEL: &str = "description";
+
 #[cfg(test)]
 #[path = "strings_tests.rs"]
 mod strings_tests;

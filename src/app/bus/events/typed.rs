@@ -129,6 +129,20 @@ pub enum McpAuthEvent {
     },
 }
 
+/// LLM subscription OAuth authorization events emitted by the background
+/// thread that runs the interactive browser sign-in flow.
+#[derive(Debug, Clone)]
+pub enum LlmAuthEvent {
+    /// The OAuth sign-in flow for an LLM provider completed (success or failure).
+    /// `error` is `None` on success, `Some(message)` on failure.
+    Completed {
+        /// Canonical provider key (e.g. `OPENAI_CHATGPT_PROVIDER_KEY`).
+        provider: String,
+        /// Error message if sign-in failed, or `None` on success.
+        error: Option<String>,
+    },
+}
+
 /// Typed event that the UI drains on every frame. Each variant
 /// wraps a per-domain sub-enum; the consumer matches here and
 /// forwards to the appropriate handler.
@@ -138,6 +152,8 @@ pub enum BackgroundEvent {
     Process(ProcessEvent),
     /// OAuth authorization-flow completion for a single MCP server.
     McpAuth(McpAuthEvent),
+    /// OAuth authorization-flow completion for an LLM subscription provider.
+    LlmAuth(LlmAuthEvent),
 }
 
 // ---------------------------------------------------------------------------
@@ -177,6 +193,12 @@ impl From<ProcessEvent> for BackgroundEvent {
 impl From<McpAuthEvent> for BackgroundEvent {
     fn from(event: McpAuthEvent) -> Self {
         Self::McpAuth(event)
+    }
+}
+
+impl From<LlmAuthEvent> for BackgroundEvent {
+    fn from(event: LlmAuthEvent) -> Self {
+        Self::LlmAuth(event)
     }
 }
 

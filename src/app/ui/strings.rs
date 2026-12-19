@@ -372,6 +372,42 @@ pub const MENU_CHAT_MODELS: &str = "Chat models";
 /// Informational label shown in the Chat Models menu when no models are configured.
 pub const NO_CHAT_MODELS_CONFIGURED: &str = "No models configured";
 
+/// Menu item label in the Chat Models submenu to start ChatGPT OAuth sign-in.
+pub const MENU_SIGN_IN_CHATGPT: &str = "Sign in with ChatGPT...";
+
+/// Menu item label in the Chat Models submenu while ChatGPT OAuth sign-in is in flight.
+pub const MENU_SIGNING_IN_CHATGPT: &str = "Signing in with ChatGPT...";
+
+/// Menu item label in the Chat Models submenu to sign out of ChatGPT OAuth.
+pub const MENU_SIGN_OUT_CHATGPT: &str = "Sign out of ChatGPT";
+
+/// Background log entry recorded when interactive ChatGPT OAuth sign-in starts.
+pub const LLM_OAUTH_SIGN_IN_STARTED: &str =
+    "ChatGPT sign-in started; complete authorization in your browser.";
+
+/// Background log entry recorded when interactive ChatGPT OAuth sign-in succeeds.
+pub const LLM_OAUTH_SIGN_IN_COMPLETED: &str = "Signed in to ChatGPT.";
+
+/// Formats the background log entry recorded when ChatGPT OAuth sign-in fails.
+#[must_use]
+pub fn format_llm_oauth_sign_in_failed(error: &str) -> String {
+    format!("ChatGPT sign-in failed: {error}")
+}
+
+/// Background log entry recorded when ChatGPT OAuth credentials are cleared on sign-out.
+pub const LLM_OAUTH_SIGNED_OUT: &str = "Signed out of ChatGPT.";
+
+/// Formats the background log entry recorded when clearing ChatGPT OAuth credentials fails.
+#[must_use]
+pub fn format_llm_oauth_sign_out_failed(error: &str) -> String {
+    format!("ChatGPT sign-out failed: {error}")
+}
+
+/// Error message reported when LLM OAuth sign-in cannot run because no configuration
+/// directory is available for token storage.
+pub const LLM_OAUTH_NO_CONFIG_DIR: &str =
+    "No configuration directory available for LLM OAuth token storage.";
+
 /// `on_click` event name fired when the user selects a chat model from the menu.
 pub const CHAT_MODEL_SELECTION_EVENT: &str = "chat_model_selection";
 
@@ -906,6 +942,28 @@ pub const PDF_BACKED_ERROR: &str = "Cannot modify this file. The system generate
 /// of the file name — which is the disambiguation the badge exists to do
 /// for a file like `report.pdf.md`.
 pub const TREE_PDF_BADGE: &str = "[PDF]";
+
+// Find in Document Dialog
+/// Title of the in-document find dialog window.
+pub const FIND_DIALOG_TITLE: &str = "Find in Document";
+
+/// Placeholder hint text for the search input field.
+pub const FIND_INPUT_HINT: &str = "Search...";
+
+/// Button label for jumping to the next search occurrence.
+pub const FIND_NEXT_BUTTON: &str = "Next";
+
+/// Button label for jumping to the previous search occurrence.
+pub const FIND_PREV_BUTTON: &str = "Prev";
+
+/// Status label when no matches are found in the document.
+pub const FIND_NO_MATCHES: &str = "No matches";
+
+/// Status label when no document is currently open.
+pub const FIND_NO_DOCUMENT: &str = "No document open";
+
+/// Format string for displaying current match index and total matches.
+pub const FIND_MATCH_STATUS_FORMAT: &str = "{} of {}";
 
 /// Status-bar text in the inline editor showing the cursor position
 /// (UI-038), e.g. `Line: 3 | Col: 12`.

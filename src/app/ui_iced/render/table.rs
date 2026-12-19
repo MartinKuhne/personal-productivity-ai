@@ -71,6 +71,7 @@
 //! Unit tests live in the sibling `table_tests.rs` sidecar.
 
 use super::inline::{BODY_SIZE, SpanModel, spans_from_inline};
+use super::sticky_scroll::StickyHorizontalScroll;
 use crate::markdown::model::InlineElem;
 use crate::markdown::table_layout::TableLayout;
 use crate::markdown::table_width::DeficitStrategy;
@@ -81,7 +82,7 @@ use crate::ui_iced::table_width::{
     solve_table_layout,
 };
 use hoarfrost::token::{shape, typography};
-use iced::widget::{Space, container, scrollable, table, text};
+use iced::widget::{Space, container, table, text};
 use iced::{Background, Element, Length};
 
 /// Border width of the table's perimeter frame, in logical pixels —
@@ -265,9 +266,12 @@ pub fn table_widget(model: &TableModel) -> Element<'static, Message> {
 
     let grid = grid_element(model);
     let framed: Element<'static, Message> = match grid {
-        // `Scrollable::horizontal` sets `Direction::Horizontal` —
-        // `iced_widget-0.14.2/src/scrollable.rs:133-135`.
-        Some(grid) if model.needs_horizontal_scroll => scrollable(grid).horizontal().into(),
+        // Use `StickyHorizontalScroll` so the horizontal scrollbar stays pinned
+        // to the bottom edge of the visible viewport even when a tall table's
+        // bottom extends below the document viewer fold.
+        Some(grid) if model.needs_horizontal_scroll => {
+            StickyHorizontalScroll::new(grid, palette).into()
+        }
         Some(grid) => grid,
         None => Space::new().height(0.0).into(),
     };

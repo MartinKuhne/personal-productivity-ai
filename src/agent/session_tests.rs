@@ -132,6 +132,7 @@ fn test_set_agent_config_round_trip() {
             api_key: "k".to_string(),
             cost: Some(0),
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let new_cfg = AgentConfigBuilder::new().with_models(models).build();
@@ -302,6 +303,7 @@ fn slow_session_exponential_backoff() {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let agent_config = crate::config::AgentConfigBuilder::new()
@@ -402,6 +404,7 @@ fn test_driver_continuation_reuses_history() {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let agent_config = crate::config::AgentConfigBuilder::new()
@@ -535,6 +538,7 @@ fn test_driver_continuation_turn_number_increments() {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     let agent_config = crate::config::AgentConfigBuilder::new()

@@ -1,26 +1,32 @@
-//! PKCE (RFC 7636) and `state` parameter generation for the MCP
-//! client OAuth 2.1 authorization flow.
+//! PKCE (RFC 7636) and `state` parameter generation for OAuth 2.1
+//! authorization flows.
 //!
-//! The MCP spec §4.6 mandates PKCE with `S256`; the `state`
-//! parameter is mandated by §4.9 (security) and MUST be verified
-//! on the redirect callback.
+//! OAuth 2.1 mandates PKCE with `S256`; the `state` parameter binds the
+//! authorization request to the redirect callback and MUST be verified
+//! on receipt.
 //!
 //! Verifier entropy is 32 bytes (256 bits), the same as the typical
-//! `S256` recommendation. `state` entropy is 32 bytes too — the
-//! spec doesn't pin this; we just want enough bits to make CSRF
-//! guesses infeasible.
+//! `S256` recommendation. `state` entropy is 32 bytes as well so CSRF
+//! guesses are infeasible.
 //!
-//! We use `ring::rand` (already a transitive dep via `rustls`) for
-//! CSPRNG entropy and `ring::digest::SHA256` for the S256 challenge.
+//! We use `ring::rand` for CSPRNG entropy and `ring::digest::SHA256`
+//! for the S256 challenge.
 //! Unit tests live in the sibling `pkce_tests.rs` sidecar.
+
+use std::fmt;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::digest::{SHA256, digest};
 use ring::rand::SystemRandom;
 
+use super::types::OAuthError;
+
+/// Placeholder used when redacting PKCE/state secrets in [`fmt::Debug`] output (`[NFR-009]`).
+const REDACTED: &str = "[REDACTED]";
+
 /// PKCE code-verifier / code-challenge pair.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PkcePair {
     /// The plaintext verifier sent on the token request.
     pub verifier: String,
@@ -28,6 +34,16 @@ pub struct PkcePair {
     pub challenge: String,
     /// The challenge method (`"S256"`).
     pub method: &'static str,
+}
+
+impl fmt::Debug for PkcePair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PkcePair")
+            .field("verifier", &REDACTED)
+            .field("challenge", &self.challenge)
+            .field("method", &self.method)
+            .finish()
+    }
 }
 
 impl PkcePair {
@@ -56,9 +72,15 @@ impl PkcePair {
 /// Random `state` value. Used to bind the authorization request
 /// to the redirect callback so a malicious page can't swap in its
 /// own code.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct State {
     value: String,
+}
+
+impl fmt::Debug for State {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("State").field(&REDACTED).finish()
+    }
 }
 
 impl State {
@@ -96,9 +118,9 @@ pub fn s256(verifier: &str) -> String {
 /// Inputs to the authorization request URL builder. Only the
 /// `client_id`, `authorization_endpoint`, `redirect_uri`, and
 /// `state` are strictly required. The remaining fields are the
-/// standard OAuth 2.1 / MCP 2.1 parameters and SHOULD be populated
-/// when the caller has them.
-#[derive(Debug, Clone)]
+/// standard OAuth 2.1 parameters and SHOULD be populated when
+/// the caller has them.
+#[derive(Clone)]
 pub struct AuthorizationUrlInputs<'a> {
     /// The AS metadata's `authorization_endpoint`.
     pub authorization_endpoint: &'a str,
@@ -110,46 +132,90 @@ pub struct AuthorizationUrlInputs<'a> {
     pub state: &'a str,
     /// PKCE challenge + method.
     pub pkce: &'a PkcePair,
-    /// Space-separated scope string. Spec §4.5: prefer the
-    /// `scope` from the initial `WWW-Authenticate` header; else
-    /// join all `scopes_supported` from the resource metadata.
+    /// Space-separated scope string.
     pub scope: Option<&'a str>,
-    /// Canonical URI of the MCP server (RFC 8707 `resource` parameter).
-    /// Spec §4.6 REQUIRES this.
+    /// Canonical URI of the target resource (RFC 8707 `resource` parameter).
     pub resource: &'a str,
+}
+
+impl fmt::Debug for AuthorizationUrlInputs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizationUrlInputs")
+            .field(
+                "authorization_endpoint",
+                &super::redirect::sanitize_url_for_log(self.authorization_endpoint),
+            )
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("state", &REDACTED)
+            .field("pkce", &self.pkce)
+            .field("scope", &self.scope)
+            .field(
+                "resource",
+                &super::redirect::sanitize_url_for_log(self.resource),
+            )
+            .finish()
+    }
 }
 
 /// Build the authorization request URL. Per RFC 6749 §3.1 the
 /// parameters are query-encoded with the same rules as
 /// `application/x-www-form-urlencoded`.
 pub fn build_authorization_url(input: &AuthorizationUrlInputs<'_>) -> Result<String, String> {
-    let mut url = input.authorization_endpoint.to_owned();
-    // We always append our parameters; if the endpoint already has
-    // a query string, we use '&', otherwise '?'. Per RFC 6749 §3.1
-    // the standard form has no pre-existing query string, so this
-    // is mostly future-proofing.
+    build_authorization_url_with_extra_params(input, &[]).map_err(|e| e.to_string())
+}
+
+/// Build an authorization request URL with additional provider-specific
+/// query parameters appended after the standard OAuth 2.1 parameters.
+///
+/// Used by providers such as OpenAI's `dynamic_agent_client` flow to attach
+/// parameters like `agent_name_hint` and `ext_agent_host_id`.
+pub fn build_authorization_url_with_extra_params(
+    inputs: &AuthorizationUrlInputs<'_>,
+    extra_params: &[(&str, &str)],
+) -> Result<String, OAuthError> {
+    if inputs.authorization_endpoint.trim().is_empty() {
+        return Err(OAuthError::Internal(
+            "authorization_endpoint must not be empty".to_owned(),
+        ));
+    }
+    let mut url = inputs.authorization_endpoint.to_owned();
+    // Append parameters; if the endpoint already has a query string,
+    // use '&', otherwise '?'.
     let joiner = if url.contains('?') { '&' } else { '?' };
     url.push(joiner);
     let mut sep = "";
-    for (k, v) in authorization_params(input) {
+    for (k, v) in authorization_params(inputs) {
         url.push_str(sep);
         url.push_str(&percent_encode(k));
         url.push('=');
         url.push_str(&percent_encode(&v));
         sep = "&";
     }
+    for &(k, v) in extra_params {
+        if k.trim().is_empty() {
+            continue;
+        }
+        url.push_str(sep);
+        url.push_str(&percent_encode(k));
+        url.push('=');
+        url.push_str(&percent_encode(v));
+        sep = "&";
+    }
     Ok(url)
 }
 
 fn authorization_params<'a>(input: &'a AuthorizationUrlInputs<'a>) -> Vec<(&'a str, String)> {
-    let mut params: Vec<(&str, String)> = Vec::with_capacity(7);
+    let mut params: Vec<(&str, String)> = Vec::with_capacity(8);
     params.push(("response_type", "code".to_owned()));
     params.push(("client_id", input.client_id.to_owned()));
     params.push(("redirect_uri", input.redirect_uri.to_owned()));
     params.push(("state", input.state.to_owned()));
     params.push(("code_challenge", input.pkce.challenge.clone()));
     params.push(("code_challenge_method", input.pkce.method.to_owned()));
-    params.push(("resource", input.resource.to_owned()));
+    if !input.resource.trim().is_empty() {
+        params.push(("resource", input.resource.to_owned()));
+    }
     if let Some(scope) = input.scope
         && !scope.trim().is_empty()
     {

@@ -13,6 +13,7 @@ fn sample_model(model: &str, api_key: &str) -> LlmConfig {
         api_key: api_key.to_string(),
         cost: Some(3),
         use_case: vec!["chat".to_string(), "vision".to_string()],
+        ..Default::default()
     }
 }
 
@@ -310,6 +311,7 @@ fn safe_row_summaries_omit_all_secrets_and_format_metadata() {
         api_key: "secret-model-key".to_string(),
         cost: None,
         use_case: vec!["chat".to_string()],
+        ..Default::default()
     };
     let summary = OptionsDraft::format_model_summary(&free_model);
     assert!(!summary.contains("secret-model-key"));
@@ -829,4 +831,39 @@ fn model_draft_to_entry_directly_works_without_options_draft() {
     assert_eq!(key, "claude");
     assert_eq!(cfg.cost, Some(0));
     assert_eq!(cfg.use_case, vec!["chat", "embeddings"]);
+}
+
+#[test]
+fn model_draft_preserves_chatgpt_oauth_backend_and_allows_empty_api_url() {
+    let existing: HashMap<String, LlmConfig> = HashMap::new();
+    let original = LlmConfig {
+        model: "gpt-5".to_string(),
+        backend: LlmBackendKind::ChatGptOAuth,
+        api_url: String::new(),
+        api_key: String::new(),
+        oauth_client_id: Some("custom-client-id".to_string()),
+        cost: Some(0),
+        use_case: vec!["chat".to_string(), "vision".to_string()],
+    };
+
+    let draft = ModelDraft::from_entry("chatgpt", &original);
+    assert_eq!(draft.backend, LlmBackendKind::ChatGptOAuth);
+    assert_eq!(draft.oauth_client_id.as_deref(), Some("custom-client-id"));
+
+    let (key, roundtrip) = draft
+        .to_entry(&existing, Some("chatgpt"))
+        .expect("chatgpt_oauth model with empty api_url must remain valid");
+    assert_eq!(key, "chatgpt");
+    assert_eq!(roundtrip, original);
+
+    let mut bad_url = draft;
+    bad_url.api_url = "ftp://invalid.example".to_string();
+    let errs = bad_url.validate(&existing, Some("chatgpt"));
+    assert_eq!(
+        errs,
+        vec![FieldError::new(
+            OptionsField::ModelApiUrl,
+            ValidationError::InvalidUrlScheme
+        )]
+    );
 }

@@ -28,13 +28,8 @@
 //! | §4.8 Error Handling | Implemented (401 → flow, 403 → step-up, 400 → no retry) |
 //! | §4.9 Security | Implemented (PKCE verify, HTTPS-only, state check) |
 
-mod client;
 mod discovery;
 mod flow;
-mod pkce;
-mod redirect;
-mod store;
-pub mod types;
 
 #[cfg(test)]
 mod integration_tests;
@@ -42,23 +37,21 @@ mod integration_tests;
 #[cfg(test)]
 pub mod test_support;
 
-pub use client::OAuthClient;
+pub use crate::lib::oauth::types;
+pub(crate) use crate::lib::oauth::{client, pkce, redirect, store};
+
+pub use crate::lib::oauth::{
+    AuthorizationServerMetadata, AuthorizationUrlInputs, BrowserOverride,
+    ClientRegistrationRequest, ClientRegistrationResponse, DEFAULT_CALLBACK_PATH,
+    DEFAULT_CALLBACK_TIMEOUT, DEFAULT_EXPIRY_SKEW, LoopbackServer, OAuthClient, OAuthError,
+    OAuthErrorBody, PkcePair, PreRegisteredClient, ProtectedResourceMetadata, State, StoredToken,
+    TOKEN_STORE_FILE_NAME, TokenResponse, TokenStore, WwwAuthenticateChallenge,
+    build_authorization_url, build_authorization_url_with_extra_params, open_browser,
+    parse_bearer_challenge, parse_redirect_uri, percent_encode, s256, start_loopback,
+};
 pub use flow::{
-    BrowserOverride, OAuthFlowInputs, OAuthFlowOutput, PreRegisteredClient, build_resource_uri,
-    refresh, run_flow, run_flow as run_oauth_flow,
-};
-pub use pkce::{
-    AuthorizationUrlInputs, PkcePair, State, build_authorization_url, percent_encode, s256,
-};
-pub use redirect::{
-    DEFAULT_CALLBACK_PATH, DEFAULT_CALLBACK_TIMEOUT, LoopbackServer, open_browser,
-    parse_redirect_uri, start as start_loopback,
-};
-pub use store::{DEFAULT_EXPIRY_SKEW, StoredToken, TOKEN_STORE_FILE_NAME, TokenStore};
-pub use types::{
-    AuthorizationServerMetadata, ClientRegistrationRequest, ClientRegistrationResponse, OAuthError,
-    OAuthErrorBody, ProtectedResourceMetadata, TokenResponse, WwwAuthenticateChallenge,
-    parse_bearer_challenge,
+    OAuthFlowInputs, OAuthFlowOutput, build_resource_uri, refresh, run_flow,
+    run_flow as run_oauth_flow,
 };
 
 // Re-export the discovery helpers at the module level too.

@@ -10,7 +10,7 @@
 //! | Bottom panel (B) | `RunAgent`, `ShowModels`, `ShowDeprecatedModelMessage`, `CancelAgent` |
 //! | Tabs (C) | `CloseTab`, `CloseOtherTabs`, `CloseAllTabs` |
 //! | TOC (D) | `ScrollToHeader` |
-//! | Toolbar + hamburger (A) | `OpenBatchDialog`, `OpenToolsDialog`, `OpenAboutDialog`, `OpenOptionsDialog`, `ToggleBackgroundLogs`, `ToggleAgentDebugWindow`, `SelectChatModel`, `ChangeTableWidthStrategy`, `SelectTagFilter` |
+//! | Toolbar + hamburger (A) | `OpenBatchDialog`, `OpenToolsDialog`, `OpenAboutDialog`, `OpenOptionsDialog`, `ToggleBackgroundLogs`, `ToggleAgentDebugWindow`, `SelectChatModel`, `ChangeTableWidthStrategy`, `SelectTagFilter`, `StartLlmOAuth`, `SignOutLlmOAuth` |
 //! | Tools dialog (F) | `SetToolGroupEnabled`, `ClearToolGroupError`, `StartMcpAuth`, `ForgetMcpAuth` |
 //! | File tree (E) | `SelectFile`, `SelectDirectory`, `OpenInEditor`, `ShowInExplorer`, `CopyPath`, `SaveAsPdf`, `Rename`, `Move`, `Delete`, `CreateDirectory`, `CreateDocument`, `RunSkillPrompt`, `MergePrompt` |
 //! | Dialog confirmations (F) | `ConfirmMove`, `ConfirmCreateDirectory`, `ConfirmCreateDocument`, `ConfirmRename`, `StartBatch`, `CancelBatch`, `SaveOptions` |
@@ -78,6 +78,11 @@ pub enum UserCommand {
     ChangeTableWidthStrategy(DeficitStrategy),
     /// Set the tag filter (`None` clears it).
     SelectTagFilter(Option<String>),
+    /// Start the OAuth sign-in flow for an LLM provider key
+    /// (e.g. `OPENAI_CHATGPT_PROVIDER_KEY`).
+    StartLlmOAuth(String),
+    /// Clear stored OAuth credentials for an LLM provider key.
+    SignOutLlmOAuth(String),
 
     // ── Tools dialog — per-group controls (surface F) ──────────────────
     /// Enable or disable a tool group (internal family or MCP server).
@@ -150,6 +155,18 @@ pub enum UserCommand {
     // ── Keyboard shortcuts (surface G) ─────────────────────────────────
     /// `ALT+A` — toggle the agent debug window.
     ToggleAgentDebugWindowShortcut,
+
+    // ── Find dialog (surface G / C) ────────────────────────────────────
+    /// Open the in-document find dialog and request focus on search input.
+    OpenFindDialog,
+    /// Close the in-document find dialog.
+    CloseFindDialog,
+    /// Jump to the next occurrence of the search term in the active document.
+    FindNext,
+    /// Jump to the previous occurrence of the search term in the active document.
+    FindPrevious,
+    /// Set the search query and jump to the first occurrence.
+    SetFindQuery(String),
 
     // ── Agent session (surface C) ─────────────────────────────────────
     /// Clear the agent session (close button in agent panel).

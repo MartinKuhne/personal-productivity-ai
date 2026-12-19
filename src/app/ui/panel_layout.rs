@@ -17,10 +17,6 @@ pub const LEFT_PANEL_MIN_WIDTH: f32 = 180.0;
 /// may occupy.
 pub const RIGHT_PANEL_MAX_WIDTH_FRACTION: f32 = 0.3;
 
-/// Default width in logical pixels of the right panel when no width has been
-/// remembered yet.
-pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 200.0;
-
 /// Minimum width in logical pixels of the right panel.
 pub const RIGHT_PANEL_MIN_WIDTH: f32 = 150.0;
 

@@ -1,19 +1,21 @@
-//! OAuth 2.1 types used by the MCP client authorization flow.
+//! Shared OAuth 2.1 protocol types used by MCP and LLM authorization flows.
 //!
 //! Covers:
-//! * Protected Resource Metadata (RFC 9728) — `ProtectedResourceMetadata`
-//! * Authorization Server Metadata (RFC 8414) — `AuthorizationServerMetadata`
+//! * Protected Resource Metadata (RFC 9728) — [`ProtectedResourceMetadata`]
+//! * Authorization Server Metadata (RFC 8414) — [`AuthorizationServerMetadata`]
 //! * Dynamic Client Registration request/response (RFC 7591)
-//! * OAuth error envelope parsing
+//! * Token responses and `WWW-Authenticate` Bearer challenge parsing
+//! * OAuth error envelope parsing and [`OAuthError`]
 //!
-//! Per the MCP 2025-11-25 spec, the client extracts the authorization
-//! server URL(s) from the protected resource metadata, then fetches
-//! the authorization server metadata using the well-known URL rules
-//! in §4.3.1 of `doc/distill/mcp.md`.
 //! Unit tests live in the sibling `types_tests.rs` sidecar.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+use crate::strings::ERR_OAUTH_NOT_SIGNED_IN;
+
+/// Placeholder used when redacting OAuth secrets in [`fmt::Debug`] output (`[NFR-009]`).
+const REDACTED: &str = "[REDACTED]";
 
 // ---------------------------------------------------------------------------
 // Protected Resource Metadata (RFC 9728)
@@ -134,7 +136,7 @@ pub struct AuthorizationServerMetadata {
 // ---------------------------------------------------------------------------
 
 /// RFC 7591 §3.1 Dynamic Client Registration request. Only the
-/// fields the MCP client needs are modeled; unknown server-side
+/// fields the client needs are modeled; unknown server-side
 /// fields are tolerated via `serde(default)` on the response.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ClientRegistrationRequest {
@@ -173,11 +175,12 @@ pub struct ClientRegistrationRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
 
-    /// Software identifier / version. The client populates these with
-    /// the values it sends in the `initialize` `clientInfo`.
+    /// Software identifier. The client populates this with
+    /// the value it sends in `clientInfo`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub software_id: Option<String>,
 
+    /// Software version string reported during Dynamic Client Registration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub software_version: Option<String>,
 }
@@ -185,7 +188,7 @@ pub struct ClientRegistrationRequest {
 /// RFC 7591 §3.2 Dynamic Client Registration response. Only the
 /// fields we use are required; everything else is optional so the
 /// server can return additional metadata.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ClientRegistrationResponse {
     /// Assigned client identifier.
     pub client_id: String,
@@ -222,6 +225,30 @@ pub struct ClientRegistrationResponse {
     pub client_id_issued_at: Option<i64>,
 }
 
+impl fmt::Debug for ClientRegistrationResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientRegistrationResponse")
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| REDACTED),
+            )
+            .field("client_secret_expires_at", &self.client_secret_expires_at)
+            .field("redirect_uris", &self.redirect_uris)
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
+            .field(
+                "registration_access_token",
+                &self.registration_access_token.as_ref().map(|_| REDACTED),
+            )
+            .field("registration_client_uri", &self.registration_client_uri)
+            .field("client_id_issued_at", &self.client_id_issued_at)
+            .finish()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Token response
 // ---------------------------------------------------------------------------
@@ -229,7 +256,7 @@ pub struct ClientRegistrationResponse {
 /// RFC 6749 §5.1 successful token response. RFC 6749 §5.1 also
 /// defines an `error` envelope; we surface that via
 /// [`OAuthError::OAuth`].
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct TokenResponse {
     /// The access token issued by the authorization server.
     pub access_token: String,
@@ -249,6 +276,21 @@ pub struct TokenResponse {
     /// RFC 6749; some servers return a JSON array — we accept both).
     #[serde(default, deserialize_with = "deserialize_scope")]
     pub scope: Vec<String>,
+}
+
+impl fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &REDACTED)
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| REDACTED),
+            )
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 impl TokenResponse {
@@ -506,7 +548,7 @@ impl OAuthErrorBody {
 
 /// Top-level OAuth error. Implements `Display` and `std::error::Error`
 /// for ergonomic use across the rest of the codebase. Categorized so
-/// callers (e.g. the session) can branch on the failure mode.
+/// callers (e.g. MCP sessions or LLM clients) can branch on the failure mode.
 #[derive(Debug, Clone)]
 pub enum OAuthError {
     /// A network-level failure (DNS, TCP, TLS, etc).
@@ -553,6 +595,8 @@ pub enum OAuthError {
     /// Refreshing the access token failed (e.g. refresh token
     /// revoked, server returned `invalid_grant`).
     RefreshFailed(String),
+    /// The user has not signed in to this OAuth provider yet (no stored token).
+    NotSignedIn,
     /// Generic catch-all for unexpected internal failures.
     Internal(String),
 }
@@ -591,6 +635,7 @@ impl fmt::Display for OAuthError {
                 "server does not advertise PKCE S256 in code_challenge_methods_supported"
             ),
             OAuthError::RefreshFailed(s) => write!(f, "OAuth refresh failed: {s}"),
+            OAuthError::NotSignedIn => f.write_str(ERR_OAUTH_NOT_SIGNED_IN),
             OAuthError::Internal(s) => write!(f, "OAuth internal error: {s}"),
         }
     }

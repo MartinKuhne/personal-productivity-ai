@@ -83,8 +83,11 @@ pub struct SpanModel {
     pub color: Color,
     /// Resolved font handle (monospace for code runs, italic where asked).
     pub font: Font,
-    /// Background highlight colour, present only for inline code.
+    /// Background highlight colour, present for inline code and search matches.
     pub highlight: Option<Color>,
+    /// Whether [`Self::highlight`] is a search-match highlight (rendered with
+    /// zero horizontal padding so substring highlights never distort word spacing).
+    pub search_highlight: bool,
     /// Whether the run is underlined (links).
     pub underline: bool,
     /// Whether the run is struck through.
@@ -103,6 +106,7 @@ impl SpanModel {
             color: palette.text,
             font: Font::DEFAULT,
             highlight: None,
+            search_highlight: false,
             underline: false,
             strikethrough: false,
             link: None,
@@ -149,6 +153,7 @@ pub fn span_for_text(text: &str, style: &TextStyle, size: f32, palette: Palette)
         color,
         font: font_for_style(style),
         highlight: style.code.then_some(palette.border),
+        search_highlight: false,
         underline: false,
         strikethrough: style.strikethrough,
         link: None,
@@ -166,6 +171,7 @@ pub fn span_for_link(url: &str, label: &str, size: f32, palette: Palette) -> Spa
         color: palette.accent_text,
         font: Font::DEFAULT,
         highlight: None,
+        search_highlight: false,
         underline: true,
         strikethrough: false,
         link: Some(url.to_owned()),
@@ -198,6 +204,50 @@ pub fn spans_from_inline(elems: &[InlineElem], size: f32, palette: Palette) -> V
         .collect()
 }
 
+/// Splits each [`SpanModel`] at case-insensitive occurrences of `query_lower`
+/// and applies search-match highlighting to the matched slices.
+///
+/// Active-match blocks paint `palette.warning` behind `Color::BLACK` so the
+/// current target stands out; other matching blocks paint `palette.accent`
+/// behind `palette.text_strong` (`UIF-TOK-006` 4.80:1 contrast).
+#[must_use]
+pub fn highlight_spans(
+    spans: Vec<SpanModel>,
+    query_lower: &str,
+    is_active: bool,
+    palette: Palette,
+) -> Vec<SpanModel> {
+    if query_lower.is_empty() {
+        return spans;
+    }
+
+    let (bg, fg) = if is_active {
+        (palette.warning, Color::BLACK)
+    } else {
+        (palette.accent, palette.text_strong)
+    };
+
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        let segments = crate::ui::find_dialog::split_highlight_segments(&span.text, query_lower);
+        if segments.len() == 1 && !segments[0].1 {
+            out.push(span);
+            continue;
+        }
+        for (seg_text, matched) in segments {
+            let mut next = span.clone();
+            next.text = seg_text.to_owned();
+            if matched {
+                next.highlight = Some(bg);
+                next.search_highlight = true;
+                next.color = fg;
+            }
+            out.push(next);
+        }
+    }
+    out
+}
+
 /// Builds the iced [`Span`] for one model.
 #[must_use]
 pub fn to_iced_span(model: &SpanModel) -> Span<'static, String> {
@@ -208,9 +258,10 @@ pub fn to_iced_span(model: &SpanModel) -> Span<'static, String> {
         .underline(model.underline)
         .strikethrough(model.strikethrough);
     if let Some(background) = model.highlight {
-        span = span
-            .background(Background::Color(background))
-            .padding(CODE_HIGHLIGHT_PADDING);
+        span = span.background(Background::Color(background));
+        if !model.search_highlight {
+            span = span.padding(CODE_HIGHLIGHT_PADDING);
+        }
     }
     if let Some(link) = model.link.clone() {
         span = span.link(link);

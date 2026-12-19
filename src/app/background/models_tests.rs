@@ -30,8 +30,8 @@ fn test_image_job_should_process_md_older_than_image() {
     let md = dir.path().join("photo.md");
     std::fs::write(&img, "image data").unwrap();
     std::fs::write(&md, "desc").unwrap();
-    let past = filetime::FileTime::from_unix_time(1000, 0);
-    filetime::set_file_mtime(&md, past).unwrap();
+    let past = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+    std::fs::set_times(&md, std::fs::FileTimes::new().set_modified(past)).unwrap();
     let job = ImageJob::new(img);
     assert!(job.should_process());
 }
@@ -44,8 +44,8 @@ fn test_image_job_should_not_process_md_newer() {
     let md = dir.path().join("photo.md");
     std::fs::write(&img, "image data").unwrap();
     std::fs::write(&md, "desc").unwrap();
-    let now = filetime::FileTime::now();
-    filetime::set_file_mtime(&md, now).unwrap();
+    let now = std::time::SystemTime::now();
+    std::fs::set_times(&md, std::fs::FileTimes::new().set_modified(now)).unwrap();
     let job = ImageJob::new(img);
     assert!(!job.should_process());
 }

@@ -75,6 +75,7 @@ use crate::config::AppConfig;
 use crate::error_codes::menu as menu_codes;
 use crate::markdown::document::DocumentContent;
 use crate::ui::tree_search::find_search_results_scoped;
+use crate::ui_iced::agent::prompt_input::submit_commands;
 use crate::ui_iced::agent::transcript::AGENT_TRANSCRIPT_SCROLLABLE_ID;
 use crate::ui_iced::agent_debug::DEBUG_SCROLLABLE_ID;
 use crate::ui_iced::app::{AppState, ContextMenu, OverlayState, TooltipId, guard_editor_leave};
@@ -93,7 +94,6 @@ use crate::ui_iced::message::{
     SearchMessage, TabMessage, ThemeMessage, ToolsDialogMessage, TreeMessage, WindowMessage,
 };
 use crate::ui_iced::options_dialog::OptionsOutcome;
-use crate::ui_iced::panels::bottom::submit_commands;
 use crate::ui_iced::panels::left::ROW_TEXT_SIZE;
 use crate::ui_iced::persisted;
 use crate::ui_iced::persisted::UiStateGeometryStorage;
@@ -363,7 +363,10 @@ fn reduce_overlay(state: &mut AppState, message: OverlayMessage) {
             }
 
             // Then proceed with normal z-band escape handling
-            state.overlay.close_topmost();
+            if state.overlay.close_topmost() == Some(crate::ui_iced::app::CLOSED_LAYER_FIND_DIALOG)
+            {
+                publish_and_drain(state, UserCommand::CloseFindDialog);
+            }
         }
         OverlayMessage::ModifiersChanged { shift } => {
             if shift {
@@ -422,6 +425,9 @@ fn finish_frame(state: &mut AppState) -> Vec<Task<Message>> {
 
     state.rebuild_view_models();
     tasks.extend(follow_scroll_tasks(state));
+    if let Some(scroll_task) = consume_search_scroll_task(state) {
+        tasks.push(scroll_task);
+    }
     sync_persisted_panel_widths(state);
 
     tasks
@@ -638,6 +644,25 @@ fn snap_to_end(id: &'static str) -> Task<Message> {
     operation::snap_to_end(id)
 }
 
+/// Consumes a pending [`crate::ui::SearchJump`] once the document markdown is
+/// loaded and converts it into a [`operation::snap_to`] task aimed at the
+/// document viewer scrollable.
+fn consume_search_scroll_task(state: &mut AppState) -> Option<Task<Message>> {
+    if state.app.orchestrator.tabs.current_markdown.is_empty() {
+        return None;
+    }
+    let jump = state.app.orchestrator.tabs.scroll_to_search.take()?;
+    let ratio = crate::ui::find_dialog::match_scroll_ratio(
+        &state.app.orchestrator.tabs.current_markdown,
+        &jump.query,
+        jump.match_index,
+    )?;
+    Some(operation::snap_to(
+        crate::ui_iced::panels::center::DOCUMENT_VIEWER_SCROLLABLE_ID,
+        operation::RelativeOffset { x: 0.0, y: ratio },
+    ))
+}
+
 /// Keep the persisted snapshot's panel widths in step with the live
 /// [`crate::ui::PanelLayout`] so the next close-time save writes current
 /// values.
@@ -764,6 +789,24 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
             let config = state.app.config().clone();
             state.overlay.options.open(&config);
             Vec::new()
+        }
+        command @ (UserCommand::OpenFindDialog
+        | UserCommand::CloseFindDialog
+        | UserCommand::SetFindQuery(_)
+        | UserCommand::FindNext
+        | UserCommand::FindPrevious) => {
+            publish_and_drain(state, command);
+            state.overlay.find_open = state.app.orchestrator.dialogs.find_dialog_open;
+            let mut tasks = Vec::new();
+            if state.app.orchestrator.dialogs.find_focus_requested {
+                state.app.orchestrator.dialogs.find_focus_requested = false;
+                tasks.push(iced::advanced::widget::operate(
+                    iced::advanced::widget::operation::focusable::focus::<Message>(
+                        iced::widget::Id::from(crate::ui_iced::find_dialog::FIND_DIALOG_INPUT_ID),
+                    ),
+                ));
+            }
+            tasks
         }
         UserCommand::CancelBatch => {
             publish_and_drain(state, UserCommand::CancelBatch);
@@ -943,13 +986,21 @@ fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> 
         }
         WindowMessage::Resized { size, .. } => {
             // Keep the logical viewport current, ignoring 0×0 / non-finite
-            // minimize events that would collapse pane-resize math.
+            // minimize events that would collapse pane-resize math. Replay any
+            // remembered side-panel widths so the center pane absorbs window
+            // width changes instead of stretching the side panes by ratio.
             if size.width.is_finite()
                 && size.height.is_finite()
                 && size.width > 0.0
                 && size.height > 0.0
             {
                 state.viewport = size;
+                crate::ui_iced::layout::apply_pane_widths(
+                    &mut state.panes,
+                    &state.band,
+                    &state.app.layout,
+                    size.width,
+                );
             }
             Task::none()
         }
@@ -1814,6 +1865,20 @@ fn dispatch_activation(
         return route_command(state, command);
     }
     if let Some(activation) = outcome.activation() {
+        let activated_key = snapshot
+            .as_ref()
+            .and_then(|menu| menu.rows().get(activation.row))
+            .map(|row| row.key());
+        // Intentional inert status/placeholder rows (`KEY_CHATGPT_SIGNING_IN`,
+        // `KEY_NO_MODELS`) stay open with no command by design; do not emit a
+        // false-positive MENU-4004 error when clicked.
+        if matches!(
+            activated_key,
+            Some(crate::ui_iced::hamburger::KEY_CHATGPT_SIGNING_IN)
+                | Some(crate::ui_iced::hamburger::KEY_NO_MODELS)
+        ) {
+            return Vec::new();
+        }
         tracing::error!(
             error_code = menu_codes::ACTIVATION_UNRESOLVED,
             menu = %snapshot
@@ -2654,26 +2719,18 @@ fn apply_background_event(state: &mut AppState, event: &BackgroundEvent) {
                 .app
                 .orchestrator
                 .handle_process_event(process_event.clone());
-            // Defect #14: a document load is the first moment the heading set
-            // exists, so it is the moment a content-sized right pane can be
-            // solved. Fitting here (rather than at startup) also means each
-            // document gets the width *its own* headings need.
-            //
-            // The fit is gated on the load having actually landed:
-            // `handle_process_event` drops a `FileLoaded` for a file the user
-            // has already moved on from, and re-fitting from an unchanged
-            // heading set would resize the pane behind the document on screen.
-            if let ProcessEvent::FileLoaded { path, .. } = process_event
-                && state.app.orchestrator.tabs.loaded_path.as_deref() == Some(path.as_path())
-            {
-                auto_fit_toc(state);
-            }
         }
         BackgroundEvent::McpAuth(auth_event) => {
             state
                 .app
                 .orchestrator
                 .handle_mcp_auth_event(auth_event.clone());
+        }
+        BackgroundEvent::LlmAuth(auth_event) => {
+            state
+                .app
+                .orchestrator
+                .handle_llm_auth_event(auth_event.clone());
         }
     }
 }
@@ -2685,7 +2742,10 @@ fn apply_background_event(state: &mut AppState, event: &BackgroundEvent) {
 /// bridge owns the inbound path), so the projection the drain would have
 /// performed has to be applied from the payload the bridge delivered.
 fn apply_config_arrival(state: &mut AppState, config: &AppConfig) {
-    let agent_config = config.to_agent_config();
+    let agent_config = match state.app.orchestrator.config_storage.config_dir() {
+        Some(dir) => config.to_agent_config_with_path(dir.join("config.yaml")),
+        None => config.to_agent_config(),
+    };
     state.app.agent_mut().set_agent_config(agent_config);
     state.app.orchestrator.content_libraries = config.content_libraries.clone();
     state.app.orchestrator.selection.tree_dirty = true;
@@ -2716,6 +2776,7 @@ fn apply_config_arrival(state: &mut AppState, config: &AppConfig) {
         .map(|lib| lib.name.clone())
         .collect();
     state.app.orchestrator.config = config.clone();
+    state.app.orchestrator.refresh_llm_auth_status();
     tracing::info!(
         name = "config.arrived",
         "FastMdApp populated from ConfigArrived event"

@@ -523,7 +523,7 @@ fn test_calendar_tools_reject_missing_params_and_cursor() {
                 timeout makes this test take ~37s, dominating the suite. Re-enable on demand \
                 with `cargo nextest run --run-ignored all -- tools::caldav::tests::test_caldav_tools_unreachable_client`."]
 fn test_caldav_tools_unreachable_client() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut config = AgentConfig::default();
     config.caldav_clients.insert(
         "test_client".to_string(),
@@ -596,7 +596,7 @@ fn dav_config_for(server_uri: String) -> AgentConfig {
 
 #[test]
 fn test_caldav_tools_mock_server() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_stubs(&mock);
     let config = dav_config_for(mock.uri());
@@ -687,7 +687,7 @@ fn test_caldav_tools_mock_server() {
 /// socket carries the PROPFIND + REPORT pair for each call.
 #[test]
 fn test_caldav_tools_mock_server_keep_alive() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_stubs(&mock);
     let config = dav_config_for(mock.uri());
@@ -718,7 +718,7 @@ fn test_caldav_tools_mock_server_keep_alive() {
 
 #[test]
 fn test_caldav_tools_targeted_client_routing() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock_personal = WiremockGuard::start();
     let mock_work = WiremockGuard::start();
     register_caldav_stubs(&mock_personal);
@@ -787,7 +787,7 @@ fn test_caldav_tools_targeted_client_routing() {
 
 #[test]
 fn test_caldav_tools_multi_server_404_suppression() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock_found = WiremockGuard::start();
     let mock_missing = WiremockGuard::start();
 
@@ -882,7 +882,7 @@ fn test_caldav_tools_multi_server_404_suppression() {
 fn test_caldav_tools_mock_server_single_client_reuse() {
     use crate::tools::blocking::block_on;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_stubs(&mock);
 
@@ -933,7 +933,7 @@ fn dav_client_config(uri: String) -> crate::config::CalDavClient {
 /// one runs; under `cargo nextest` each test runs in its own
 /// process so the init must be repeated.
 fn install_rustls_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 #[test]
@@ -947,7 +947,7 @@ fn dav_client_new_and_name() {
 
 #[test]
 fn dav_client_search_calendar_returns_typed_results() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_stubs(&mock);
     let cfg = dav_client_config(mock.uri());
@@ -969,7 +969,7 @@ fn dav_client_search_calendar_returns_typed_results() {
 
 #[test]
 fn dav_client_get_calendar_returns_typed_results() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_stubs(&mock);
     let cfg = dav_client_config(mock.uri());
@@ -987,7 +987,7 @@ fn dav_client_get_calendar_returns_typed_results() {
 
 #[test]
 fn dav_client_get_calendar_item_404_includes_status() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_stubs(&mock);
     let cfg = dav_client_config(mock.uri());
@@ -1008,7 +1008,7 @@ fn dav_client_get_calendar_item_404_includes_status() {
 
 #[test]
 fn dav_client_add_calendar_item_returns_created_path() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_stubs(&mock);
     let cfg = dav_client_config(mock.uri());
@@ -1026,7 +1026,7 @@ fn dav_client_add_calendar_item_returns_created_path() {
 
 #[test]
 fn dav_client_delete_calendar_item_500_carries_error_text() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_stubs(&mock);
     let cfg = dav_client_config(mock.uri());
@@ -1229,7 +1229,7 @@ fn register_caldav_put_failure(mock: &WiremockGuard) {
 
 #[test]
 fn dav_client_add_calendar_item_put_failure() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_caldav_put_failure(&mock);
     let cfg = dav_client_config(mock.uri());
@@ -1246,7 +1246,7 @@ fn dav_client_add_calendar_item_put_failure() {
 
 #[test]
 fn dav_client_update_calendar_item_put_failure() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     // Successful GET + failing PUT.
     mock.register(
@@ -1322,7 +1322,7 @@ fn client_config(uri: String) -> crate::config::CalDavClient {
 
 #[test]
 fn dav_client_add_contact_put_failure() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     register_carddav_put_failure(&mock);
     let cfg = client_config(mock.uri());
@@ -1339,7 +1339,7 @@ fn dav_client_add_contact_put_failure() {
 
 #[test]
 fn dav_client_update_contact_put_failure() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mock = WiremockGuard::start();
     // Addressbook PROPFIND + successful GET + failing PUT.
     mock.register(

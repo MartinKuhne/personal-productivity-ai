@@ -416,3 +416,121 @@ fn test_a_short_viewport_still_yields_a_non_negative_origin() {
          must report having constrained the vertical axis: {placement:?}"
     );
 }
+
+#[test]
+fn test_chat_models_submenu_omits_chatgpt_auth_row_by_default() {
+    let menu = tree();
+    let chat = menu
+        .rows()
+        .iter()
+        .find(|row| row.key() == KEY_CHAT_MODELS)
+        .and_then(|row| row.child())
+        .expect("chat models submenu");
+
+    for key in [
+        KEY_CHATGPT_SIGN_IN,
+        KEY_CHATGPT_SIGNING_IN,
+        KEY_CHATGPT_SIGN_OUT,
+    ] {
+        assert!(
+            chat.rows().iter().all(|row| row.key() != key),
+            "default view model without ChatGPT OAuth must not include {key:?}"
+        );
+    }
+}
+
+#[test]
+fn test_chat_models_submenu_shows_chatgpt_auth_rows_and_emits_commands() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+    use crate::bus::events::user_command::UserCommand;
+    use hoarfrost::surface::menu::model::ActivationEffect;
+
+    let base_vm = test_app_state().models.top;
+
+    // 1. Configured & signed out -> Sign in with ChatGPT...
+    let mut sign_in_vm = base_vm.clone();
+    sign_in_vm.chatgpt_oauth_configured = true;
+    let sign_in_menu = hamburger_menu(&sign_in_vm);
+    let keys = all_keys(&sign_in_menu);
+    let mut sorted = keys.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), keys.len(), "row keys must remain unique");
+    let chat = sign_in_menu
+        .rows()
+        .iter()
+        .find(|row| row.key() == KEY_CHAT_MODELS)
+        .and_then(|row| row.child())
+        .expect("chat models submenu");
+    let last = chat.rows().last().expect("sign-in row");
+    assert_eq!(last.key(), KEY_CHATGPT_SIGN_IN);
+    assert_eq!(last.label(), strings::MENU_SIGN_IN_CHATGPT);
+    assert!(last.closes_menu_on_activate());
+    assert_eq!(
+        command_for_activation(KEY_CHATGPT_SIGN_IN, &ActivationEffect::Command),
+        Some(UserCommand::StartLlmOAuth(
+            OPENAI_CHATGPT_PROVIDER_KEY.to_string()
+        ))
+    );
+
+    // 2. Signing in -> Signing in with ChatGPT... (inert, stays open)
+    let mut signing_in_vm = sign_in_vm.clone();
+    signing_in_vm.chatgpt_signing_in = true;
+    let signing_in_menu = hamburger_menu(&signing_in_vm);
+    let chat = signing_in_menu
+        .rows()
+        .iter()
+        .find(|row| row.key() == KEY_CHAT_MODELS)
+        .and_then(|row| row.child())
+        .expect("chat models submenu");
+    let last = chat.rows().last().expect("signing-in row");
+    assert_eq!(last.key(), KEY_CHATGPT_SIGNING_IN);
+    assert_eq!(last.label(), strings::MENU_SIGNING_IN_CHATGPT);
+    assert!(!last.closes_menu_on_activate());
+    assert_eq!(
+        command_for_activation(KEY_CHATGPT_SIGNING_IN, &ActivationEffect::Command),
+        None
+    );
+
+    // 3. Signed in -> Sign out of ChatGPT
+    let mut sign_out_vm = sign_in_vm;
+    sign_out_vm.chatgpt_signed_in = true;
+    let sign_out_menu = hamburger_menu(&sign_out_vm);
+    let chat = sign_out_menu
+        .rows()
+        .iter()
+        .find(|row| row.key() == KEY_CHAT_MODELS)
+        .and_then(|row| row.child())
+        .expect("chat models submenu");
+    let last = chat.rows().last().expect("sign-out row");
+    assert_eq!(last.key(), KEY_CHATGPT_SIGN_OUT);
+    assert_eq!(last.label(), strings::MENU_SIGN_OUT_CHATGPT);
+    assert!(last.closes_menu_on_activate());
+    assert_eq!(
+        command_for_activation(KEY_CHATGPT_SIGN_OUT, &ActivationEffect::Command),
+        Some(UserCommand::SignOutLlmOAuth(
+            OPENAI_CHATGPT_PROVIDER_KEY.to_string()
+        ))
+    );
+}
+
+#[test]
+fn signed_in_without_configured_chatgpt_model_still_shows_sign_out_action() {
+    let mut vm = test_app_state().models.top;
+    vm.chatgpt_oauth_configured = false;
+    vm.chatgpt_signed_in = true;
+
+    let menu = hamburger_menu(&vm);
+    let chat = menu
+        .rows()
+        .iter()
+        .find(|row| row.key() == KEY_CHAT_MODELS)
+        .and_then(|row| row.child())
+        .expect("chat models submenu");
+    let last = chat
+        .rows()
+        .last()
+        .expect("sign-out row must remain visible");
+    assert_eq!(last.key(), KEY_CHATGPT_SIGN_OUT);
+    assert_eq!(last.label(), strings::MENU_SIGN_OUT_CHATGPT);
+}

@@ -12,7 +12,7 @@ use crate::bus::events::config::ConfigArrived;
 use crate::bus::events::directory::{DirectoryChanged, DirectoryChangedKind};
 use crate::bus::events::file::{FileChanged, FileChangedKind};
 use crate::bus::events::typed::{
-    BackgroundEvent, BackgroundEventSender, FsEvent, McpAuthEvent, ProcessEvent,
+    BackgroundEvent, BackgroundEventSender, FsEvent, LlmAuthEvent, McpAuthEvent, ProcessEvent,
 };
 use crate::bus::events::user_command::UserCommand;
 use crate::markdown::Document;
@@ -358,7 +358,10 @@ impl AppOrchestrator {
         // hand it to the agent. The agent's run loop reads only the
         // projected fields; the tool context (built per session)
         // carries the full `AppConfig` separately.
-        let agent_cfg = config.to_agent_config();
+        let agent_cfg = match self.config_storage.config_dir() {
+            Some(dir) => config.to_agent_config_with_path(dir.join("config.yaml")),
+            None => config.to_agent_config(),
+        };
         self.agent.set_agent_config(agent_cfg);
 
         self.content_libraries = config.content_libraries.clone();
@@ -380,6 +383,7 @@ impl AppOrchestrator {
             .map(|lib| lib.name.clone())
             .collect();
         self.config = config;
+        self.refresh_llm_auth_status();
         tracing::info!(
             name = "config.arrived",
             "FastMdApp populated from ConfigArrived event"
@@ -402,6 +406,9 @@ impl AppOrchestrator {
                 }
                 BackgroundEvent::McpAuth(mcp_ev) => {
                     self.handle_mcp_auth_event(mcp_ev);
+                }
+                BackgroundEvent::LlmAuth(llm_ev) => {
+                    self.handle_llm_auth_event(llm_ev);
                 }
             }
         }
@@ -432,6 +439,7 @@ impl AppOrchestrator {
         // needs `&self`, which the `agent_event_reader` borrow forbids until the
         // drain has finished ([FR-007]).
         let mut side_effects: Vec<ToolSideEffect> = Vec::new();
+        let mut should_refresh_llm_auth = false;
         loop {
             match reader.try_recv_exposing_lag() {
                 Ok(event) => {
@@ -464,6 +472,7 @@ impl AppOrchestrator {
                             self.agent.set_running(false);
                             self.agent.set_status(format!("Error: {}", error));
                             self.agent.clear_queued_prompts();
+                            should_refresh_llm_auth = true;
                         }
                         SeamAgentEvent::TokenUsage { usage, .. } => {
                             self.agent.apply_token_usage(usage.clone());
@@ -504,6 +513,9 @@ impl AppOrchestrator {
                     continue;
                 }
             }
+        }
+        if should_refresh_llm_auth {
+            self.refresh_llm_auth_status();
         }
         for effect in &side_effects {
             self.publish_tool_side_effect(effect);
@@ -972,6 +984,155 @@ impl AppOrchestrator {
         }
     }
 
+    /// Resolve the directory used for LLM OAuth token persistence from the
+    /// injected [`ConfigStorageHandler`](crate::config::ConfigStorageHandler)
+    /// first, falling back to the active agent config's `config_path` parent.
+    ///
+    /// Returns `None` when no non-empty directory is configured, and under any
+    /// test runner (`#[cfg(test)]`, `NEXTEST`, or `FASTMD_IS_TESTING`) refuses
+    /// platform-default user config folders (`%APPDATA%\fastmd`, `%USERPROFILE%`,
+    /// `$HOME`) so tests never read or mutate live user credentials ([RUST-006],
+    /// [RUST-024]).
+    pub(crate) fn llm_oauth_token_store_dir(&self) -> Option<PathBuf> {
+        let candidate = self
+            .config_storage
+            .config_dir()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let cfg = self.agent.agent_config();
+                cfg.config_path()
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })?;
+        if is_running_under_test_runner() && is_platform_default_config_dir(&candidate) {
+            return None;
+        }
+        Some(candidate)
+    }
+
+    /// Build [`ChatGptOAuthConfig`](crate::agent::lib::llm_oauth::ChatGptOAuthConfig)
+    /// incorporating any `oauth_client_id` configured on a `chatgpt_oauth`
+    /// model in `self.config.models`.
+    pub(crate) fn chatgpt_oauth_config(&self) -> crate::agent::lib::llm_oauth::ChatGptOAuthConfig {
+        let mut oauth_cfg = crate::agent::lib::llm_oauth::ChatGptOAuthConfig::default();
+        let selected_client_id = self
+            .config
+            .selected_chat_model
+            .as_deref()
+            .and_then(|key| self.config.models.get(key))
+            .filter(|cfg| cfg.backend == crate::config::LlmBackendKind::ChatGptOAuth)
+            .and_then(|cfg| cfg.oauth_client_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+
+        let resolved_client_id = selected_client_id.or_else(|| {
+            let mut keys: Vec<&String> = self.config.models.keys().collect();
+            keys.sort();
+            keys.into_iter().find_map(|key| {
+                let cfg = self.config.models.get(key)?;
+                if cfg.backend == crate::config::LlmBackendKind::ChatGptOAuth {
+                    cfg.oauth_client_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                } else {
+                    None
+                }
+            })
+        });
+
+        if let Some(client_id) = resolved_client_id {
+            oauth_cfg.client_id = client_id.to_owned();
+        }
+        oauth_cfg
+    }
+
+    /// Record a background log entry in the LLM Tools category for LLM OAuth
+    /// lifecycle notifications.
+    pub(crate) fn record_llm_auth_log(&self, message: String) {
+        if let Ok(mut manager) = self.background_manager.lock() {
+            manager.push_log(BackgroundLogEntry::new(LogCategory::LlmTools, message));
+        }
+    }
+
+    /// Apply an `LlmAuthEvent` emitted by the background OAuth sign-in
+    /// thread: clear in-progress state, update signed-in status, log structured
+    /// telemetry ([NFR-001], [NFR-004]), and record a background log entry.
+    pub fn handle_llm_auth_event(&mut self, ev: LlmAuthEvent) {
+        match ev {
+            LlmAuthEvent::Completed { provider, error } => {
+                self.dialogs.set_llm_oauth_idle(&provider);
+                match error {
+                    None => {
+                        self.dialogs.set_llm_signed_in(&provider, true);
+                        tracing::info!(
+                            provider = %provider,
+                            "LLM OAuth flow completed; marked provider signed in"
+                        );
+                        self.record_llm_auth_log(
+                            crate::ui::strings::LLM_OAUTH_SIGN_IN_COMPLETED.to_string(),
+                        );
+                    }
+                    Some(msg) => {
+                        self.dialogs.set_llm_signed_in(&provider, false);
+                        tracing::warn!(
+                            provider = %provider,
+                            error = %msg,
+                            "LLM OAuth flow completed with failure"
+                        );
+                        self.record_llm_auth_log(
+                            crate::ui::strings::format_llm_oauth_sign_in_failed(&msg),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Refresh cached LLM OAuth signed-in status from the persisted token store
+    /// when a valid, existing config directory is available.
+    ///
+    /// Does nothing when no usable config directory exists (for example in test
+    /// fixtures using in-memory or noop storage per [RUST-006]).
+    pub fn refresh_llm_auth_status(&mut self) {
+        use crate::agent::lib::llm_oauth::{
+            ChatGptOAuthClient, ERR_CODE_OAUTH_STORE_FAILED, LLM_TOKEN_STORE_FILE_NAME,
+            OPENAI_CHATGPT_PROVIDER_KEY,
+        };
+
+        let Some(dir) = self.llm_oauth_token_store_dir() else {
+            return;
+        };
+        if !dir.exists() {
+            self.dialogs
+                .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, false);
+            return;
+        }
+        if !dir.join(LLM_TOKEN_STORE_FILE_NAME).exists() {
+            self.dialogs
+                .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, false);
+            return;
+        }
+        match ChatGptOAuthClient::shared_in_dir(&dir, self.chatgpt_oauth_config()) {
+            Ok(client) => {
+                self.dialogs
+                    .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, client.is_signed_in());
+            }
+            Err(err) => {
+                tracing::error!(
+                    error_code = ERR_CODE_OAUTH_STORE_FAILED,
+                    provider = OPENAI_CHATGPT_PROVIDER_KEY,
+                    error = %err,
+                    "Failed to read LLM OAuth token store while refreshing auth status"
+                );
+                self.dialogs
+                    .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, false);
+            }
+        }
+    }
+
     #[tracing::instrument(skip_all, name = "orchestrator.handle_file_selection", level = "debug")]
     pub fn handle_file_selection(&mut self) {
         if let Some(selected_path) = self.selection.selected_file()
@@ -993,6 +1154,34 @@ impl AppOrchestrator {
             });
         }
     }
+}
+
+fn is_running_under_test_runner() -> bool {
+    cfg!(test) || std::env::var("NEXTEST").is_ok() || std::env::var("FASTMD_IS_TESTING").is_ok()
+}
+
+fn is_platform_default_config_dir(dir: &Path) -> bool {
+    if let Ok(app_data) = std::env::var("APPDATA")
+        && !app_data.is_empty()
+        && dir == Path::new(&app_data).join("fastmd")
+    {
+        return true;
+    }
+    if let Ok(user_profile) = std::env::var("USERPROFILE")
+        && !user_profile.is_empty()
+        && (dir == Path::new(&user_profile) || dir == Path::new(&user_profile).join(".fastmd"))
+    {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && (dir == Path::new(&home)
+            || dir == Path::new(&home).join(".fastmd")
+            || dir == Path::new(&home).join(".config").join("fastmd"))
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

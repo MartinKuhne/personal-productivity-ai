@@ -13,7 +13,7 @@ use crate::bus::events::agent::AgentEvent as SeamAgentEvent;
 use crate::bus::events::config::ConfigArrived;
 use crate::bus::events::directory::{DirectoryChanged, DirectoryChangedKind};
 use crate::bus::events::file::{FileChanged, FileChangedKind};
-use crate::bus::events::typed::{FsEvent, McpAuthEvent, ProcessEvent};
+use crate::bus::events::typed::{FsEvent, LlmAuthEvent, McpAuthEvent, ProcessEvent};
 use crate::config::{AppConfig, McpServerConfig, McpServerEntry};
 use crate::ui::agent::panel_state::AgentPanelState;
 use crate::ui::agent::transcript::AgentTranscript;
@@ -1880,6 +1880,234 @@ fn handle_mcp_auth_event_failure_records_authentication_error_on_group() {
 }
 
 // ---------------------------------------------------------------------------
+// handle_llm_auth_event & refresh_llm_auth_status
+// ---------------------------------------------------------------------------
+
+#[test]
+fn handle_llm_auth_event_success_clears_in_progress_marks_signed_in_and_logs() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let mut orch = harness();
+    orch.dialogs
+        .set_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY);
+
+    orch.handle_llm_auth_event(LlmAuthEvent::Completed {
+        provider: OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        error: None,
+    });
+
+    assert!(
+        !orch
+            .dialogs
+            .is_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY)
+    );
+    assert!(orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY));
+    let logs = orch.background_manager.lock().unwrap();
+    assert!(logs.get_logs().iter().any(|e| {
+        e.category == LogCategory::LlmTools
+            && e.message == crate::ui::strings::LLM_OAUTH_SIGN_IN_COMPLETED
+    }));
+}
+
+#[test]
+fn handle_llm_auth_event_failure_clears_in_progress_marks_signed_out_and_logs_error() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let mut orch = harness();
+    orch.dialogs
+        .set_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY);
+    orch.dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, true);
+
+    orch.handle_llm_auth_event(LlmAuthEvent::Completed {
+        provider: OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        error: Some("browser cancelled".to_string()),
+    });
+
+    assert!(
+        !orch
+            .dialogs
+            .is_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY)
+    );
+    assert!(!orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY));
+    let expected = crate::ui::strings::format_llm_oauth_sign_in_failed("browser cancelled");
+    let logs = orch.background_manager.lock().unwrap();
+    assert!(
+        logs.get_logs()
+            .iter()
+            .any(|e| e.category == LogCategory::LlmTools && e.message == expected)
+    );
+}
+
+#[test]
+fn drain_background_channel_dispatches_llm_auth_event() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let mut orch = harness();
+    orch.dialogs
+        .set_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY);
+    orch.tx
+        .send(
+            LlmAuthEvent::Completed {
+                provider: OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+                error: None,
+            }
+            .into(),
+        )
+        .expect("send LlmAuthEvent");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for drain_background_channel to handle LlmAuthEvent"
+        );
+        orch.drain_background_channel();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert!(
+        !orch
+            .dialogs
+            .is_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY)
+    );
+}
+
+#[test]
+fn refresh_llm_auth_status_reflects_temp_dir_token_store() {
+    use crate::agent::config::AgentConfigBuilder;
+    use crate::agent::lib::llm_oauth::{LLM_TOKEN_STORE_FILE_NAME, OPENAI_CHATGPT_PROVIDER_KEY};
+    use crate::agent::lib::oauth::{StoredToken, TokenStore};
+
+    let mut orch = harness();
+    // No config path configured: must not touch real user paths or panic.
+    orch.refresh_llm_auth_status();
+    assert!(!orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY));
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    orch.agent.set_agent_config(
+        AgentConfigBuilder::new()
+            .with_config_path(temp.path().join("config.yaml"))
+            .build(),
+    );
+    // Empty TempDir: token file does not exist -> signed out.
+    orch.refresh_llm_auth_status();
+    assert!(!orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY));
+
+    // Persist a token in TempDir -> refresh detects signed-in session.
+    let store = TokenStore::open_named(temp.path(), LLM_TOKEN_STORE_FILE_NAME).expect("open store");
+    store.put(
+        OPENAI_CHATGPT_PROVIDER_KEY,
+        StoredToken {
+            access_token: "tok".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: None,
+            refresh_token: None,
+            scope: Vec::new(),
+            client_id: None,
+            issuer: None,
+        },
+    );
+    store.flush().expect("flush token store");
+
+    orch.refresh_llm_auth_status();
+    assert!(orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY));
+}
+
+#[test]
+fn chatgpt_oauth_config_extracts_client_id_from_chatgpt_oauth_model() {
+    use crate::agent::lib::llm_oauth::DEFAULT_OPENAI_CLIENT_ID;
+    use crate::config::{LlmBackendKind, LlmConfig};
+
+    let mut orch = harness();
+    assert_eq!(
+        orch.chatgpt_oauth_config().client_id,
+        DEFAULT_OPENAI_CLIENT_ID
+    );
+
+    // An OpenAiCompatible model's oauth_client_id must be ignored.
+    orch.config.models.insert(
+        "compat".to_string(),
+        LlmConfig {
+            model: "gpt-4o".to_string(),
+            backend: LlmBackendKind::OpenAiCompatible,
+            oauth_client_id: Some("ignored-client".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        orch.chatgpt_oauth_config().client_id,
+        DEFAULT_OPENAI_CLIENT_ID
+    );
+
+    // A ChatGptOAuth model's oauth_client_id is picked up.
+    orch.config.models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            oauth_client_id: Some("custom-oauth-client".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(orch.chatgpt_oauth_config().client_id, "custom-oauth-client");
+}
+
+#[test]
+fn chatgpt_oauth_config_prefers_selected_chat_model_over_alphabetical_fallback() {
+    use crate::config::{LlmBackendKind, LlmConfig};
+
+    let mut orch = harness();
+    orch.config.models.insert(
+        "a_model".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            oauth_client_id: Some("client-a".to_string()),
+            ..Default::default()
+        },
+    );
+    orch.config.models.insert(
+        "z_model".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            oauth_client_id: Some("client-z".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(orch.chatgpt_oauth_config().client_id, "client-a");
+
+    orch.config.selected_chat_model = Some("z_model".to_string());
+    assert_eq!(orch.chatgpt_oauth_config().client_id, "client-z");
+}
+
+#[test]
+fn drain_agent_event_bus_failed_refreshes_llm_auth_status() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+    use crate::bus::events::agent::AgentEvent as SeamAgentEvent;
+    use crate::config::FileConfigStorage;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut orch = harness();
+    orch.config_storage =
+        std::sync::Arc::new(FileConfigStorage::new(temp.path().join("config.yaml")));
+    orch.dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, true);
+
+    orch.agent_event_bus.publish(SeamAgentEvent::Failed {
+        session_id: uuid::Uuid::new_v4(),
+        error: "Your ChatGPT session has expired.".to_string(),
+    });
+    orch.drain_agent_event_bus();
+
+    assert!(
+        !orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY),
+        "Failed agent turn must resync UI signed-in state from token store"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // close_tabs_for_removed_files
 // ---------------------------------------------------------------------------
 
@@ -2629,7 +2857,7 @@ fn file_loaded_err_clears_the_document_when_that_file_is_the_loaded_one() {
     orch.tabs.current_markdown = "# Gone\n\nBody".to_string();
     orch.tabs.toc = crate::markdown::build_toc(&orch.tabs.current_markdown);
     orch.tabs.scroll_to_header_id = Some("Gone".to_string());
-    orch.tabs.scroll_to_search = Some("needle".to_string());
+    orch.tabs.scroll_to_search = Some(crate::ui::SearchJump::from("needle"));
     orch.pending_file_load = Some(path.clone());
     assert!(
         !orch.tabs.toc.is_empty(),

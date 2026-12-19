@@ -300,6 +300,10 @@ fn server_with_receiver(
         callback_path: "/callback".to_owned(),
         receiver,
         timeout: Duration::from_millis(50),
+        _shutdown: Arc::new(LoopbackShutdown {
+            port: 1,
+            stop: Arc::new(AtomicBool::new(true)),
+        }),
     }
 }
 
@@ -454,10 +458,7 @@ fn read_reply(client: &mut TcpStream) -> Reply {
 /// server actually wrote — so the client-visible body is the whole page and
 /// nothing is written past the declared length (RFC 9110 §8.6).
 fn assert_html_reply(reply: &Reply, status: u16, reason: &str, message: &str) {
-    let document = format!(
-        "<!doctype html><html><head><title>{reason}</title></head>\
-         <body><h1>{reason}</h1><p>{message}</p></body></html>"
-    );
+    let document = html_document(reason, message);
     assert_eq!(
         reply.status_line,
         format!("HTTP/1.1 {status} {reason}"),
@@ -468,10 +469,12 @@ fn assert_html_reply(reply: &Reply, status: u16, reason: &str, message: &str) {
         reply.headers,
         vec![
             "Content-Type: text/html; charset=utf-8".to_owned(),
+            "Content-Security-Policy: default-src 'none'".to_owned(),
+            "X-Content-Type-Options: nosniff".to_owned(),
             format!("Content-Length: {}", document.len()),
             "Connection: close".to_owned(),
         ],
-        "the header block must declare the length of the document, got: {:?}",
+        "the header block must declare security headers and the length of the document, got: {:?}",
         reply.headers
     );
     assert_eq!(
@@ -728,9 +731,12 @@ fn handle_connection_relays_authorization_server_error_envelope() {
         "Authorization server returned error='server_error'; description='oops'",
     );
     assert_eq!(
-        reply.full_payload.matches("description='oops'").count(),
+        reply
+            .full_payload
+            .matches("description=&#x27;oops&#x27;")
+            .count(),
         1,
-        "the description is written exactly once in the document, got: {}",
+        "the HTML-escaped description is written exactly once in the document, got: {}",
         reply.full_payload
     );
     match result {
@@ -766,4 +772,65 @@ fn handle_connection_honours_a_custom_callback_path() {
     );
     assert_eq!(status, 200);
     assert_eq!(callback(result).code, "c");
+}
+
+#[test]
+fn handle_connection_html_escapes_untrusted_oauth_error_params() {
+    let (reply, result) = drive_reply(
+        "GET /cb?error=%3Cscript%3Ealert(1)%3C/script%3E&error_description=%22a%22%26%27b%27 HTTP/1.1\r\nHost: h\r\n\r\n",
+        "/cb",
+    );
+    assert!(matches!(result, Err(OAuthError::AuthorizationDenied(_))));
+    assert!(
+        !reply.body.contains("<script>"),
+        "raw <script> must never appear in loopback HTML: {}",
+        reply.body
+    );
+    assert!(reply.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(reply.body.contains("&quot;a&quot;&amp;&#x27;b&#x27;"));
+    assert!(
+        reply
+            .headers
+            .iter()
+            .any(|h| h == "Content-Security-Policy: default-src 'none'")
+    );
+    assert!(
+        reply
+            .headers
+            .iter()
+            .any(|h| h == "X-Content-Type-Options: nosniff")
+    );
+    assert_eq!(reply.declared_len, reply.body.len());
+}
+
+#[test]
+fn dropping_loopback_server_wakes_accept_loop_and_releases_port() {
+    let server = start(Some("/cb"), Some(Duration::from_secs(30))).expect("start loopback");
+    let port = server.port;
+    drop(server);
+
+    // The background accept thread should wake and drop the TcpListener promptly.
+    let mut rebound = false;
+    for _ in 0..20 {
+        if TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).is_ok() {
+            rebound = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        rebound,
+        "dropping LoopbackServer must promptly release bound port {port}"
+    );
+}
+
+#[test]
+fn sanitize_url_for_log_strips_credentials_query_and_fragment() {
+    assert_eq!(
+        sanitize_url_for_log(
+            "https://user:secret@auth.openai.com/api/accounts/authorize?state=csrf&code_challenge=pkce#frag"
+        ),
+        "https://auth.openai.com/api/accounts/authorize"
+    );
+    assert_eq!(sanitize_url_for_log("not a url"), "<invalid-url>");
 }

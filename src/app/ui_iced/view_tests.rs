@@ -211,7 +211,7 @@ fn test_view_builds_with_every_overlay_mounted() {
 }
 
 #[test]
-fn test_view_builds_while_the_agent_session_owns_the_center_pane() {
+fn test_view_builds_while_the_agent_session_has_results() {
     let mut state = fresh_state();
     state.app.orchestrator.agent_panel_state.show_results = true;
     state.rebuild_view_models();
@@ -226,14 +226,17 @@ fn test_live_view_mounts_and_routes_the_agent_prompt_controls() {
     use crate::ui_iced::update::update;
 
     let mut state = fresh_state();
-    state.app.orchestrator.agent_panel_state.show_results = true;
+    assert!(
+        !state.app.orchestrator.agent_panel_state.show_results,
+        "fresh state must start with show_results = false"
+    );
     state.rebuild_view_models();
 
     let prompt_id = iced::widget::Id::from(PROMPT_INPUT_ID);
     let mut ui = iced_test::simulator(view(&state));
     assert!(
         ui.find(strings::AGENT_SESSION_HEADER).is_ok(),
-        "the full live view must mount the agent session header"
+        "the full live view must mount the agent session header in the right pane even when show_results is false"
     );
     let prompt_bounds = ui
         .find(|candidate: Candidate<'_>| match candidate {
@@ -247,7 +250,7 @@ fn test_live_view_mounts_and_routes_the_agent_prompt_controls() {
         .expect("the full live view must expose the agent prompt field");
     assert!(
         prompt_bounds.width > 0.0 && prompt_bounds.height > 0.0,
-        "the prompt field must receive usable center-pane bounds, got {prompt_bounds:?}"
+        "the prompt field must receive usable right-pane bounds, got {prompt_bounds:?}"
     );
 
     ui.point_at(prompt_bounds.center());
@@ -274,7 +277,7 @@ fn test_live_view_mounts_and_routes_the_agent_prompt_controls() {
     let mut ui = iced_test::simulator(view(&state));
     assert!(
         ui.find(strings::AGENT_SEND_BUTTON).is_ok(),
-        "the mounted Send control must remain reachable in the live center pane"
+        "the mounted Send control must remain reachable in the live right pane"
     );
     let _ = ui.click(strings::AGENT_SEND_BUTTON);
     let send_messages: Vec<Message> = ui.into_messages().collect();
@@ -287,37 +290,125 @@ fn test_live_view_mounts_and_routes_the_agent_prompt_controls() {
 }
 
 #[test]
-fn test_live_view_gives_the_center_pane_to_the_agent_only_while_shown() {
+fn test_live_view_shows_open_tabs_and_agent_pane_simultaneously() {
     use crate::ui::strings;
 
     let mut state = fresh_state();
     let tab_path = PathBuf::from("/notes/agent-owned.md");
     state.app.tabs_mut().open_tab(tab_path);
-    state.app.orchestrator.agent_panel_state.show_results = true;
-    state.rebuild_view_models();
 
-    {
-        let mut agent_view = iced_test::simulator(view(&state));
+    for show_results in [false, true] {
+        state.app.orchestrator.agent_panel_state.show_results = show_results;
+        state.rebuild_view_models();
+
+        let mut ui = iced_test::simulator(view(&state));
         assert!(
-            agent_view.find(strings::AGENT_SESSION_HEADER).is_ok(),
-            "the visible agent session must own the live center pane"
+            ui.find("agent-owned.md").is_ok(),
+            "open document tab must remain visible in the center pane when show_results={show_results}"
         );
         assert!(
-            agent_view.find("agent-owned.md").is_err(),
-            "the document tab must not be layered into the center while the agent owns it"
+            ui.find(strings::AGENT_SESSION_HEADER).is_ok(),
+            "agent dialog header must remain visible in the right pane when show_results={show_results}"
         );
     }
+}
 
-    state.app.orchestrator.agent_panel_state.show_results = false;
+#[test]
+fn test_live_view_orders_left_center_right_panes_left_to_right() {
+    use crate::ui::strings;
+    use crate::ui_iced::agent::prompt_input::PROMPT_INPUT_ID;
+    use crate::ui_iced::agent::transcript::AGENT_TRANSCRIPT_SCROLLABLE_ID;
+    use crate::ui_iced::panels::center::TAB_STRIP_BAND_ID;
+
+    let mut state = fresh_state();
+    state.app.tabs_mut().open_tab(PathBuf::from("/notes/a.md"));
     state.rebuild_view_models();
-    let mut document_view = iced_test::simulator(view(&state));
+
+    let mut ui = laid_out(iced::Size::new(1200.0, 800.0), view(&state));
+
+    let left_bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content, bounds, ..
+            } if content == strings::WORKSPACE_HEADER => Some(bounds),
+            _ => None,
+        })
+        .expect("left pane must render workspace header");
+
+    let center_id = iced::widget::Id::from(TAB_STRIP_BAND_ID);
+    let center_bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Container {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == center_id => Some(bounds),
+            _ => None,
+        })
+        .expect("center pane must render tab strip band");
+
+    let prompt_id = iced::widget::Id::from(PROMPT_INPUT_ID);
+    let prompt_bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::TextInput {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == prompt_id => Some(bounds),
+            _ => None,
+        })
+        .expect("right pane must render prompt input");
+
+    let transcript_id = iced::widget::Id::from(AGENT_TRANSCRIPT_SCROLLABLE_ID);
+    let transcript_bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Scrollable {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == transcript_id => Some(bounds),
+            _ => None,
+        })
+        .expect("right pane must render agent transcript scrollable");
+
     assert!(
-        document_view.find(strings::AGENT_SESSION_HEADER).is_err(),
-        "hiding the agent session must remove the panel from the live center"
+        left_bounds.x < center_bounds.x,
+        "left pane ({left_bounds:?}) must sit to the left of center pane ({center_bounds:?})"
     );
     assert!(
-        document_view.find("agent-owned.md").is_ok(),
-        "the previously-open document tab must reclaim the center when the session is hidden"
+        center_bounds.x < prompt_bounds.x && center_bounds.x < transcript_bounds.x,
+        "center pane ({center_bounds:?}) must sit to the left of right pane ({prompt_bounds:?}, {transcript_bounds:?})"
+    );
+}
+
+#[test]
+fn test_live_view_does_not_mount_toc_or_bottom_band_controls() {
+    let mut state = fresh_state();
+    state.app.selection_mut().selected_file = Some(PathBuf::from("/notes/a.md"));
+    state.app.orchestrator.tabs.toc = vec![
+        ToCEntry::new("Getting Started", 1, "Getting Started"),
+        ToCEntry::new("Nitty Gritty", 2, "Nitty Gritty"),
+    ];
+    state.rebuild_view_models();
+
+    let mut ui = laid_out(iced::Size::new(1200.0, 800.0), view(&state));
+    assert!(
+        ui.find(iced::widget::Id::from(TOC_SCROLLABLE_ID)).is_err(),
+        "ToC scrollable must not be mounted in the live view"
+    );
+    assert!(
+        ui.find("Getting Started").is_err() && ui.find("Nitty Gritty").is_err(),
+        "ToC heading labels must not be mounted in the live view"
+    );
+    assert!(
+        ui.find(iced::widget::Id::from("bottom_command_input"))
+            .is_err(),
+        "bottom band command input must not exist in the live view"
+    );
+    assert!(
+        ui.find(iced::widget::Id::from("bottom_stop_button"))
+            .is_err(),
+        "bottom band stop button must not exist in the live view"
     );
 }
 
@@ -333,27 +424,121 @@ fn test_document_width_never_collapses_below_the_floor() {
 
 #[test]
 fn test_document_width_excludes_both_side_panels_when_the_toc_shows() {
+    use crate::ui_iced::layout::{PANE_SPACING_PIXELS, apply_pane_widths};
+    use crate::ui_iced::panels::center::VIEWER_PADDING;
+    use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
+
     let mut state = fresh_state();
     state.viewport = iced::Size::new(1000.0, 700.0);
     state.app.layout.set_width(Some(300.0));
     state.app.layout.set_right_width(Some(200.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 1000.0);
     state.app.orchestrator.tabs.toc = vec![crate::markdown::ToCEntry::new("Intro", 1, "Intro")];
     state.app.selection_mut().selected_file = Some(PathBuf::from("/notes/a.md"));
 
-    assert_eq!(document_width(&state), 500.0);
+    // 1000 - 300 - 200 - 2*gutter(4) = 496 center pane; minus 2*VIEWER_PADDING(16)
+    // and 2*TABLE_PERIMETER_WIDTH(2) = 478.
+    let expected = 1000.0
+        - 300.0
+        - 200.0
+        - 2.0 * PANE_SPACING_PIXELS
+        - 2.0 * VIEWER_PADDING
+        - 2.0 * TABLE_PERIMETER_WIDTH;
+    assert!(
+        (document_width(&state) - expected).abs() <= 0.5,
+        "expected {expected}, got {}",
+        document_width(&state)
+    );
 }
 
 #[test]
-fn test_document_width_ignores_the_right_pane_when_the_toc_is_hidden() {
+fn test_document_width_tracks_right_split_even_when_toc_is_hidden() {
+    use crate::ui_iced::layout::{PANE_SPACING_PIXELS, apply_pane_widths};
+    use crate::ui_iced::panels::center::VIEWER_PADDING;
+    use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
+
     let mut state = fresh_state();
     state.viewport = iced::Size::new(1000.0, 700.0);
     state.app.layout.set_width(Some(300.0));
     state.app.layout.set_right_width(Some(200.0));
+    apply_pane_widths(&mut state.panes, &state.band, &state.app.layout, 1000.0);
 
-    assert_eq!(
-        document_width(&state),
-        700.0,
-        "no ToC â†’ the right pane is not mounted, so it takes no width"
+    // Even when the ToC body is empty, PaneKind::Right still owns its split in
+    // PaneGrid, so the center pane's actual width is still ~496px, not 700px.
+    let expected = 1000.0
+        - 300.0
+        - 200.0
+        - 2.0 * PANE_SPACING_PIXELS
+        - 2.0 * VIEWER_PADDING
+        - 2.0 * TABLE_PERIMETER_WIDTH;
+    assert!(
+        (document_width(&state) - expected).abs() <= 0.5,
+        "hidden ToC still leaves PaneKind::Right in the grid: expected {expected}, got {}",
+        document_width(&state)
+    );
+}
+
+#[test]
+fn test_document_width_matches_actual_center_pane_inner_width() {
+    use crate::ui_iced::layout::PANE_SPACING_PIXELS;
+    use crate::ui_iced::panels::center::VIEWER_PADDING;
+    use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
+
+    // Fresh state has default pane ratios (0.25 / 0.5) and no ToC, yet
+    // PaneGrid still allocates the right pane's split area on screen.
+    let mut state = fresh_state();
+    state.viewport = iced::Size::new(1000.0, 700.0);
+
+    let regions = state
+        .panes
+        .layout()
+        .pane_regions(PANE_SPACING_PIXELS, 50.0, state.viewport);
+    let expected =
+        regions[&state.band.center].width - 2.0 * VIEWER_PADDING - 2.0 * TABLE_PERIMETER_WIDTH;
+    let actual = document_width(&state);
+    assert!(
+        (actual - expected).abs() <= 0.5,
+        "document_width ({actual}) must match actual center pane inner width ({expected})"
+    );
+}
+
+#[test]
+fn test_document_body_uses_fira_sans_metrics_instead_of_uniform_heuristic() {
+    use std::sync::Mutex;
+
+    let mut state = fresh_state();
+    state.viewport = iced::Size::new(1600.0, 700.0);
+    state.app.orchestrator.tabs.current_markdown =
+        "| A | B |\n| --- | --- |\n| iiiiiiiiii | MMMMMMMMMM |\n".to_string();
+
+    let containers: Arc<Mutex<Vec<iced::Rectangle>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&containers);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(1600.0, 700.0),
+        document_body(&state),
+    );
+    let _ = ui.find(move |candidate: Candidate<'_>| {
+        if let Candidate::Container { bounds, .. } = candidate
+            && let Ok(mut hits) = sink.lock()
+        {
+            hits.push(bounds);
+        }
+        None::<()>
+    });
+
+    let hits = containers.lock().expect("collector lock").clone();
+    assert!(
+        hits.len() >= 4,
+        "expected table cell containers in rendered document_body, got {hits:?}"
+    );
+    let col0_width = hits[hits.len() - 2].width;
+    let col1_width = hits[hits.len() - 1].width;
+    assert!(
+        col1_width > col0_width + 25.0,
+        "document_body must measure tables with fira_sans_width so 'MMMMMMMMMM' \
+         ({col1_width:.1}px) gets a strictly wider column than 'iiiiiiiiii' \
+         ({col0_width:.1}px)"
     );
 }
 
@@ -524,18 +709,26 @@ fn the_live_view_lays_out_a_one_character_toc_entry_without_crashing() {
         vec![ToCEntry::new("A", 1, "A"), ToCEntry::new("Bb", 2, "Bb")];
     state.rebuild_view_models();
 
-    let mut ui = laid_out(iced::Size::new(1200.0, 800.0), view(&state));
-    let bounds = ui
+    let mut toc_ui = laid_out(iced::Size::new(300.0, 800.0), toc_body(&state));
+    let bounds = toc_ui
         .find(iced::widget::Id::from(TOC_SCROLLABLE_ID))
         .map(|target| target.bounds())
         .unwrap_or_else(|err| {
-            panic!("the ToC pane must mount for a short-heading document: {err:?}")
+            panic!("the preserved ToC pane must lay out a short-heading document: {err:?}")
         });
-    drop(ui);
+    drop(toc_ui);
 
     assert!(
         bounds.width > 0.0 && bounds.height > 0.0,
-        "the mounted ToC pane must receive usable bounds, got {bounds:?}"
+        "the preserved ToC pane must receive usable bounds, got {bounds:?}"
+    );
+
+    let mut live_ui = laid_out(iced::Size::new(1200.0, 800.0), view(&state));
+    assert!(
+        live_ui
+            .find(iced::widget::Id::from(TOC_SCROLLABLE_ID))
+            .is_err(),
+        "the live view must not mount TOC_SCROLLABLE_ID while the right pane hosts the agent dialog"
     );
 }
 
