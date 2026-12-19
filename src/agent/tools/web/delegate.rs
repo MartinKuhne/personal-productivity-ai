@@ -7,11 +7,22 @@ use super::search::tool_web_search;
 use crate::config::AgentConfig;
 use crate::datamark::{self, SECURITY_HEADER};
 use crate::events::DelegateToolCall;
+use crate::llm_client::LLMClient;
 use crate::tools::registry::builtin::strings;
+use std::path::Path;
 
 /// Error code logged when the delegate model asks for a tool the delegate does
 /// not offer (NFR-004).
 const WEB_DELEGATE_UNKNOWN_TOOL_ERROR: &str = "WEB-4001";
+
+/// Error code logged when the delegate cannot select a configured chat model (NFR-004).
+const WEB_DELEGATE_CONFIG_ERROR: &str = "WEB-4008";
+
+/// Error code logged when the delegate LLM completion request fails (NFR-004).
+const WEB_DELEGATE_API_ERROR: &str = "WEB-4009";
+
+/// Error code logged when the delegate LLM response has an invalid schema (NFR-004).
+const WEB_DELEGATE_SCHEMA_ERROR: &str = "WEB-4010";
 
 /// Delegates web research tasks to a dedicated sub-agent turn loop using LLM completions.
 ///
@@ -19,19 +30,33 @@ const WEB_DELEGATE_UNKNOWN_TOOL_ERROR: &str = "WEB-4001";
 /// tool calls, or when a tool call cannot be resolved: a tool the delegate does
 /// not offer is recorded as an error envelope and the delegation ends there
 /// instead of being retried for the whole `max_loops` budget.
+#[tracing::instrument(
+    skip_all,
+    name = "tool.web_delegate",
+    fields(instruction_len = instruction.len())
+)]
 pub fn tool_web_delegate(
     config: &AgentConfig,
     instruction: &str,
     cache: &crate::tools::registry::cache::ToolCache,
 ) -> Result<crate::tools::dtos::WebDelegateResponse, String> {
     let model_cfg = config.select_chat_model().map_err(|e| {
-        tracing::warn!(name = "tool.web_delegate.missing_api_key", "{}", e);
+        tracing::error!(
+            name = "tool.web_delegate.missing_api_key",
+            error_code = WEB_DELEGATE_CONFIG_ERROR,
+            error = %e,
+            "Delegate could not select a configured chat model."
+        );
         e
     })?;
 
-    let api_key = model_cfg.api_key.clone();
-    let api_url = model_cfg.api_url.clone();
     let model_name = model_cfg.model.clone();
+    let token_store_dir = config
+        .config_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let llm = LLMClient::from_llm_config(model_cfg, config.max_tokens(), token_store_dir);
 
     let mut messages = vec![
         serde_json::json!({
@@ -74,14 +99,7 @@ pub fn tool_web_delegate(
         }));
     }
 
-    let agent = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| {
-            tracing::error!(name = "tool.web_delegate.client_build_failed", error = %e, "Failed to build reqwest client for delegate");
-            format!("Failed to build HTTP client: {}", e)
-        })?;
+    let tools_value = serde_json::Value::Array(tools_json);
 
     let mut loop_count = 0;
     let max_loops = 10;
@@ -103,47 +121,41 @@ pub fn tool_web_delegate(
                 "Compressed previous-turn web_fetch results before delegate LLM request."
             );
         }
-        let request_body = serde_json::json!({
-            "model": model_name,
-            "messages": compressed.messages.as_ref(),
-            "tools": tools_json,
-            "tool_choice": "auto"
-        });
 
-        let response = match agent
-            .post(format!(
-                "{}/chat/completions",
-                api_url.trim_matches('"').trim_end_matches('/')
-            ))
-            .bearer_auth(&api_key)
-            .json(&request_body)
-            .send()
-        {
-            Ok(resp) => resp,
-            Err(e) => {
-                tracing::error!(name = "tool.web_delegate.api_request_failed", error = %e, "Delegate API request failed completely. Operator should check network connectivity.");
-                return Err(format!("Delegate HTTP Request failed: {}", e));
-            }
-        };
-
-        let resp_val: serde_json::Value = match response.json() {
+        let resp_val = match llm.chat_completion(compressed.messages.as_ref(), &tools_value) {
             Ok(v) => v,
             Err(e) => {
-                tracing::error!(name = "tool.web_delegate.invalid_json", error = %e, "Delegate API returned invalid JSON. Operator should verify API provider.");
-                return Err(format!("Failed to parse delegate JSON: {}", e));
+                tracing::error!(
+                    name = "tool.web_delegate.api_request_failed",
+                    error_code = WEB_DELEGATE_API_ERROR,
+                    error = %e,
+                    "Delegate API request failed."
+                );
+                return Err(format!("Delegate LLM request failed: {}", e));
             }
         };
         let choice = match resp_val.get("choices").and_then(|c| c.get(0)) {
             Some(c) => c,
             None => {
-                tracing::error!(name = "tool.web_delegate.invalid_schema", response = ?resp_val, "Delegate API response missing 'choices' array. Operator should verify model configuration.");
+                tracing::error!(
+                    name = "tool.web_delegate.invalid_schema",
+                    error_code = WEB_DELEGATE_SCHEMA_ERROR,
+                    model = %model_name,
+                    has_choices = resp_val.get("choices").is_some(),
+                    "Delegate API response missing 'choices' array. Operator should verify model configuration."
+                );
                 return Err("No choices in delegate response".to_string());
             }
         };
         let message = match choice.get("message") {
             Some(m) => m.clone(),
             None => {
-                tracing::error!(name = "tool.web_delegate.missing_message", choice = ?choice, "Delegate API response missing 'message' field. Operator should verify model configuration.");
+                tracing::error!(
+                    name = "tool.web_delegate.missing_message",
+                    error_code = WEB_DELEGATE_SCHEMA_ERROR,
+                    model = %model_name,
+                    "Delegate API response missing 'message' field. Operator should verify model configuration."
+                );
                 return Err("No message in delegate choice".to_string());
             }
         };

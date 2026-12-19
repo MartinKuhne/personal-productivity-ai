@@ -13,6 +13,7 @@ pub mod error;
 pub mod events;
 #[allow(special_module_name)]
 pub mod lib;
+pub mod llm;
 pub mod llm_client;
 pub(crate) mod session;
 pub mod strings;

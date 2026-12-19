@@ -125,7 +125,7 @@ impl BatchJobExecutor {
                 tracing::info!(target: "batch", job_id, path = ?target_path, "Starting batch job");
 
                 let file_event_bus_clone = self.file_event_bus.clone();
-                join_set.spawn(async move {
+                join_set.spawn_blocking(move || {
                     if cancel_flag.load(Ordering::SeqCst) {
                         drop(permit);
                         return (job_id, target_path, BatchJobStatus::Cancelled, None);

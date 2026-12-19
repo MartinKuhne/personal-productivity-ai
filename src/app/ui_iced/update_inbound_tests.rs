@@ -352,3 +352,170 @@ fn follow_scroll_tasks_leave_a_list_always_scrolled_away_or_unpreferred() {
          back up — none of them may be snapped"
     );
 }
+
+#[test]
+fn inbound_llm_auth_completed_updates_dialogs_and_rebuilds_top_view_model() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+    use crate::bus::events::typed::LlmAuthEvent;
+    use crate::config::{LlmBackendKind, LlmConfig};
+
+    let (mut state, _storage) = fresh_state();
+    state.app.orchestrator.config.models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            ..Default::default()
+        },
+    );
+    state
+        .app
+        .orchestrator
+        .dialogs
+        .set_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY);
+
+    let success = BackgroundEvent::LlmAuth(LlmAuthEvent::Completed {
+        provider: OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        error: None,
+    });
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Background(Arc::new(success))),
+    );
+
+    assert!(state.models.top.chatgpt_oauth_configured);
+    assert!(state.models.top.chatgpt_signed_in);
+    assert!(!state.models.top.chatgpt_signing_in);
+
+    let failure = BackgroundEvent::LlmAuth(LlmAuthEvent::Completed {
+        provider: OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        error: Some("access denied".to_string()),
+    });
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Background(Arc::new(failure))),
+    );
+
+    assert!(!state.models.top.chatgpt_signed_in);
+    assert!(!state.models.top.chatgpt_signing_in);
+}
+
+#[test]
+fn ui_chatgpt_oauth_full_cycle_and_config_arrived_refresh_from_file_storage() {
+    use crate::agent::lib::llm_oauth::{LLM_TOKEN_STORE_FILE_NAME, OPENAI_CHATGPT_PROVIDER_KEY};
+    use crate::agent::lib::oauth::{StoredToken, TokenStore};
+    use crate::bus::events::typed::LlmAuthEvent;
+    use crate::bus::events::user_command::UserCommand;
+    use crate::config::{AppConfig, FileConfigStorage, LlmBackendKind, LlmConfig};
+    use crate::ui_iced::hamburger::{
+        KEY_CHAT_MODELS, KEY_CHATGPT_SIGN_IN, KEY_CHATGPT_SIGN_OUT, KEY_CHATGPT_SIGNING_IN,
+        hamburger_menu,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut state, _storage) = fresh_state();
+    state.app.orchestrator.config_storage =
+        Arc::new(FileConfigStorage::new(temp.path().join("config.yaml")));
+
+    let mut cfg = AppConfig::default();
+    cfg.models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            ..Default::default()
+        },
+    );
+
+    // 1. ConfigArrived with empty TempDir -> menu shows Sign in with ChatGPT...
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::ConfigArrived(Arc::new(cfg.clone()))),
+    );
+    assert!(state.models.top.chatgpt_oauth_configured);
+    assert!(!state.models.top.chatgpt_signed_in);
+    let last_key = |vm: &crate::ui_iced::panels::top::TopBarViewModel| {
+        hamburger_menu(vm)
+            .rows()
+            .iter()
+            .find(|r| r.key() == KEY_CHAT_MODELS)
+            .and_then(|r| r.child())
+            .and_then(|m| m.rows().last())
+            .map(|r| r.key().to_string())
+    };
+    assert_eq!(
+        last_key(&state.models.top).as_deref(),
+        Some(KEY_CHATGPT_SIGN_IN)
+    );
+
+    // 2. While in-progress -> menu shows Signing in with ChatGPT...
+    state
+        .app
+        .orchestrator
+        .dialogs
+        .set_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY);
+    state.rebuild_view_models();
+    assert_eq!(
+        last_key(&state.models.top).as_deref(),
+        Some(KEY_CHATGPT_SIGNING_IN)
+    );
+
+    // 3. Seed token + LlmAuth::Completed(None) -> menu shows Sign out of ChatGPT
+    let store = TokenStore::open_named(temp.path(), LLM_TOKEN_STORE_FILE_NAME).unwrap();
+    store.put(
+        OPENAI_CHATGPT_PROVIDER_KEY,
+        StoredToken {
+            access_token: "ui-cycle-token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: None,
+            refresh_token: Some("rt-ui".to_string()),
+            scope: vec!["openid".to_string()],
+            client_id: None,
+            issuer: None,
+        },
+    );
+    store.flush().unwrap();
+
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Background(Arc::new(
+            BackgroundEvent::LlmAuth(LlmAuthEvent::Completed {
+                provider: OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+                error: None,
+            }),
+        ))),
+    );
+    assert!(state.models.top.chatgpt_signed_in);
+    assert_eq!(
+        last_key(&state.models.top).as_deref(),
+        Some(KEY_CHATGPT_SIGN_OUT)
+    );
+
+    // 4. Re-delivering ConfigArrived reloads signed-in state cleanly from disk.
+    state
+        .app
+        .orchestrator
+        .dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, false);
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::ConfigArrived(Arc::new(cfg))),
+    );
+    assert!(
+        state.models.top.chatgpt_signed_in,
+        "ConfigArrived must refresh signed-in status from FileConfigStorage dir"
+    );
+
+    // 5. SignOutLlmOAuth clears persisted token and returns menu to Sign in.
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SignOutLlmOAuth(
+            OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        )),
+    );
+    assert!(!state.models.top.chatgpt_signed_in);
+    assert_eq!(
+        last_key(&state.models.top).as_deref(),
+        Some(KEY_CHATGPT_SIGN_IN)
+    );
+}

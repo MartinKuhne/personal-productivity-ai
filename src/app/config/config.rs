@@ -14,9 +14,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub use crate::agent::config::{
-    BrowserConfig, CalDavClient, ContentLibrary, ContentLibraryExt, JmapClient, LlmConfig,
-    McpOAuthConfig, McpServerConfig, McpServerEntry, ResolvedBrowserConfig, ToolGroupsConfig,
-    TrelloClient, default_use_case,
+    BrowserConfig, CalDavClient, ContentLibrary, ContentLibraryExt, JmapClient, LlmBackendKind,
+    LlmConfig, McpOAuthConfig, McpServerConfig, McpServerEntry, ResolvedBrowserConfig,
+    ToolGroupsConfig, TrelloClient, default_use_case,
 };
 use crate::background::logs::non_empty;
 pub use crate::workspace::vfs::{VirtualPath, VirtualPathError, library_display_label};
@@ -299,7 +299,19 @@ impl AppConfig {
     ///
     /// Resolves the browser config (filling env-dependent defaults) and
     /// captures the config path for the "API key not set" error message.
+    /// Credential/token store lookups independently shield against reading
+    /// platform-default user paths under test runners ([RUST-006]).
     pub fn to_agent_config(&self) -> crate::agent::config::AgentConfig {
+        self.to_agent_config_with_path(get_config_path())
+    }
+
+    /// Project the global `AppConfig` into the agent's domain slice with an
+    /// explicit `config_path` (preferred when a [`ConfigStorageHandler`] or
+    /// test `TempDir` owns the configuration directory).
+    pub fn to_agent_config_with_path(
+        &self,
+        config_path: PathBuf,
+    ) -> crate::agent::config::AgentConfig {
         crate::agent::config::AgentConfigBuilder::new()
             .with_models(self.models.clone())
             .with_selected_chat_model(self.selected_chat_model.clone())
@@ -307,7 +319,7 @@ impl AppConfig {
             .with_tool_groups(self.tool_groups.clone())
             .with_mcp_servers(self.mcp_servers.clone())
             .with_browser(self.browser.resolve(&self.content_libraries))
-            .with_config_path(get_config_path())
+            .with_config_path(config_path)
             .with_jmap_clients(self.jmap_clients.clone())
             .with_caldav_clients(self.caldav_clients.clone())
             .with_trello_client(self.trello_client.clone())
@@ -629,30 +641,26 @@ impl AppConfig {
     /// Find the best model for a given use_case (lowest cost among matches).
     ///
     /// A model with no configured price counts as free: `cost` defaults to `0`
-    /// ([CONFIG-006], [CONFIG-008]), so an unpriced model ranks ahead of every
-    /// priced one and ties with a declared `cost: 0`.
+    /// ([CONFIG-006], [CONFIG-008]), and equal-cost ties resolve deterministically
+    /// by model key.
     pub fn model_for_use_case(&self, use_case: impl AsRef<str>) -> Option<(&String, &LlmConfig)> {
-        let uc_ref = use_case.as_ref();
-        self.models
-            .iter()
-            .filter(|(_, cfg)| cfg.has_use_case(uc_ref))
-            .min_by_key(|(_, cfg)| cfg.get_cost())
+        crate::agent::config::model_for_use_case_from_map(&self.models, use_case.as_ref())
     }
 
     /// Find all models tied for the minimum cost for a given use_case.
     ///
     /// An unpriced model defaults to a cost of `0` ([CONFIG-006]), so it is
     /// returned alongside any explicitly free model whenever either is the
-    /// cheapest match.
+    /// cheapest match. Returned in deterministic key order.
     pub fn models_for_use_case_min_cost(
         &self,
         use_case: impl AsRef<str>,
     ) -> Vec<(&String, &LlmConfig)> {
         let uc_ref = use_case.as_ref();
-        let candidates: Vec<_> = self
+        let mut candidates: Vec<_> = self
             .models
             .iter()
-            .filter(|(_, cfg)| cfg.has_use_case(uc_ref))
+            .filter(|(_, cfg)| cfg.has_use_case(uc_ref) && cfg.supports_use_case(uc_ref))
             .collect();
         if candidates.is_empty() {
             return vec![];
@@ -662,14 +670,14 @@ impl AppConfig {
             .map(|(_, cfg)| cfg.get_cost())
             .min()
             .unwrap();
+        candidates.retain(|(_, cfg)| cfg.get_cost() == min_cost);
+        candidates.sort_by_key(|(key, _)| key.as_str());
         candidates
-            .into_iter()
-            .filter(|(_, cfg)| cfg.get_cost() == min_cost)
-            .collect()
     }
 
     /// Determine the active chat model key: explicit `selected_chat_model` if valid,
-    /// falling back to the lowest-cost model with "chat" use_case, then the first model.
+    /// falling back to the lowest-cost model with "chat" use_case, then the first model
+    /// lexicographically.
     pub fn current_chat_model_key(&self) -> Option<String> {
         if let Some(selected) = &self.selected_chat_model
             && self.models.contains_key(selected)
@@ -678,36 +686,17 @@ impl AppConfig {
         }
         self.model_for_use_case("chat")
             .map(|(key, _)| key.clone())
-            .or_else(|| self.models.keys().next().cloned())
+            .or_else(|| self.models.keys().min().cloned())
     }
 
     /// Select a chat model, preferring the explicitly chosen `selected_chat_model`,
-    /// then one configured for the "chat" use case, falling back to the first available model,
-    /// and rejecting default/empty keys.
+    /// then the lowest-cost `"chat"` model (preferring configured credentials),
+    /// falling back to the first available model, and rejecting default/empty keys.
     pub fn select_chat_model(&self) -> Result<&LlmConfig, String> {
-        let model_cfg = if let Some(key) = &self.selected_chat_model {
-            if let Some(cfg) = self.models.get(key) {
-                cfg
-            } else if let Some((_key, model_cfg)) = self.model_for_use_case("chat") {
-                model_cfg
-            } else if let Some(model_cfg) = self.models.values().next() {
-                model_cfg
-            } else {
-                return Err("No LLM models are configured.".to_string());
-            }
-        } else if let Some((_key, model_cfg)) = self.model_for_use_case("chat") {
-            model_cfg
-        } else if let Some(model_cfg) = self.models.values().next() {
-            model_cfg
-        } else {
-            return Err("No LLM models are configured.".to_string());
-        };
-
-        if model_cfg.api_key == "your-api-key-here" || model_cfg.api_key.is_empty() {
-            return Err("API key not set or invalid.".to_string());
-        }
-
-        Ok(model_cfg)
+        crate::agent::config::select_chat_model_from_map(
+            &self.models,
+            self.selected_chat_model.as_deref(),
+        )
     }
 
     /// Validate configuration, returning a list of warnings.
@@ -758,6 +747,13 @@ pub fn get_config_path() -> PathBuf {
 pub trait ConfigStorageHandler: Send + Sync {
     /// Persist the application configuration.
     fn save_config(&self, config: &AppConfig) -> Result<PathBuf, String>;
+
+    /// Return the directory backing this configuration handler when file-backed
+    /// (for example to locate sibling credential/token stores per [RUST-024]).
+    /// In-memory and noop handlers return `None`.
+    fn config_dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// A [`ConfigStorageHandler`] implementation that saves to a filesystem path.
@@ -781,6 +777,10 @@ impl FileConfigStorage {
 impl ConfigStorageHandler for FileConfigStorage {
     fn save_config(&self, config: &AppConfig) -> Result<PathBuf, String> {
         save_config_to_path(config, &self.path)
+    }
+
+    fn config_dir(&self) -> Option<&Path> {
+        self.path.parent().filter(|p| !p.as_os_str().is_empty())
     }
 }
 
@@ -894,8 +894,8 @@ pub fn save_config_to_path(config: &AppConfig, path: &Path) -> Result<PathBuf, S
 /// parallel tests from racing on the process-wide environment.
 pub(crate) fn load_config_from_path(config_path: &Path, system_path: Option<&Path>) -> AppConfig {
     if config_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(config_path) {
-            match serde_norway::from_str::<AppConfig>(&content) {
+        match std::fs::read_to_string(config_path) {
+            Ok(content) => match serde_norway::from_str::<AppConfig>(&content) {
                 Ok(mut config) => {
                     if let Some(sys_path) = system_path {
                         config.ensure_system_library_present_at(sys_path);
@@ -907,18 +907,22 @@ pub(crate) fn load_config_from_path(config_path: &Path, system_path: Option<&Pat
                 Err(err) => {
                     tracing::error!(
                         name = "config.parse.failed",
+                        error_code = crate::error_codes::config::LOAD_FAILED,
                         path = %config_path.display(),
                         error = %err,
                         "Failed to parse config file. Using default configuration."
                     );
                 }
+            },
+            Err(err) => {
+                tracing::error!(
+                    name = "config.read.failed",
+                    error_code = crate::error_codes::config::LOAD_FAILED,
+                    path = %config_path.display(),
+                    error = %err,
+                    "Failed to read config file from disk. Using default configuration. Likely cause: missing file, incorrect permissions, or disk error. Operator should ensure the file exists and is readable."
+                );
             }
-        } else {
-            tracing::error!(
-                name = "config.read.failed",
-                path = %config_path.display(),
-                "Failed to read config file from disk. Using default configuration. Likely cause: missing file, incorrect permissions, or disk error. Operator should ensure the file exists and is readable."
-            );
         }
     } else {
         if let Some(parent) = config_path.parent() {

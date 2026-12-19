@@ -44,7 +44,7 @@ use crate::bus::events::agent::AgentEvent as SeamAgentEvent;
 use crate::bus::events::directory::DirectoryChanged;
 use crate::bus::events::file::FileChanged;
 use crate::bus::events::typed::{
-    BackgroundEvent, BackgroundEventSender, McpAuthEvent, ProcessEvent,
+    BackgroundEvent, BackgroundEventSender, LlmAuthEvent, McpAuthEvent, ProcessEvent,
 };
 use crate::bus::events::user_command::UserCommand;
 use crate::config::{ConfigStorageHandler, InMemoryConfigStorage, McpServerConfig, McpServerEntry};
@@ -254,6 +254,7 @@ fn show_models_lists_configured_models_and_marks_done() {
             api_key: "k".to_string(),
             cost: Some(7),
             use_case: vec!["chat".to_string(), "vision".to_string()],
+            ..Default::default()
         },
     );
     orch.config.models.insert(
@@ -264,6 +265,7 @@ fn show_models_lists_configured_models_and_marks_done() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -686,6 +688,7 @@ fn select_chat_model_updates_config_and_agent_config() {
             api_key: "k".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
 
@@ -1711,4 +1714,223 @@ fn cancel_batch_closes_the_dialog() {
     orch.apply_user_command(UserCommand::CancelBatch);
 
     assert!(!orch.dialogs.batch_dialog_open);
+}
+
+// ---------------------------------------------------------------------------
+// LLM OAuth (surface A — Chat models submenu)
+// ---------------------------------------------------------------------------
+
+/// Wait for the next `LlmAuthEvent::Completed` on the background channel and
+/// return its `(provider, error)` payload.
+fn receive_llm_auth_event(orch: &mut AppOrchestrator) -> (String, Option<String>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!timeout.is_zero(), "the LLM auth event timed out");
+        match orch.rx.recv_timeout(timeout) {
+            Ok(BackgroundEvent::LlmAuth(LlmAuthEvent::Completed { provider, error })) => {
+                return (provider, error);
+            }
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("LLM auth event timed out"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the background channel went away")
+            }
+        }
+    }
+}
+
+#[test]
+fn start_llm_oauth_without_config_dir_marks_in_progress_and_emits_error() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let mut orch = harness();
+
+    orch.apply_user_command(UserCommand::StartLlmOAuth(
+        OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+    ));
+
+    assert!(
+        orch.dialogs
+            .is_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY)
+    );
+    let (provider, error) = receive_llm_auth_event(&mut orch);
+    assert_eq!(provider, OPENAI_CHATGPT_PROVIDER_KEY);
+    assert_eq!(
+        error.as_deref(),
+        Some(crate::ui::strings::LLM_OAUTH_NO_CONFIG_DIR)
+    );
+    let logs = orch.background_manager.lock().unwrap();
+    assert!(
+        logs.get_logs()
+            .iter()
+            .any(|e| e.message == crate::ui::strings::LLM_OAUTH_SIGN_IN_STARTED),
+        "StartLlmOAuth must record a sign-in started background log entry"
+    );
+}
+
+#[test]
+fn start_llm_oauth_guards_against_double_spawn() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let mut orch = harness();
+    orch.dialogs
+        .set_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY);
+
+    orch.apply_user_command(UserCommand::StartLlmOAuth(
+        OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+    ));
+
+    assert!(
+        orch.dialogs
+            .is_llm_oauth_in_progress(OPENAI_CHATGPT_PROVIDER_KEY)
+    );
+    assert!(
+        orch.rx.try_recv().is_err(),
+        "second StartLlmOAuth while in-progress must be a no-op"
+    );
+    assert!(
+        orch.background_manager
+            .lock()
+            .unwrap()
+            .get_logs()
+            .is_empty(),
+        "guarded double-spawn must not emit duplicate log entries"
+    );
+}
+
+#[test]
+fn sign_out_llm_oauth_deletes_persisted_token_from_temp_dir_and_flips_signed_in() {
+    use crate::agent::config::AgentConfigBuilder;
+    use crate::agent::lib::llm_oauth::{
+        ChatGptOAuthClient, ChatGptOAuthConfig, LLM_TOKEN_STORE_FILE_NAME,
+        OPENAI_CHATGPT_PROVIDER_KEY,
+    };
+    use crate::agent::lib::oauth::{StoredToken, TokenStore};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let store = TokenStore::open_named(temp.path(), LLM_TOKEN_STORE_FILE_NAME).expect("open store");
+    store.put(
+        OPENAI_CHATGPT_PROVIDER_KEY,
+        StoredToken {
+            access_token: "test-access-token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: None,
+            refresh_token: Some("test-refresh-token".to_string()),
+            scope: vec!["openid".to_string()],
+            client_id: None,
+            issuer: None,
+        },
+    );
+    store.flush().expect("flush token store");
+    assert!(
+        ChatGptOAuthClient::open_in_dir(temp.path(), ChatGptOAuthConfig::default())
+            .expect("open client before sign-out")
+            .is_signed_in(),
+        "seeded token must be persisted before sign-out"
+    );
+
+    let mut orch = harness();
+    orch.agent.set_agent_config(
+        AgentConfigBuilder::new()
+            .with_config_path(temp.path().join("config.yaml"))
+            .build(),
+    );
+    orch.dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, true);
+
+    orch.apply_user_command(UserCommand::SignOutLlmOAuth(
+        OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+    ));
+
+    assert!(
+        !orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY),
+        "SignOutLlmOAuth must flip llm_signed_in to false"
+    );
+    assert!(
+        !ChatGptOAuthClient::open_in_dir(temp.path(), ChatGptOAuthConfig::default())
+            .expect("reopen client after sign-out")
+            .is_signed_in(),
+        "SignOutLlmOAuth must remove the persisted token from the TempDir store"
+    );
+    let logs = orch.background_manager.lock().unwrap();
+    assert!(
+        logs.get_logs().iter().any(|e| {
+            e.category == crate::background::LogCategory::LlmTools
+                && e.message == crate::ui::strings::LLM_OAUTH_SIGNED_OUT
+        }),
+        "SignOutLlmOAuth must record a sign-out confirmation log entry"
+    );
+}
+
+#[test]
+fn sign_out_llm_oauth_without_config_dir_clears_signed_in_and_logs() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let mut orch = harness();
+    orch.dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, true);
+
+    orch.apply_user_command(UserCommand::SignOutLlmOAuth(
+        OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+    ));
+
+    assert!(!orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY));
+    let logs = orch.background_manager.lock().unwrap();
+    assert!(
+        logs.get_logs()
+            .iter()
+            .any(|e| e.message == crate::ui::strings::LLM_OAUTH_SIGNED_OUT)
+    );
+}
+
+#[test]
+fn start_and_sign_out_llm_oauth_reject_unknown_provider() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let mut orch = harness();
+    orch.dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, true);
+
+    orch.apply_user_command(UserCommand::StartLlmOAuth("unsupported_provider".into()));
+    assert!(
+        !orch
+            .dialogs
+            .is_llm_oauth_in_progress("unsupported_provider")
+    );
+    let (provider, error) = receive_llm_auth_event(&mut orch);
+    assert_eq!(provider, "unsupported_provider");
+    assert!(error.is_some());
+
+    orch.apply_user_command(UserCommand::SignOutLlmOAuth("unsupported_provider".into()));
+    assert!(
+        orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY),
+        "unknown provider sign-out must not touch ChatGPT state"
+    );
+}
+
+#[test]
+fn sign_out_llm_oauth_when_already_signed_out_is_idempotent() {
+    use crate::agent::config::AgentConfigBuilder;
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut orch = harness();
+    orch.agent.set_agent_config(
+        AgentConfigBuilder::new()
+            .with_config_path(temp.path().join("config.yaml"))
+            .build(),
+    );
+    orch.apply_user_command(UserCommand::SignOutLlmOAuth(
+        OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+    ));
+    assert!(!orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY));
+    assert!(
+        orch.background_manager
+            .lock()
+            .unwrap()
+            .get_logs()
+            .iter()
+            .any(|e| e.message == crate::ui::strings::LLM_OAUTH_SIGNED_OUT)
+    );
 }

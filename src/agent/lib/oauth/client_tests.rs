@@ -299,10 +299,13 @@ fn register_dynamic_reports_a_non_json_error_body() {
     match register_at(&server).expect_err("the server failed") {
         OAuthError::ClientRegistration(msg) => {
             assert!(
-                msg.contains("registration endpoint returned error"),
+                msg.contains("registration endpoint returned HTTP 500"),
                 "got: {msg}"
             );
-            assert!(msg.contains("registration exploded"), "got: {msg}");
+            assert!(
+                !msg.contains("registration exploded"),
+                "raw non-JSON registration body must not leak into error string (NFR-009), got: {msg}"
+            );
         }
         other => panic!("expected ClientRegistration, got {other:?}"),
     }

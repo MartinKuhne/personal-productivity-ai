@@ -22,6 +22,7 @@ fn make_agent_config(port: u16) -> AgentConfig {
             api_key: "valid-key".to_string(),
             cost: None,
             use_case: vec!["chat".to_string()],
+            ..Default::default()
         },
     );
     AgentConfigBuilder::new().with_models(models).build()

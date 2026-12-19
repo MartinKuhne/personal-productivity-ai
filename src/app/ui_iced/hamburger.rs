@@ -114,6 +114,12 @@ pub const KEY_BACKGROUND_OPERATIONS: &str = "background_operations";
 pub const KEY_AGENT_DEBUG: &str = "agent_debug";
 /// Row key: the "no models configured" placeholder.
 pub const KEY_NO_MODELS: &str = "no_models";
+/// Row key: start interactive ChatGPT OAuth sign-in.
+pub const KEY_CHATGPT_SIGN_IN: &str = "chatgpt_sign_in";
+/// Row key: inert status row shown while ChatGPT OAuth sign-in is in flight.
+pub const KEY_CHATGPT_SIGNING_IN: &str = "chatgpt_signing_in";
+/// Row key: sign out of ChatGPT OAuth and clear stored credentials.
+pub const KEY_CHATGPT_SIGN_OUT: &str = "chatgpt_sign_out";
 
 /// Card inset, card width and the card-size sum are shared with the
 /// context-menu surface through [`menu_surface`], and re-exported here so the
@@ -186,7 +192,7 @@ fn windows_menu() -> Menu {
 /// `test_hamburger_rows_emit_their_commands` pins for
 /// [`KEY_NO_MODELS`].
 fn chat_models_menu(view_model: &TopBarViewModel) -> Menu {
-    let rows = if view_model.chat_models.is_empty() {
+    let mut rows: Vec<Row> = if view_model.chat_models.is_empty() {
         vec![Row::action(KEY_NO_MODELS, strings::NO_CHAT_MODELS_CONFIGURED).stays_open()]
     } else {
         view_model
@@ -204,6 +210,21 @@ fn chat_models_menu(view_model: &TopBarViewModel) -> Menu {
             })
             .collect()
     };
+
+    if view_model.chatgpt_oauth_configured
+        || view_model.chatgpt_signed_in
+        || view_model.chatgpt_signing_in
+    {
+        let auth_row = if view_model.chatgpt_signing_in {
+            Row::action(KEY_CHATGPT_SIGNING_IN, strings::MENU_SIGNING_IN_CHATGPT).stays_open()
+        } else if view_model.chatgpt_signed_in {
+            Row::action(KEY_CHATGPT_SIGN_OUT, strings::MENU_SIGN_OUT_CHATGPT)
+        } else {
+            Row::action(KEY_CHATGPT_SIGN_IN, strings::MENU_SIGN_IN_CHATGPT)
+        };
+        rows.push(auth_row);
+    }
+
     Menu::new(submenu_path(KEY_CHAT_MODELS), rows)
 }
 
@@ -288,6 +309,13 @@ pub fn command_for_activation(key: &str, effect: &ActivationEffect) -> Option<Us
         KEY_ABOUT => Some(apply_about_button_click()),
         KEY_BACKGROUND_OPERATIONS => toggled(effect).map(apply_background_logs_toggle),
         KEY_AGENT_DEBUG => toggled(effect).map(apply_agent_debug_toggle),
+        KEY_CHATGPT_SIGN_IN => Some(UserCommand::StartLlmOAuth(
+            crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        )),
+        KEY_CHATGPT_SIGN_OUT => Some(UserCommand::SignOutLlmOAuth(
+            crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+        )),
+        KEY_CHATGPT_SIGNING_IN => None,
         other => {
             if let Some(name) = other.strip_prefix(CHAT_MODEL_KEY_PREFIX) {
                 Some(UserCommand::SelectChatModel(name.to_owned()))

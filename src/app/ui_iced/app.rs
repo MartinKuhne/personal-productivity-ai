@@ -1979,7 +1979,11 @@ pub fn build_state(
     let agent = agent_builder.build();
     // Direct injection: the agent gets the loaded config now, so it never
     // depends on the startup broadcast for its own initialisation.
-    agent.set_agent_config(config.to_agent_config());
+    let agent_cfg = match config_storage.config_dir() {
+        Some(dir) => config.to_agent_config_with_path(dir.join("config.yaml")),
+        None => config.to_agent_config(),
+    };
+    agent.set_agent_config(agent_cfg);
 
     let event_bus = background_task.file_event_bus;
     let dir_event_bus = background_task.dir_event_bus;
@@ -2072,7 +2076,7 @@ pub fn build_state(
     let (mut panes, band) = layout::middle_band_state();
     layout::apply_pane_widths(&mut panes, &band, &layout, viewport.width);
 
-    let app = FastMdApp::from_parts(
+    let mut app = FastMdApp::from_parts(
         crate::orchestrator::AppOrchestrator {
             content_libraries: config.content_libraries.clone(),
             rx: inert_rx,
@@ -2118,6 +2122,7 @@ pub fn build_state(
         layout,
         persisted,
     );
+    app.orchestrator.refresh_llm_auth_status();
 
     // The view-model half is seeded here so `view` is renderable from the
     // very first frame; every later frame re-snapshots it at the end of

@@ -12,7 +12,8 @@ C4Context
     System(fastmd, "FastMD Desktop", "Rust + iced native Windows app (crate 'fastmd')")
   }
 
-  System_Ext(llm, "OpenAI-compatible LLM", "OpenRouter / any compatible endpoint")
+  System_Ext(llm, "OpenAI-compatible LLM", "OpenRouter, Ollama, LM Studio, or any compatible /v1 endpoint")
+  System_Ext(chatgpt, "OpenAI / ChatGPT OAuth & Responses API", "ChatGPT subscription via OAuth 2.0 + PKCE and Responses API")
   System_Ext(jmap, "JMAP Server", "Email, calendar, contacts (Rustave Stork AG)")
   System_Ext(caldav, "CalDAV/CardDAV", "Calendar + address-book servers")
   System_Ext(searxng, "SearXNG", "Web search backend (self-hosted)")
@@ -22,7 +23,9 @@ C4Context
   System_Ext(fs, "Local Filesystem", "Content libraries on disk")
 
   Rel(user, fastmd, "Uses")
-  Rel(fastmd, llm, "Chat completions / vision")
+  Rel(user, chatgpt, "Signs in via system browser (OAuth 2.0 + PKCE)")
+  Rel(fastmd, llm, "Chat completions / vision / embeddings")
+  Rel(fastmd, chatgpt, "OAuth 2.0 + PKCE token exchange & Responses API")
   Rel(fastmd, jmap, "JMAP (email/calendar/contacts)")
   Rel(fastmd, caldav, "CalDAV/CardDAV")
   Rel(fastmd, searxng, "web_search")
@@ -64,7 +67,7 @@ C4Container
     Container(exp, "export", "Print + Typst PDF pipeline")
   }
 
-  Container(agent_crate, "fastmd-agent", "Separate crate: agent turn loop, LLM client, tool registry + tool implementations")
+  Container(agent_crate, "fastmd-agent", "Separate crate: agent turn loop, unified LLMClient (Chat Completions + ChatGPT OAuth / Responses API), shared OAuth 2.1, tool registry + tools")
   Container_Ext(hoarfrost, "hoarfrost (external crate)", "External crates.io dependency v0.14.1, NOT a workspace member: UIF-* design tokens, contrast solver, focus model, menu engine, surface hosts. Since INT-3..INT-8 fastmd renders through its widgets and surfaces, not only its tokens")
   Container(iced_rt, "iced runtime", "winit + wgpu/tiny-skia + cosmic-text under the Elm loop")
 
@@ -152,7 +155,7 @@ the seams between the two still leak.
 
 ## Optional Vector Search
 
-When the `vector-search` feature is enabled, `app/background/vector_search.rs` owns a SahomeDB collection and `app/background/embeddings.rs` builds an OpenAI-compatible embedding client (via `async-openai`) from the user-configured `embeddings` model (AGENT-005). `Task` creates the shared service before starting the initial scan, subscribes it to `Bus<FileChanged>` before scan events are published, and injects the service into `AgentSession` through the existing `Extensions` container. Markdown chunks are hashed, embedded, and stored in the local collection; the read-only `vector_search` built-in tool performs searches through that service. The service does not replay file events emitted before its subscription and reports progress through `BackgroundEvent::Process(LogEntry(...))` every 100 processed Markdown files.
+When the `vector-search` feature is enabled, `app/background/vector_search.rs` owns a SahomeDB collection and `app/background/embeddings.rs` builds an OpenAI-compatible embedding client (via `async-openai`) from the user-configured `embeddings` model (AGENT-005); models on `LlmBackendKind::ChatGptOAuth` are skipped with a warning because ChatGPT subscriptions do not expose an embeddings endpoint. `Task` creates the shared service before starting the initial scan, subscribes it to `Bus<FileChanged>` before scan events are published, and injects the service into `AgentSession` through the existing `Extensions` container. Markdown chunks are hashed, embedded, and stored in the local collection; the read-only `vector_search` built-in tool performs searches through that service. The service does not replay file events emitted before its subscription and reports progress through `BackgroundEvent::Process(LogEntry(...))` every 100 processed Markdown files.
 
 
 ### UI Layer (Level 3)
@@ -290,13 +293,17 @@ and drains per frame.
 
 ```mermaid
 C4Component
-  title FastMD — Agent Core
+  title FastMD — Agent Core & LLM Transport (fastmd-agent)
 
-  Component(mgr, "AgentSessionManager", "AgentState{running,status,thinking,response,history,token_usage,total_usage,debug_entries}; owns prompt_tx (UI→agent mpsc) + event_bus (agent→UI Bus); driver_handle: JoinHandle; current_session_id: Uuid"")
-  Component(impl, "run_agent / run_agent_inner", "Resolves LLM client, builds messages, get_tools_schema, ToolExecutor::new, turn loop; called inline by the driver (no double-spawn)")
-  Component(ctx, "AgentContext", "config, prompt, history, active_file, active_dir, selected_files, cancel_flag, session_id: Uuid, agent_event_bus, file_event_bus; no tx_gui, no current_response, no session_number")
-  Component(ev, "events", "AgentPrompt (UI→agent mpsc, carries cancel_flag), AgentEvent (agent→UI Bus, 11 session-tagged variants), AgentStatus, ToolSideEffect, DelegateToolCall — the agent↔UI seam types")
-  Component(llm, "LLMClient", "parse_usage_block; OpenAI-compatible HTTP")
+  Component(mgr, "AgentSessionManager", "Owns AgentState, prompt_tx (UI->agent mpsc), event_bus (Bus<AgentEvent>), and driver_handle")
+  Component(impl, "agent_impl", "run_agent / run_agent_inner: resolves LLMClient, builds messages, runs turn loop inline")
+  Component(ctx, "AgentContext", "Per-session config, prompt, history, cancel_flag, session_id, event & file observers")
+  Component(ev, "events", "AgentPrompt, AgentEvent (11 session-tagged variants), AgentStatus, ToolSideEffect, DelegateToolCall")
+  Component(llm, "LLMClient", "Unified transport (OpenAiChatCompletions + ChatGptOAuth), parse_usage_block, retry/backoff")
+  Component(resp, "llm/responses_api", "Responses API request/response/SSE translation and async HTTP transport")
+  Component(llmoauth, "lib/llm_oauth", "ChatGptOAuthClient: interactive sign-in, cached token lookup, proactive & 401 refresh, sign-out")
+  Component(oauth, "lib/oauth", "Shared OAuth 2.1 primitives: PKCE S256, loopback redirect, atomic TokenStore, RFC 7591 client, types")
+  Component(mcpoauth, "lib/mcp/oauth", "MCP OAuth 2.1 discovery, step-up auth flow, and re-exports over lib/oauth")
   Component(pb, "SystemPromptBuilder", "with_active_file/dir/selected_files; USER.md injection per library")
   Component(te, "ToolExecutor", "returns (results, Vec<ToolSideEffect>); safe tools parallel / unsafe tools sequential")
 
@@ -305,9 +312,25 @@ C4Component
   Rel(impl, ev, "publishes AgentEvent on Bus<AgentEvent>")
   Rel(mgr, ev, "owns event_bus: Bus<AgentEvent>")
   Rel(impl, llm, "chat completions")
+  Rel(llm, resp, "Responses API transport (ChatGptOAuth)")
+  Rel(llm, llmoauth, "Bearer token & 401 refresh")
+  Rel(llmoauth, oauth, "PKCE S256, loopback redirect, TokenStore")
+  Rel(mcpoauth, oauth, "PKCE S256, loopback redirect, TokenStore")
   Rel(impl, pb, "system prompt")
   Rel(impl, te, "dispatch tools")
 ```
+
+#### Unified LLM Transport & Shared OAuth 2.1 Layer (`src/agent/`)
+
+- **Shared OAuth 2.1 primitives (`src/agent/lib/oauth/`)**: Extracted from the MCP OAuth implementation into a reusable subsystem (`pkce.rs` RFC 7636 `S256` + CSRF `state` and extra-param URL builders, `redirect.rs` RFC 8252 loopback HTTP callback server and browser opener, `store.rs` atomic JSON `TokenStore` with restrictive OS file permissions and provider metadata, `client.rs` RFC 7591 client resolution, and `types.rs` protocol payloads and `OAuthError`). Reused by both `src/agent/lib/mcp/oauth/` (persisting `mcp-oauth-tokens.json`) and `src/agent/lib/llm_oauth/` (persisting `llm-oauth-tokens.json`).
+- **ChatGPT Subscription OAuth (`src/agent/lib/llm_oauth/`)**: `ChatGptOAuthClient` (`openai.rs`) implements the OpenAI / ChatGPT OAuth 2.0 + PKCE sign-in flow (`sign_in`, `get_valid_access_token`, `force_refresh_access_token`, `force_refresh_access_token_if_unchanged`, `sign_out`, `is_signed_in`, `auth_status` -> `LlmAuthStatus`), sharing per-directory instances via `shared_in_dir` so concurrent turns coalesce refreshes behind one lock and persisting any issued `oaiapp_...` dynamic client ID. Interactive sign-in runs asynchronously from the UI (`UserCommand::StartLlmOAuth` -> `BackgroundEvent::LlmAuth(LlmAuthEvent::Completed)`), while background token lookup never launches a browser and fails cleanly with `OAuthError::NotSignedIn` when signed out. Token persistence always uses an injected directory derived from `ConfigStorageHandler::config_dir()` / `config_path` (never hardcoded `%APPDATA%` per `RUST-006` / `RUST-024`), and all token values are redacted in `Debug` output (`NFR-009`).
+- **Responses API wire protocol (`src/agent/llm/responses_api.rs`)**: Pure translation helpers (`build_responses_request`, `parse_responses_json`, `parse_responses_sse`) plus `send_responses_request` bridge FastMD's canonical Chat Completions message, multimodal vision (`image_url` <-> `input_image`), tool schema/call, reasoning, and token-usage formats to the OpenAI Responses API (defaulting to `DEFAULT_OPENAI_RESPONSES_URL` = `https://api.openai.com/v1/responses`, with override support for `DEFAULT_CHATGPT_RESPONSES_URL` = `https://chatgpt.com/backend-api/codex/responses`), supporting both JSON and streaming SSE responses.
+- **Unified `LLMClient` routing (`src/agent/llm_client.rs`)**: `LLMClient` dispatches over `LlmTransport::{OpenAiChatCompletions, ChatGptOAuth}` constructed from `LlmConfig` (`LlmBackendKind::{OpenAiCompatible, ChatGptOAuth}`) via `LLMClient::from_llm_config` / `LLMClient::from_agent_config`. All five LLM completion consumers route through `LLMClient` transparently:
+  - `src/agent/agent_impl.rs` (interactive desktop agent turn loop)
+  - `src/app/agent/batch/executor.rs` (`BatchJobExecutor` concurrent batch runs via `spawn_blocking`)
+  - `src/agent/tools/web/delegate.rs` (`web_delegate` sub-agent research loop)
+  - `src/app/background/vision_processor.rs` (`ImageVisionWorker` multimodal image description)
+  - `src/app/integrations/discord/bot.rs` (`DiscordBot` chat mentions and slash commands)
 
 ## Component Diagram (Level 3) — Tool System
 
@@ -398,7 +421,7 @@ C4Component
   Component(tags, "TagManager", "Subscribes to FileChanged; four workers attempt YAML front-matter extraction")
   Component(watcher, "FileWatcher", "notify 6.0; recursive; auto-watch new dirs")
   Component(pdf, "PdfConverterWorker", "PdfConversionJob queue; pdf_converter_command")
-  Component(vision, "ImageVisionWorker", "process_image: base64 data URL -> vision use_case model")
+  Component(vision, "ImageVisionWorker", "process_image: base64 data URL -> vision use_case model via unified LLMClient (OpenAiChatCompletions or ChatGptOAuth)")
   Component(router, "BusRouter", "PDF manager subscribes before scan; routes eligible PDFs; image routing is feature-gated")
   Component(bgmgr, "BackgroundProcessManager", "VecDeque ring buffer MAX_LOG_ENTRIES=10_000; filter/search/auto_scroll/show_background_logs; log persistence to logs/background-process.log; SharedProcessManager = Arc<Mutex<...>>")
   Component(bgmodels, "models", "BackgroundLogEntry, LogCategory{Indexer,Watcher,PDF Converter,Image Vision,LLM Tools}")
@@ -436,7 +459,7 @@ C4Component
   Component(core, "Bus<T> / BusReader<T>", "Thread-safe MPMC broadcast channel backed by tokio::sync::broadcast (capacity 8192)")
   Component(fev, "FileChanged", "FileChanged{kind Added|Deleted|Changed, files[{path, file_name}]} on Bus<FileChanged> ([REQ-330..334]); FileEventProducer publishes file-only changes")
   Component(dev, "DirectoryChanged", "DirectoryChanged{path, kind Added|Deleted} on Bus<DirectoryChanged> ([REQ-320..322]); DirectoryEventProducer publishes directory-only changes")
-  Component(bev, "BackgroundEvent & Sub-Enums", "Typed UI event wrapper: FsEvent, ProcessEvent, McpAuthEvent (AgentEvent removed — agent events now on Bus<AgentEvent>)")
+  Component(bev, "BackgroundEvent & Sub-Enums", "Typed UI event wrapper: FsEvent, ProcessEvent, McpAuthEvent, LlmAuthEvent (AgentEvent removed — agent events now on Bus<AgentEvent>)")
   Component(cfg_bus, "ConfigArrived & config_bus", "Startup config broadcast; published synchronously by ui_iced::app::build_state (DEC-009); subscribers fall back to AppConfig::default() after CONFIG_ARRIVAL_TIMEOUT (10 s, defense-in-depth)")
   Component(router, "BusRouter", "Subscribes to Bus<FileChanged>; routes eligible .pdf and feature-gated image paths to worker queues")
   Component(tags, "TagManager", "Subscribes to Bus<FileChanged>; a four-thread pool attempts YAML extraction for Added/Changed paths")
@@ -472,6 +495,7 @@ C4Component
   - **`FsEvent`**: `FileParsed { path, tags }`, `DirParsed { path }`, `FileModified { path, tags }`, `FileDeleted { path }`, `Finished`, `FinishedWithoutWatcher`. `DirParsed` has no current crawler producer; directory lifecycle is carried by `Bus<DirectoryChanged>`, while the legacy typed variant and handler remain for compatibility/tests.
   - **`ProcessEvent`**: `LogEntry(BackgroundLogEntry)`, `FileLoaded { path, content }`.
   - **`McpAuthEvent`**: `Completed { server_name, error }`.
+  - **`LlmAuthEvent`**: `Completed { provider, error }` (paired with `UserCommand::StartLlmOAuth` / `SignOutLlmOAuth` for non-blocking ChatGPT OAuth sign-in and sign-out).
 - **`AgentEvent`** (`agent/events.rs`): Agent→UI `Bus<AgentEvent>` broadcast (tokio, capacity 8192). 11 session-tagged variants: `SessionStarted`, `SessionFinished{history}`, `Status(status: AgentStatus)`, `Thinking`, `ContentDelta`, `ToolCallStarted{id,name,args}`, `ToolResult{id,name,result}`, `ToolSideEffect`, `DebugEntry`, `TokenUsage`, `Failed`. Every variant carries `session_id: Uuid`.
 - **`AgentPrompt`** (`agent/events.rs`): UI→agent mpsc input carrying `session_id`, `text`, `active_file/dir`, `selected_files`, `cancel_flag: Arc<AtomicBool>`. The long-lived driver thread blocks on `recv()`.
 - **`ConfigArrived`** (`bus/events/config.rs`): Published once at startup carrying `config: AppConfig`. Enables lazy component initialization and prevents race conditions during startup. In the iced build the publish is synchronous inside `ui_iced::app::build_state` (after `BusReceivers::new`), so every subscriber is already live when the event is sent; a 10 s `CONFIG_ARRIVAL_TIMEOUT` fallback covers a delayed or missed publish.
@@ -490,7 +514,7 @@ C4Component
 3. **UI Inbound Bridge (`ui_iced/subscription.rs` + `ui_iced/update.rs`)**:
     - The bus→`Subscription` bridge owns one stream per bus (`Bus<ConfigArrived>`, `Bus<FileChanged>`, `Bus<DirectoryChanged>`, `Bus<AgentEvent>`) and one for `Task.rx_futures` (`futures::channel::mpsc<BackgroundEvent>`). A dedicated thread forwards `BackgroundEvent` values from the task's Tokio broadcast receiver into that futures channel for iced's executor. Each stream maps its payload to `Message::Inbound(InboundMessage::…)` through the pure `bus_event_to_message` mapper. They are merged with `Subscription::batch` alongside the winit **window lane** (`iced::window::close_requests` / `resize_events`, mapped by the pure `close_request_to_message` / `resize_event_to_message` helpers onto `Message::Window`). With `exit_on_close_request: false` the close lane is the only path to the DEC-006 save-and-close reduction and the resize lane keeps `AppState::viewport` in step with real resizes.
    - A `Lagged(n)` error on any bus is not a disconnect: the stream logs the count and forwards `InboundMessage::EventsDropped { source, count }` so the reducer can surface the loss and re-synchronise on the next valid event ([FMD-067], [FMD-072]).
-   - `reduce_inbound` in `ui_iced/update.rs` applies `FileChanged` and `DirectoryChanged` messages to the orchestrator's `Workspace` projection, then runs `process_file_events` to drain any legacy/catch-up readers; it also calls `drain_agent_event_bus` for `Agent`, `handle_fs_event` / `handle_process_event` / `handle_mcp_auth_event` for `Background`, and the config projection for `ConfigArrived`. The subscription bridge is the live inbound path in the iced build ([FMD-065]).
+   - `reduce_inbound` in `ui_iced/update.rs` applies `FileChanged` and `DirectoryChanged` messages to the orchestrator's `Workspace` projection, then runs `process_file_events` to drain any legacy/catch-up readers; it also calls `drain_agent_event_bus` for `Agent`, `handle_fs_event` / `handle_process_event` / `handle_mcp_auth_event` / `handle_llm_auth_event` for `Background`, and the config projection for `ConfigArrived`. The subscription bridge is the live inbound path in the iced build ([FMD-065]).
    - UI widget state lives in `AgentPanelState` (`ui/agent/panel_state.rs`) plus the reducer-held `OverlayState` / `ViewModels` (`ui_iced/app.rs`): `show_results`, `show_debug_window`, `debug_search_text`, `debug_auto_scroll`, `command_input`, `scroll_to_id`, `active_session_id`.
 
 ### Messaging Actors & Recipients Summary
@@ -499,7 +523,7 @@ C4Component
 |---|---|---|---|---|
 | `Bus<FileChanged>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `FileChanged` | `FileWatcher`, `Indexer`, filesystem commands, agent/tool file operations | `Workspace` / `AppOrchestrator`, PDF-backing tracker, `TagManager`, `BusRouter`, vector search |
 | `Bus<DirectoryChanged>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `DirectoryChanged` | `FileWatcher`, `Indexer`, directory commands | `Workspace` / `AppOrchestrator` |
-| `BackgroundEvent` | `tokio::sync::broadcast` (1024 cap) | `BackgroundEvent` (`Fs`, `Process`, `McpAuth`) | `TagManager` workers, Indexer, `PdfConverterWorker`, `ImageVisionWorker`, MCP Auth Flow | `FastMdApp` (UI thread loop via async bridge) |
+| `BackgroundEvent` | `tokio::sync::broadcast` (1024 cap) | `BackgroundEvent` (`Fs`, `Process`, `McpAuth`, `LlmAuth`) | `TagManager` workers, Indexer, `PdfConverterWorker`, `ImageVisionWorker`, MCP Auth Flow, LLM OAuth Flow | `FastMdApp` (UI thread loop via async bridge) |
 | `Bus<ConfigArrived>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `ConfigArrived` | `ui_iced::app::build_state` (synchronous, DEC-009) | background `Task` thread, MCP config subscriber, subscription bridge → UI reducer |
 | `Bus<AgentEvent>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `AgentEvent` (11 variants) | Agent driver thread (`run_agent`) | `FastMdApp` (UI frame drain → `AgentTranscript` + `AgentSessionManager`) |
 | `AgentPrompt` | `std::sync::mpsc::channel` | `AgentPrompt { session_id, text, cancel_flag, ... }` | `AgentSessionManager::submit_prompt` (UI → agent) | Agent driver thread (`recv()` loop) |
@@ -515,7 +539,7 @@ Cross-cutting modules that the UI, Agent, Tools and Background all depend on.
 C4Component
   title FastMD — Supporting Modules
 
-  Component(cfg, "config", "AppConfig, LlmConfig{model,api_url,api_key,cost,use_case}, JmapClient, CalDavClient, CardDavClient, content_libraries: Vec<ContentLibrary>; load_config, get_config_path; Debug redacts secrets; config_bus / ConfigArrived (tokio broadcast) published synchronously by ui_iced::app::build_state to fan the loaded config out to the background Task thread and the MCP config subscriber on startup. VFS types re-exported from app::vfs for backwards compat.")
+  Component(cfg, "config", "AppConfig, LlmConfig{model,backend:LlmBackendKind,api_url,api_key,oauth_client_id,cost,use_case}, JmapClient, CalDavClient, CardDavClient, content_libraries: Vec<ContentLibrary>; load_config, get_config_path; Debug redacts secrets; config_bus / ConfigArrived (tokio broadcast) published synchronously by ui_iced::app::build_state to fan the loaded config out to the background Task thread and the MCP config subscriber on startup. VFS types re-exported from app::vfs for backwards compat.")
   Component(ev, "file_events", "Bus<FileChanged> (tokio::sync::broadcast, BUS_CAPACITY=8192); FileChanged and FileEventProducer; file-only payload")
   Component(dev, "directory_events", "Bus<DirectoryChanged> (tokio::sync::broadcast, BUS_CAPACITY=8192); DirectoryChanged and DirectoryEventProducer; directory-only payload")
   Component(ws, "watcher/workspace", "Workspace{file_reader, dir_reader, all_files, all_files_set, all_dirs, all_dirs_set, indexing_finished, indexing_finished_handled}; unified file/directory projection")

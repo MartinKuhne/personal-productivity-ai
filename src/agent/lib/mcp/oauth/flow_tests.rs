@@ -390,7 +390,7 @@ fn mock_oauth_server() -> MockHttpServer {
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 /// One request captured by [`MockOAuthServer`].
