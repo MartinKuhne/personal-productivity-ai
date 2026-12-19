@@ -1814,6 +1814,20 @@ fn dispatch_activation(
         return route_command(state, command);
     }
     if let Some(activation) = outcome.activation() {
+        let activated_key = snapshot
+            .as_ref()
+            .and_then(|menu| menu.rows().get(activation.row))
+            .map(|row| row.key());
+        // Intentional inert status/placeholder rows (`KEY_CHATGPT_SIGNING_IN`,
+        // `KEY_NO_MODELS`) stay open with no command by design; do not emit a
+        // false-positive MENU-4004 error when clicked.
+        if matches!(
+            activated_key,
+            Some(crate::ui_iced::hamburger::KEY_CHATGPT_SIGNING_IN)
+                | Some(crate::ui_iced::hamburger::KEY_NO_MODELS)
+        ) {
+            return Vec::new();
+        }
         tracing::error!(
             error_code = menu_codes::ACTIVATION_UNRESOLVED,
             menu = %snapshot
@@ -2663,7 +2677,10 @@ fn apply_background_event(state: &mut AppState, event: &BackgroundEvent) {
 /// bridge owns the inbound path), so the projection the drain would have
 /// performed has to be applied from the payload the bridge delivered.
 fn apply_config_arrival(state: &mut AppState, config: &AppConfig) {
-    let agent_config = config.to_agent_config();
+    let agent_config = match state.app.orchestrator.config_storage.config_dir() {
+        Some(dir) => config.to_agent_config_with_path(dir.join("config.yaml")),
+        None => config.to_agent_config(),
+    };
     state.app.agent_mut().set_agent_config(agent_config);
     state.app.orchestrator.content_libraries = config.content_libraries.clone();
     state.app.orchestrator.selection.tree_dirty = true;

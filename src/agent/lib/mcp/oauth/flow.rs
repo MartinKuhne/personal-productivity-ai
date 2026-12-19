@@ -32,7 +32,7 @@ use super::pkce::{
     AuthorizationUrlInputs, PkcePair, State, build_authorization_url, percent_encode,
 };
 pub use super::redirect::BrowserOverride;
-use super::redirect::{LoopbackServer, open_browser, start};
+use super::redirect::{LoopbackServer, open_browser, sanitize_url_for_log, start};
 use super::store::{StoredToken, TokenStore};
 use super::types::{
     AuthorizationServerMetadata, OAuthError, ProtectedResourceMetadata, TokenResponse,
@@ -231,13 +231,14 @@ pub fn run_flow(
     })
     .map_err(|e| OAuthError::Internal(format!("build authorization url: {e}")))?;
 
+    let safe_auth_url = sanitize_url_for_log(&auth_url);
     tracing::info!(
         mcp_server = %resource,
         issuer = %as_metadata.issuer,
         client_id = %client.client_id,
-        authorization_url = %auth_url,
+        authorization_endpoint = %safe_auth_url,
         redirect_uri = %redirect_uri,
-        "starting OAuth authorization flow — open this URL in browser if auto-open fails"
+        "starting OAuth authorization flow"
     );
 
     // Step 7: open the browser. Best-effort: if the browser fails
@@ -250,14 +251,14 @@ pub fn run_flow(
         if let Err(e) = override_fn(&auth_url) {
             tracing::warn!(
                 error = %e,
-                authorization_url = %auth_url,
+                authorization_endpoint = %safe_auth_url,
                 "browser override returned an error"
             );
         }
     } else if let Err(e) = open_browser(&auth_url) {
         tracing::warn!(
             error = %e,
-            authorization_url = %auth_url,
+            authorization_endpoint = %safe_auth_url,
             "failed to open browser; user must navigate manually"
         );
     }

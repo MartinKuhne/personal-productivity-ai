@@ -324,9 +324,8 @@ impl DiscordBot {
 }
 
 impl BotHandles {
-    /// Run the LLM to completion off the async runtime (the underlying
-    /// `LLMClient::chat_completion` uses blocking `reqwest`). Returns a
-    /// user-facing string (either the LLM content or an error message).
+    /// Run the LLM to completion asynchronously via [`LLMClient::chat_completion_async`].
+    /// Returns a user-facing string (either the LLM content or an error message).
     async fn llm_complete(&self, messages: Vec<(Role, String)>) -> String {
         let Some(llm) = &self.llm_client else {
             tracing::warn!(name = "discord.llm.no_model", "No LLM model configured");
@@ -341,13 +340,10 @@ impl BotHandles {
                 .to_string();
         }
 
-        let llm = llm.clone();
         let openai_messages = messages_to_openai(&messages);
         let tools = serde_json::Value::Array(Vec::new());
-        match tokio::task::spawn_blocking(move || llm.chat_completion(&openai_messages, &tools))
-            .await
-        {
-            Ok(Ok(resp)) => {
+        match llm.chat_completion_async(&openai_messages, &tools).await {
+            Ok(resp) => {
                 if let Some(usage) = resp.get("usage") {
                     if let Some(info) = parse_usage_block(usage) {
                         tracing::info!(
@@ -365,16 +361,17 @@ impl BotHandles {
                 }
                 extract_llm_content(&resp)
             }
-            Ok(Err(e)) => {
-                tracing::error!(name = "discord.llm.error", error = %e, "LLM request failed");
+            Err(e) => {
+                tracing::error!(
+                    name = "discord.llm.error",
+                    error_code = crate::error_codes::discord::COMMAND_FAILED,
+                    error = %e,
+                    "LLM request failed"
+                );
                 format!(
                     "I encountered an error contacting the LLM: {}",
                     e.user_message()
                 )
-            }
-            Err(e) => {
-                tracing::error!(name = "discord.llm.panic", error = %e, "LLM blocking task panicked");
-                "I encountered an internal error while contacting the LLM.".to_string()
             }
         }
     }

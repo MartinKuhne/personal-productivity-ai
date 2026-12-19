@@ -1418,7 +1418,7 @@ fn test_run_agent_chatgpt_oauth_end_to_end_multi_turn_tool_call_and_sse() {
 
     let req1: serde_json::Value = requests[0].body_json().unwrap();
     assert_eq!(req1["model"], "gpt-5");
-    assert_eq!(req1["stream"], true);
+    assert_eq!(req1["stream"], false);
     assert_eq!(req1["instructions"], "You are FastMD test assistant.");
     assert!(
         req1["tools"].as_array().is_some_and(|a| !a.is_empty()),

@@ -151,7 +151,7 @@ models:
       - vision
     # Optional overrides (omit to use defaults):
     # oauth_client_id: "dynamic_agent_client"
-    # api_url: "https://chatgpt.com/backend-api/codex/responses"
+    # api_url: "https://api.openai.com/v1/responses"
 
   # ChatGPT subscriptions do not support embeddings — pair with a local
   # Ollama or LM Studio model if you use semantic vector search.
@@ -167,10 +167,10 @@ models:
 - **Optional fields**:
   - `api_key` is not required when `backend: "chatgpt_oauth"` is set.
   - `oauth_client_id` defaults to `"dynamic_agent_client"` when omitted.
-  - `api_url` defaults to `https://chatgpt.com/backend-api/codex/responses` when omitted; set it only if you need to target a custom Responses API endpoint (for example, `https://api.openai.com/v1/responses`).
+  - `api_url` defaults to `https://api.openai.com/v1/responses` when omitted (matching the RFC 8707 `https://api.openai.com/v1` resource scope); set it only if you need to target a custom Responses API endpoint (for example, `https://chatgpt.com/backend-api/codex/responses`).
 - **Signing in and signing out**:
   - Once at least one `chatgpt_oauth` model is configured, open **`☰ menu → Chat models → Sign in with ChatGPT...`**. FastMD opens your system browser to complete the OAuth 2.0 + PKCE sign-in and captures the callback on a local loopback port (`127.0.0.1`).
-  - Access and refresh tokens are persisted locally in `llm-oauth-tokens.json` alongside your `config.yaml` (for example, `%APPDATA%\fastmd\llm-oauth-tokens.json` on Windows) with restrictive OS file permissions (`0600` on POSIX; user-restricted ACL on Windows).
+  - Access and refresh tokens are persisted locally in `llm-oauth-tokens.json` alongside your `config.yaml` (for example, `%APPDATA%\fastmd\llm-oauth-tokens.json` on Windows) with restrictive OS file permissions (`0600` on POSIX; owner-only Full Control ACL via `icacls` on Windows).
   - Tokens refresh automatically in the background when expired; FastMD never opens a browser automatically during a chat turn.
   - To revoke the local session and delete stored tokens, select **`☰ menu → Chat models → Sign out of ChatGPT`**.
 - **Consumer plan rate limits**:

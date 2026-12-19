@@ -875,8 +875,8 @@ impl TopBarViewModel {
                 .orchestrator
                 .background_manager
                 .lock()
-                .unwrap()
-                .show_background_logs,
+                .map(|guard| guard.show_background_logs)
+                .unwrap_or(false),
             show_agent_debug: app.orchestrator.agent_panel_state.show_debug_window,
             chatgpt_oauth_configured,
             chatgpt_signed_in,

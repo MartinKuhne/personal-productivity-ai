@@ -8,9 +8,10 @@
 //!
 //! Unit tests live in the sibling `openai_tests.rs` sidecar.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -19,7 +20,7 @@ use url::Url;
 use crate::lib::oauth::{
     AuthorizationUrlInputs, BrowserOverride, LoopbackServer, OAuthError, OAuthErrorBody, PkcePair,
     State, StoredToken, TokenResponse, TokenStore, build_authorization_url_with_extra_params,
-    open_browser, percent_encode, start_loopback,
+    open_browser, percent_encode, sanitize_url_for_log, start_loopback,
 };
 use crate::strings::{
     ERR_CHATGPT_AUTH_EXPIRED, ERR_CHATGPT_NO_REFRESH_TOKEN, ERR_CHATGPT_RATE_LIMITED,
@@ -75,8 +76,45 @@ pub const ERR_CODE_OAUTH_STORE_FAILED: &str = "LLM-OAUTH-4005";
 /// Metadata key used in [`TokenStore`] to persist the stable host identifier URN.
 const METADATA_KEY_HOST_ID: &str = "ext_agent_host_id";
 
+/// Metadata key used in [`TokenStore`] to persist the permanent `client_id`
+/// issued by OpenAI during `dynamic_agent_client` registration (e.g. `oaiapp_...`).
+const METADATA_KEY_ISSUED_CLIENT_ID: &str = "openai_issued_client_id";
+
 /// Default HTTP request timeout for token exchange and refresh requests.
 const DEFAULT_TOKEN_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Process-wide pooled HTTP client shared across [`ChatGptOAuthClient`] instances.
+static SHARED_OAUTH_HTTP: OnceLock<reqwest::Client> = OnceLock::new();
+
+fn shared_oauth_http_client() -> reqwest::Client {
+    SHARED_OAUTH_HTTP
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(DEFAULT_TOKEN_HTTP_TIMEOUT)
+                .build()
+                .expect("reqwest::Client builder should not fail with default configuration")
+        })
+        .clone()
+}
+
+/// Cache key identifying a shared [`ChatGptOAuthClient`] instance in the
+/// process-wide registry so concurrent LLM turns and UI sign-in/sign-out share
+/// the same [`TokenStore`] and `refresh_lock`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SharedClientKey {
+    dir: PathBuf,
+    authorize_endpoint: String,
+    token_endpoint: String,
+    client_id: String,
+    resource: String,
+}
+
+static SHARED_CLIENTS: OnceLock<StdMutex<HashMap<SharedClientKey, Arc<ChatGptOAuthClient>>>> =
+    OnceLock::new();
+
+fn canonical_dir_key(dir: &Path) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
 
 /// Current authentication status for an OAuth-backed LLM provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,27 +232,65 @@ impl ChatGptOAuthClient {
         Ok(Self::with_store(Arc::new(store), config))
     }
 
+    /// Return a process-wide shared [`Arc<ChatGptOAuthClient>`] for `(dir, config)`.
+    ///
+    /// Sharing the client instance ensures concurrent LLM turns coalesce token
+    /// refreshes behind the same `refresh_lock` (preventing OAuth 2.1 one-time
+    /// refresh-token rotation races) and immediately observe UI sign-in/sign-out
+    /// updates. When test-only `loopback_override` or `browser_override` seams
+    /// are populated, a fresh uncached instance is returned instead.
+    pub fn shared_in_dir(dir: &Path, config: ChatGptOAuthConfig) -> Result<Arc<Self>, OAuthError> {
+        if config.loopback_override.is_some() || config.browser_override.is_some() {
+            return Ok(Arc::new(Self::open_in_dir(dir, config)?));
+        }
+        let key = SharedClientKey {
+            dir: canonical_dir_key(dir),
+            authorize_endpoint: config.authorize_endpoint.clone(),
+            token_endpoint: config.token_endpoint.clone(),
+            client_id: config.client_id.clone(),
+            resource: config.resource.clone(),
+        };
+        let registry = SHARED_CLIENTS.get_or_init(|| StdMutex::new(HashMap::new()));
+        let mut guard = registry.lock().map_err(|_| {
+            tracing::error!(
+                name = "llm_oauth.openai.registry_poisoned",
+                error_code = ERR_CODE_OAUTH_STORE_FAILED,
+                provider = OPENAI_CHATGPT_PROVIDER_KEY,
+                "shared ChatGPT OAuth client registry lock poisoned"
+            );
+            OAuthError::Internal("shared ChatGPT OAuth client registry lock poisoned".to_owned())
+        })?;
+        if let Some(existing) = guard.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        let client = Arc::new(Self::open_in_dir(dir, config)?);
+        guard.insert(key, Arc::clone(&client));
+        Ok(client)
+    }
+
     /// Build a client backed by an existing [`TokenStore`] (on-disk or in-memory).
     pub fn with_store(store: Arc<TokenStore>, config: ChatGptOAuthConfig) -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(DEFAULT_TOKEN_HTTP_TIMEOUT)
-            .build()
-            .expect("reqwest::Client builder should not fail with default configuration");
         Self {
             store,
             config,
-            http,
+            http: shared_oauth_http_client(),
             refresh_lock: Arc::new(AsyncMutex::new(())),
         }
     }
 
     /// Run the interactive OAuth 2.0 + PKCE (`S256`) sign-in flow and persist
     /// the resulting token in the store under [`OPENAI_CHATGPT_PROVIDER_KEY`].
+    #[tracing::instrument(
+        skip_all,
+        name = "llm_oauth.openai.sign_in",
+        fields(provider = OPENAI_CHATGPT_PROVIDER_KEY)
+    )]
     pub async fn sign_in(&self) -> Result<StoredToken, OAuthError> {
         validate_endpoint_url(&self.config.authorize_endpoint, "authorization").map_err(|err| {
             tracing::error!(
+                name = "llm_oauth.openai.invalid_auth_endpoint",
                 error_code = ERR_CODE_OAUTH_SIGN_IN_FAILED,
-                endpoint = %self.config.authorize_endpoint,
+                endpoint = %sanitize_url_for_log(&self.config.authorize_endpoint),
                 error = %err,
                 "invalid OpenAI authorization endpoint"
             );
@@ -222,8 +298,9 @@ impl ChatGptOAuthClient {
         })?;
         validate_endpoint_url(&self.config.token_endpoint, "token").map_err(|err| {
             tracing::error!(
+                name = "llm_oauth.openai.invalid_token_endpoint",
                 error_code = ERR_CODE_OAUTH_TOKEN_EXCHANGE_FAILED,
-                endpoint = %self.config.token_endpoint,
+                endpoint = %sanitize_url_for_log(&self.config.token_endpoint),
                 error = %err,
                 "invalid OpenAI token endpoint"
             );
@@ -247,7 +324,8 @@ impl ChatGptOAuthClient {
         let redirect_uri = server.redirect_uri.clone();
 
         let scope_str = join_scopes(&self.config.scopes);
-        let extra_owned = self.dynamic_client_extra_params()?;
+        let (auth_client_id, is_initial_dynamic) = self.effective_client_id();
+        let extra_owned = self.dynamic_client_extra_params(is_initial_dynamic)?;
         let extra_refs: Vec<(&str, &str)> = extra_owned
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -256,7 +334,7 @@ impl ChatGptOAuthClient {
         let auth_url = build_authorization_url_with_extra_params(
             &AuthorizationUrlInputs {
                 authorization_endpoint: &self.config.authorize_endpoint,
-                client_id: &self.config.client_id,
+                client_id: &auth_client_id,
                 redirect_uri: &redirect_uri,
                 state: state.as_str(),
                 pkce: &pkce,
@@ -277,27 +355,32 @@ impl ChatGptOAuthClient {
         self.launch_browser(&auth_url).await;
 
         let callback_server = server.clone();
-        let params = tokio::task::spawn_blocking(move || callback_server.wait_for_code())
-            .await
-            .map_err(|err| {
-                let oauth_err = OAuthError::Internal(format!(
-                    "{ERR_CHATGPT_SIGN_IN_FAILED} (callback task join error: {err})"
-                ));
-                tracing::error!(
-                    error_code = ERR_CODE_OAUTH_SIGN_IN_FAILED,
-                    error = %oauth_err,
-                    "loopback callback wait task panicked"
-                );
-                oauth_err
-            })?
-            .map_err(|err| {
-                tracing::error!(
-                    error_code = ERR_CODE_OAUTH_SIGN_IN_FAILED,
-                    error = %err,
-                    "ChatGPT OAuth callback failed"
-                );
-                err
-            })?;
+        let callback_span =
+            tracing::info_span!("llm_oauth.openai.await_callback", port = server.port);
+        let params = tokio::task::spawn_blocking(move || {
+            let _enter = callback_span.entered();
+            callback_server.wait_for_code()
+        })
+        .await
+        .map_err(|err| {
+            let oauth_err = OAuthError::Internal(format!(
+                "{ERR_CHATGPT_SIGN_IN_FAILED} (callback task join error: {err})"
+            ));
+            tracing::error!(
+                error_code = ERR_CODE_OAUTH_SIGN_IN_FAILED,
+                error = %oauth_err,
+                "loopback callback wait task panicked"
+            );
+            oauth_err
+        })?
+        .map_err(|err| {
+            tracing::error!(
+                error_code = ERR_CODE_OAUTH_SIGN_IN_FAILED,
+                error = %err,
+                "ChatGPT OAuth callback failed"
+            );
+            err
+        })?;
 
         if params.state != state.as_str() {
             tracing::error!(
@@ -308,14 +391,38 @@ impl ChatGptOAuthClient {
             return Err(OAuthError::StateMismatch);
         }
 
+        // In OpenAI's dynamic_agent_client flow, the redirect callback may return
+        // a permanent issued `client_id` (e.g. `oaiapp_...`) which MUST be used
+        // for the code exchange and persisted for subsequent refreshes/re-logins.
+        let exchange_client_id = if self.config.client_id == DEFAULT_OPENAI_CLIENT_ID {
+            if let Some((_, issued)) = params
+                .extras
+                .iter()
+                .find(|(k, v)| k == "client_id" && !v.trim().is_empty())
+            {
+                self.store
+                    .set_metadata(METADATA_KEY_ISSUED_CLIENT_ID, issued.clone());
+                issued.clone()
+            } else {
+                auth_client_id
+            }
+        } else {
+            auth_client_id
+        };
+
         let token_response = self
-            .exchange_code(&redirect_uri, &params.code, &pkce.verifier)
+            .exchange_code(
+                &redirect_uri,
+                &params.code,
+                &pkce.verifier,
+                &exchange_client_id,
+            )
             .await?;
 
         let stored = StoredToken::from_response(
             &token_response,
             SystemTime::now(),
-            Some(self.config.client_id.clone()),
+            Some(exchange_client_id),
             issuer_origin(&self.config.token_endpoint),
         );
         self.persist_token(stored.clone())?;
@@ -362,6 +469,28 @@ impl ChatGptOAuthClient {
     /// Persists the updated token while preserving the prior `refresh_token`
     /// if the authorization server does not rotate it.
     pub async fn force_refresh_access_token(&self) -> Result<String, OAuthError> {
+        self.force_refresh_access_token_with_rejected(None).await
+    }
+
+    /// Force-refresh the access token after `rejected_token` received HTTP 401,
+    /// coalescing concurrent 401 callers behind `refresh_lock`.
+    ///
+    /// If another caller already refreshed the token while we waited for the
+    /// lock (so the stored token differs from `rejected_token` and is not
+    /// expired), returns the newly stored access token without issuing a
+    /// duplicate refresh request.
+    pub async fn force_refresh_access_token_if_unchanged(
+        &self,
+        rejected_token: &str,
+    ) -> Result<String, OAuthError> {
+        self.force_refresh_access_token_with_rejected(Some(rejected_token))
+            .await
+    }
+
+    async fn force_refresh_access_token_with_rejected(
+        &self,
+        rejected_token: Option<&str>,
+    ) -> Result<String, OAuthError> {
         let _guard = self.refresh_lock.lock().await;
         let Some(stored) = self.store.get(OPENAI_CHATGPT_PROVIDER_KEY) else {
             tracing::error!(
@@ -371,6 +500,12 @@ impl ChatGptOAuthClient {
             );
             return Err(OAuthError::NotSignedIn);
         };
+        if let Some(bad) = rejected_token
+            && stored.access_token != bad
+            && !stored.is_expired(SystemTime::now(), self.store.skew())
+        {
+            return Ok(stored.access_token);
+        }
         self.refresh_locked(&stored).await
     }
 
@@ -405,14 +540,32 @@ impl ChatGptOAuthClient {
         }
     }
 
+    /// Resolve the `client_id` to send during authorization and whether this is
+    /// an initial `dynamic_agent_client` registration (which includes
+    /// `agent_name_hint`).
+    fn effective_client_id(&self) -> (String, bool) {
+        if self.config.client_id == DEFAULT_OPENAI_CLIENT_ID {
+            if let Some(issued) = self.store.get_metadata(METADATA_KEY_ISSUED_CLIENT_ID)
+                && !issued.trim().is_empty()
+            {
+                return (issued, false);
+            }
+            return (self.config.client_id.clone(), true);
+        }
+        (self.config.client_id.clone(), false)
+    }
+
     /// Build extra authorization URL parameters required by OpenAI's
     /// `dynamic_agent_client`.
-    fn dynamic_client_extra_params(&self) -> Result<Vec<(String, String)>, OAuthError> {
+    fn dynamic_client_extra_params(
+        &self,
+        include_agent_name_hint: bool,
+    ) -> Result<Vec<(String, String)>, OAuthError> {
         if self.config.client_id != DEFAULT_OPENAI_CLIENT_ID {
             return Ok(Vec::new());
         }
         let mut extras = Vec::with_capacity(2);
-        if !self.config.agent_name_hint.trim().is_empty() {
+        if include_agent_name_hint && !self.config.agent_name_hint.trim().is_empty() {
             extras.push((
                 "agent_name_hint".to_owned(),
                 self.config.agent_name_hint.clone(),
@@ -466,7 +619,9 @@ impl ChatGptOAuthClient {
                 );
             }
             Err(join_err) => {
-                tracing::warn!(
+                tracing::error!(
+                    name = "llm_oauth.openai.browser_task_panicked",
+                    error_code = ERR_CODE_OAUTH_SIGN_IN_FAILED,
                     error = %join_err,
                     "browser launch task panicked during ChatGPT OAuth"
                 );
@@ -480,12 +635,13 @@ impl ChatGptOAuthClient {
         redirect_uri: &str,
         code: &str,
         code_verifier: &str,
+        client_id: &str,
     ) -> Result<TokenResponse, OAuthError> {
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
             ("redirect_uri", redirect_uri),
-            ("client_id", &self.config.client_id),
+            ("client_id", client_id),
             ("code_verifier", code_verifier),
         ];
         if !self.config.resource.trim().is_empty() {
@@ -530,8 +686,9 @@ impl ChatGptOAuthClient {
 
         validate_endpoint_url(&self.config.token_endpoint, "token").map_err(|err| {
             tracing::error!(
+                name = "llm_oauth.openai.invalid_refresh_endpoint",
                 error_code = ERR_CODE_OAUTH_REFRESH_FAILED,
-                endpoint = %self.config.token_endpoint,
+                endpoint = %sanitize_url_for_log(&self.config.token_endpoint),
                 error = %err,
                 "invalid OpenAI token endpoint during refresh"
             );
@@ -556,6 +713,19 @@ impl ChatGptOAuthClient {
             .await
             .map_err(|err| match err {
                 OAuthError::OAuth { body, .. } => {
+                    // Permanent revocation / expired refresh token: clear the dead
+                    // session so the UI immediately offers Sign In again.
+                    if body.error == "invalid_grant"
+                        && let Err(store_err) = self.store.remove(OPENAI_CHATGPT_PROVIDER_KEY)
+                    {
+                        tracing::error!(
+                            name = "llm_oauth.openai.invalid_grant_cleanup_failed",
+                            error_code = ERR_CODE_OAUTH_STORE_FAILED,
+                            provider = OPENAI_CHATGPT_PROVIDER_KEY,
+                            error = %store_err,
+                            "failed to clear revoked ChatGPT OAuth token from store"
+                        );
+                    }
                     let detail = match &body.error_description {
                         Some(desc) => {
                             format!("{} ({}: {desc})", ERR_CHATGPT_AUTH_EXPIRED, body.error)
@@ -603,12 +773,23 @@ impl ChatGptOAuthClient {
 
     /// POST an `application/x-www-form-urlencoded` request to `token_endpoint`
     /// and parse the resulting [`TokenResponse`].
+    #[tracing::instrument(
+        skip_all,
+        name = "llm_oauth.openai.token_request",
+        fields(
+            grant = %grant,
+            endpoint = %sanitize_url_for_log(&self.config.token_endpoint),
+            http.status_code = tracing::field::Empty,
+            elapsed_ms = tracing::field::Empty
+        )
+    )]
     async fn send_token_request(
         &self,
         form: &[(&str, &str)],
         grant: &str,
         error_code: &'static str,
     ) -> Result<TokenResponse, OAuthError> {
+        let started = std::time::Instant::now();
         let encoded_body = encode_form(form);
         let response = self
             .http
@@ -619,7 +800,9 @@ impl ChatGptOAuthClient {
             .send()
             .await
             .map_err(|err| {
+                tracing::Span::current().record("elapsed_ms", started.elapsed().as_millis() as u64);
                 tracing::error!(
+                    name = "llm_oauth.openai.token_transport_failed",
                     error_code = error_code,
                     grant = grant,
                     error = %err,
@@ -629,8 +812,11 @@ impl ChatGptOAuthClient {
             })?;
 
         let status = response.status();
+        tracing::Span::current().record("http.status_code", status.as_u16());
+        tracing::Span::current().record("elapsed_ms", started.elapsed().as_millis() as u64);
         let body_text = response.text().await.map_err(|err| {
             tracing::error!(
+                name = "llm_oauth.openai.token_body_read_failed",
                 error_code = error_code,
                 grant = grant,
                 status = status.as_u16(),
@@ -642,6 +828,7 @@ impl ChatGptOAuthClient {
 
         if status.as_u16() == 429 {
             tracing::error!(
+                name = "llm_oauth.openai.token_rate_limited",
                 error_code = error_code,
                 grant = grant,
                 status = 429u16,
@@ -657,10 +844,12 @@ impl ChatGptOAuthClient {
                 && let Some(oauth_err) = OAuthErrorBody::from_json(&value)
             {
                 tracing::error!(
+                    name = "llm_oauth.openai.token_error_envelope",
                     error_code = error_code,
                     grant = grant,
                     status = status.as_u16(),
                     oauth_error = %oauth_err.error,
+                    error_description = oauth_err.error_description.as_deref().unwrap_or(""),
                     "ChatGPT OAuth token endpoint returned error envelope"
                 );
                 return Err(OAuthError::OAuth {
@@ -669,6 +858,7 @@ impl ChatGptOAuthClient {
                 });
             }
             tracing::error!(
+                name = "llm_oauth.openai.token_http_error",
                 error_code = error_code,
                 grant = grant,
                 status = status.as_u16(),
@@ -682,6 +872,7 @@ impl ChatGptOAuthClient {
 
         let value: serde_json::Value = serde_json::from_str(&body_text).map_err(|err| {
             tracing::error!(
+                name = "llm_oauth.openai.token_malformed_json",
                 error_code = error_code,
                 grant = grant,
                 error = %err,
@@ -692,9 +883,11 @@ impl ChatGptOAuthClient {
 
         if let Some(oauth_err) = OAuthErrorBody::from_json(&value) {
             tracing::error!(
+                name = "llm_oauth.openai.token_error_envelope_2xx",
                 error_code = error_code,
                 grant = grant,
                 oauth_error = %oauth_err.error,
+                error_description = oauth_err.error_description.as_deref().unwrap_or(""),
                 "ChatGPT OAuth token endpoint returned error envelope with 2xx status"
             );
             return Err(OAuthError::OAuth {
@@ -738,8 +931,9 @@ fn validate_endpoint_url(url: &str, label: &str) -> Result<(), OAuthError> {
     {
         Ok(())
     } else {
+        let safe_url = sanitize_url_for_log(url);
         Err(OAuthError::SpecViolation(format!(
-            "{label} endpoint '{url}' must use https://"
+            "{label} endpoint '{safe_url}' must use https://"
         )))
     }
 }

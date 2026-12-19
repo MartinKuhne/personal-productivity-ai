@@ -399,3 +399,156 @@ async fn test_process_image_sends_multimodal_payload_via_llm_client_without_tool
         .unwrap();
     assert!(url.starts_with("data:image/webp;base64,"));
 }
+
+#[tokio::test]
+async fn test_process_image_chatgpt_oauth_happy_path_writes_markdown_and_publishes_added_event() {
+    use crate::agent::lib::llm_oauth::{LLM_TOKEN_STORE_FILE_NAME, OPENAI_CHATGPT_PROVIDER_KEY};
+    use crate::agent::lib::oauth::{StoredToken, TokenStore};
+    use crate::bus::events::file::FileChangedKind;
+    use crate::config::LlmBackendKind;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", "Bearer vision-oauth-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "# Vision via ChatGPT OAuth"}]
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let store = TokenStore::open_named(temp_dir.path(), LLM_TOKEN_STORE_FILE_NAME).unwrap();
+    let future_exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3600;
+    store.put(
+        OPENAI_CHATGPT_PROVIDER_KEY,
+        StoredToken {
+            access_token: "vision-oauth-token".to_string(),
+            token_type: "Bearer".to_string(),
+            expires_at: Some(future_exp),
+            refresh_token: Some("rt-vision".to_string()),
+            scope: vec!["openid".to_string()],
+            client_id: None,
+            issuer: None,
+        },
+    );
+    store.flush().unwrap();
+
+    let image_path = temp_dir.path().join("chart.png");
+    std::fs::write(&image_path, b"png-bytes").unwrap();
+    let md_path = temp_dir.path().join("chart.md");
+
+    let mut config = AppConfig::default();
+    config.models.insert(
+        "chatgpt_vision".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: format!("{}/v1/responses", server.uri()),
+            api_key: String::new(),
+            use_case: vec!["vision".to_string()],
+            ..Default::default()
+        },
+    );
+
+    let file_bus = Bus::new();
+    let file_rx = file_bus.subscribe();
+    let producer = FileEventProducer::new(file_bus);
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+
+    process_image_with_token_store_dir(
+        ImageJob {
+            image_path,
+            md_path: md_path.clone(),
+        },
+        config,
+        BackgroundEventSender::new(tx),
+        &producer,
+        Some(temp_dir.path().to_path_buf()),
+    )
+    .await
+    .expect("ChatGptOAuth vision request must succeed");
+
+    assert_eq!(
+        std::fs::read_to_string(&md_path).unwrap(),
+        "# Vision via ChatGPT OAuth"
+    );
+    let event = file_rx.try_recv().expect("must publish FileChanged event");
+    assert_eq!(event.kind, FileChangedKind::Added);
+    assert!(
+        event.files.iter().any(|entry| entry.path == md_path),
+        "expected {md_path:?} in {:?}",
+        event.files
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    let req_body: serde_json::Value = requests[0].body_json().unwrap();
+    assert!(req_body.get("tools").is_none());
+    assert_eq!(req_body["input"][0]["content"][0]["type"], "input_text");
+    assert_eq!(req_body["input"][0]["content"][1]["type"], "input_image");
+    assert!(
+        req_body["input"][0]["content"][1]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+}
+
+#[tokio::test]
+async fn test_process_image_default_token_store_dir_is_shielded_in_tests() {
+    use crate::config::LlmBackendKind;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let image_path = temp_dir.path().join("shielded.png");
+    std::fs::write(&image_path, b"png").unwrap();
+
+    let mut config = AppConfig::default();
+    config.models.insert(
+        "chatgpt_vision".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            api_url: format!("{}/v1/responses", server.uri()),
+            use_case: vec!["vision".to_string()],
+            ..Default::default()
+        },
+    );
+
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let err = process_image(
+        ImageJob {
+            image_path,
+            md_path: temp_dir.path().join("shielded.md"),
+        },
+        config,
+        BackgroundEventSender::new(tx),
+        &noop_producer(),
+    )
+    .await
+    .expect_err("default process_image under test must shield token_store_dir to None");
+    assert!(err.contains(crate::agent::strings::ERR_CHATGPT_NOT_SIGNED_IN));
+}

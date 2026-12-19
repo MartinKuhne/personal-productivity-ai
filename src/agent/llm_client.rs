@@ -12,7 +12,7 @@ use crate::events::TokenUsageInfo;
 use crate::lib::llm_oauth::{ChatGptOAuthClient, ChatGptOAuthConfig};
 use crate::lib::oauth::OAuthError;
 use crate::llm::responses_api::{
-    DEFAULT_CHATGPT_RESPONSES_URL, build_responses_request, send_responses_request,
+    DEFAULT_OPENAI_RESPONSES_URL, build_responses_request, send_responses_request,
 };
 use crate::strings::{
     ERR_CHATGPT_AUTH_EXPIRED, ERR_CHATGPT_NOT_SIGNED_IN, ERR_CHATGPT_RATE_LIMITED,
@@ -38,6 +38,15 @@ pub const ERR_CODE_CHATGPT_AUTH_EXPIRED: &str = "LLM-CLIENT-4003";
 
 /// `[NFR-004]` error code emitted when the ChatGPT Responses API returns HTTP 429 rate limiting.
 pub const ERR_CODE_CHATGPT_RATE_LIMITED: &str = "LLM-CLIENT-4004";
+
+/// `[NFR-004]` error code emitted when an OpenAI-compatible HTTP completion request fails.
+pub const ERR_CODE_OPENAI_HTTP: &str = "LLM-CLIENT-4005";
+
+/// `[NFR-004]` error code emitted when an OpenAI-compatible completion response fails JSON parsing.
+pub const ERR_CODE_OPENAI_PARSE: &str = "LLM-CLIENT-4006";
+
+/// `[NFR-004]` error code emitted on LLM transport, HTTP client build, or worker thread failure.
+pub const ERR_CODE_OPENAI_TRANSPORT: &str = "LLM-CLIENT-4007";
 
 /// Parse an OpenAI- or Anthropic-shaped `usage` JSON object into [`TokenUsageInfo`].
 pub fn parse_usage_block(usage: &serde_json::Value) -> Option<TokenUsageInfo> {
@@ -111,7 +120,7 @@ impl std::fmt::Debug for LlmTransport {
         match self {
             Self::OpenAiChatCompletions { api_url, .. } => f
                 .debug_struct("OpenAiChatCompletions")
-                .field("api_url", api_url)
+                .field("api_url", &crate::lib::oauth::sanitize_url_for_log(api_url))
                 .field("api_key", &REDACTED)
                 .finish(),
             Self::ChatGptOAuth {
@@ -120,7 +129,12 @@ impl std::fmt::Debug for LlmTransport {
                 token_store_dir,
             } => f
                 .debug_struct("ChatGptOAuth")
-                .field("endpoint_url", endpoint_url)
+                .field(
+                    "endpoint_url",
+                    &endpoint_url
+                        .as_deref()
+                        .map(crate::lib::oauth::sanitize_url_for_log),
+                )
                 .field("oauth_client_id", oauth_client_id)
                 .field("token_store_dir", token_store_dir)
                 .finish(),
@@ -245,12 +259,17 @@ impl LLMClient {
         } else if let Some((_key, cfg)) = config.model_for_use_case("chat") {
             cfg
         } else {
-            config.models().values().next()?
+            config
+                .models()
+                .iter()
+                .min_by_key(|(key, _)| key.as_str())
+                .map(|(_, cfg)| cfg)?
         };
         let token_store_dir = config
             .config_path()
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
+            .filter(|p| !(is_running_under_test_runner() && is_platform_default_config_dir(p)))
             .map(Path::to_path_buf);
         Some(Self::from_llm_config(
             model_cfg,
@@ -296,12 +315,22 @@ impl LLMClient {
     }
 
     /// Execute a chat completion request asynchronously over the configured transport.
+    #[tracing::instrument(
+        skip_all,
+        name = "agent.llm.chat_completion",
+        fields(
+            backend = ?self.backend_kind(),
+            model = %self.model_name,
+            elapsed_ms = tracing::field::Empty
+        )
+    )]
     pub async fn chat_completion_async(
         &self,
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
-        match &self.transport {
+        let started = std::time::Instant::now();
+        let result = match &self.transport {
             LlmTransport::OpenAiChatCompletions { api_url, api_key } => {
                 self.chat_completion_openai_async(api_url, api_key, messages, tools)
                     .await
@@ -320,20 +349,50 @@ impl LLMClient {
                 )
                 .await
             }
-        }
+        };
+        tracing::Span::current().record("elapsed_ms", started.elapsed().as_millis() as u64);
+        result
     }
 
     /// Execute a chat completion request synchronously by driving
-    /// [`Self::chat_completion_async`] on the shared tokio runtime.
+    /// [`Self::chat_completion_async`] safely whether called from a plain OS
+    /// thread, a multi-threaded Tokio worker, or a current-thread Tokio runtime.
     pub fn chat_completion(
         &self,
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
-        get_runtime().block_on(self.chat_completion_async(messages, tools))
+        match tokio::runtime::Handle::try_current() {
+            Err(_) => get_runtime().block_on(self.chat_completion_async(messages, tools)),
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| {
+                    handle.block_on(self.chat_completion_async(messages, tools))
+                })
+            }
+            Ok(_) => std::thread::scope(|scope| {
+                scope
+                    .spawn(|| get_runtime().block_on(self.chat_completion_async(messages, tools)))
+                    .join()
+                    .map_err(|_| {
+                        AgentError::RuntimeError(
+                            "LLM completion worker thread panicked".to_string(),
+                        )
+                    })?
+            }),
+        }
     }
 
     /// Execute an OpenAI-compatible `/chat/completions` request with retry and backoff.
+    #[tracing::instrument(
+        skip_all,
+        name = "agent.llm.openai_chat_completions",
+        fields(
+            endpoint = %crate::lib::oauth::sanitize_url_for_log(api_url.trim_matches('"')),
+            model = %self.model_name,
+            http.status_code = tracing::field::Empty,
+            elapsed_ms = tracing::field::Empty
+        )
+    )]
     async fn chat_completion_openai_async(
         &self,
         api_url: &str,
@@ -341,6 +400,7 @@ impl LLMClient {
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
+        let started = std::time::Instant::now();
         let config = OpenAIConfig::new()
             .with_api_key(api_key)
             .with_api_base(api_url.trim_matches('"').trim_end_matches('/'));
@@ -365,12 +425,47 @@ impl LLMClient {
             );
         }
 
-        retry_with_backoff_async(|| {
+        let result = retry_with_backoff_async(|| {
             let chat = client.chat();
             let req_body = body.clone();
             async move { chat.create_byot(req_body).await.map_err(map_openai_error) }
         })
-        .await
+        .await;
+        tracing::Span::current().record("elapsed_ms", started.elapsed().as_millis() as u64);
+        match &result {
+            Ok(_) => {
+                tracing::Span::current().record("http.status_code", 200u16);
+            }
+            Err(AgentError::HttpError { status, .. }) => {
+                tracing::Span::current().record("http.status_code", *status);
+                if *status >= 500 || *status == 429 {
+                    tracing::error!(
+                        name = "agent.api.retries_exhausted",
+                        error_code = ERR_CODE_OPENAI_HTTP,
+                        status = *status,
+                        "OpenAI-compatible request failed after exhausting retries."
+                    );
+                }
+            }
+            Err(AgentError::Timeout) | Err(AgentError::NetworkError(_)) => {
+                tracing::error!(
+                    name = "agent.api.transport_failed",
+                    error_code = ERR_CODE_OPENAI_TRANSPORT,
+                    error = %result.as_ref().unwrap_err(),
+                    "OpenAI-compatible transport request failed."
+                );
+            }
+            Err(AgentError::RuntimeError(msg)) => {
+                tracing::error!(
+                    name = "agent.api.runtime_error",
+                    error_code = ERR_CODE_OPENAI_TRANSPORT,
+                    error = %msg,
+                    "OpenAI-compatible client returned runtime error."
+                );
+            }
+            Err(_) => {}
+        }
+        result
     }
 
     /// Execute a chat completion against the ChatGPT OAuth Responses API transport.
@@ -414,7 +509,7 @@ impl LLMClient {
             oauth_cfg.token_endpoint = token_ep.to_string();
         }
 
-        let oauth_client = ChatGptOAuthClient::open_in_dir(dir, oauth_cfg).map_err(|e| {
+        let oauth_client = ChatGptOAuthClient::shared_in_dir(dir, oauth_cfg).map_err(|e| {
             tracing::error!(
                 name = "agent.llm.chatgpt_store_open_failed",
                 error_code = ERR_CODE_CHATGPT_AUTH_FAILED,
@@ -426,17 +521,26 @@ impl LLMClient {
 
         let token = fetch_chatgpt_access_token(&oauth_client).await?;
         let http_client = build_llm_http_client()?;
-        let body =
-            build_responses_request(&self.model_name, messages, tools, self.max_tokens, true);
         let target_url = endpoint_url
             .map(str::trim)
             .filter(|u| !u.is_empty())
-            .unwrap_or(DEFAULT_CHATGPT_RESPONSES_URL);
+            .unwrap_or(DEFAULT_OPENAI_RESPONSES_URL);
+        // Codex's internal backend-api route requires SSE (`stream: true`), while
+        // the public `/v1/responses` endpoint returns compact non-streaming JSON
+        // (and `send_responses_request` still transparently parses SSE if returned).
+        let use_stream = target_url.contains("/backend-api/codex");
+        let body = build_responses_request(
+            &self.model_name,
+            messages,
+            tools,
+            self.max_tokens,
+            use_stream,
+        );
 
         match send_responses_with_retry(&http_client, target_url, &token, &body).await {
             Ok(resp) => Ok(resp),
             Err(AgentError::HttpError { status: 401, .. }) => {
-                self.retry_chatgpt_after_401(&oauth_client, &http_client, target_url, &body)
+                self.retry_chatgpt_after_401(&oauth_client, &http_client, target_url, &token, &body)
                     .await
             }
             Err(AgentError::HttpError { status: 429, body }) => {
@@ -453,6 +557,7 @@ impl LLMClient {
         oauth_client: &ChatGptOAuthClient,
         http_client: &reqwest::Client,
         target_url: &str,
+        rejected_token: &str,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
         tracing::warn!(
@@ -460,7 +565,7 @@ impl LLMClient {
             "ChatGPT Responses API returned HTTP 401; attempting single OAuth token refresh."
         );
         let refreshed_token = oauth_client
-            .force_refresh_access_token()
+            .force_refresh_access_token_if_unchanged(rejected_token)
             .await
             .map_err(|e| {
                 tracing::error!(
@@ -469,7 +574,7 @@ impl LLMClient {
                     error = %e,
                     "ChatGPT OAuth force-refresh failed after HTTP 401."
                 );
-                AgentError::ConfigError(ERR_CHATGPT_AUTH_EXPIRED.to_string())
+                AgentError::ConfigError(format!("{ERR_CHATGPT_AUTH_EXPIRED} ({e})"))
             })?;
 
         match send_responses_with_retry(http_client, target_url, &refreshed_token, body).await {
@@ -493,13 +598,61 @@ impl LLMClient {
     }
 }
 
-/// Build the shared `reqwest::Client` timeout profile for LLM API calls.
+/// Returns `true` when executing inside a test build or test runner (`[RUST-006]`).
+fn is_running_under_test_runner() -> bool {
+    cfg!(test) || std::env::var("NEXTEST").is_ok() || std::env::var("FASTMD_IS_TESTING").is_ok()
+}
+
+/// Returns `true` when `dir` points to a platform-default user config directory
+/// (`%APPDATA%\fastmd`, `%USERPROFILE%`, `%USERPROFILE%\.fastmd`, `$HOME`,
+/// `$HOME/.fastmd`, or `$HOME/.config/fastmd`).
+fn is_platform_default_config_dir(dir: &Path) -> bool {
+    if let Ok(app_data) = std::env::var("APPDATA")
+        && !app_data.is_empty()
+        && dir == Path::new(&app_data).join("fastmd")
+    {
+        return true;
+    }
+    if let Ok(user_profile) = std::env::var("USERPROFILE")
+        && !user_profile.is_empty()
+        && (dir == Path::new(&user_profile) || dir == Path::new(&user_profile).join(".fastmd"))
+    {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && (dir == Path::new(&home)
+            || dir == Path::new(&home).join(".fastmd")
+            || dir == Path::new(&home).join(".config").join("fastmd"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Process-wide pooled `reqwest::Client` reused across LLM HTTP requests.
+static SHARED_LLM_HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+/// Return a clone of the shared pooled `reqwest::Client` for LLM API calls.
 fn build_llm_http_client() -> Result<reqwest::Client, AgentError> {
-    reqwest::Client::builder()
+    if let Some(client) = SHARED_LLM_HTTP.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(60))
         .timeout(std::time::Duration::from_secs(1800))
         .build()
-        .map_err(|e| AgentError::NetworkError(e.to_string()))
+        .map_err(|e| {
+            tracing::error!(
+                name = "agent.llm.http_client_build_failed",
+                error_code = ERR_CODE_OPENAI_TRANSPORT,
+                error = %e,
+                "Failed to build shared LLM HTTP client."
+            );
+            AgentError::NetworkError(e.to_string())
+        })?;
+    let _ = SHARED_LLM_HTTP.set(client.clone());
+    Ok(SHARED_LLM_HTTP.get().cloned().unwrap_or(client))
 }
 
 /// Retrieve a valid ChatGPT OAuth bearer token without ever opening a browser.
@@ -596,22 +749,26 @@ fn map_openai_error(e: OpenAIError) -> AgentError {
                     "Retryable HTTP error from async-openai"
                 );
             } else {
+                let snippet: String = body.chars().take(240).collect();
                 tracing::error!(
                     name = "agent.api.failed",
+                    error_code = ERR_CODE_OPENAI_HTTP,
                     status = status,
-                    response = %body,
+                    response = %snippet,
                     "Non-retryable HTTP error from async-openai"
                 );
             }
             AgentError::HttpError { status, body }
         }
-        OpenAIError::JSONDeserialize(_err, content) => {
+        OpenAIError::JSONDeserialize(err, content) => {
             tracing::error!(
                 name = "agent.api.invalid_json",
-                content = %content,
+                error_code = ERR_CODE_OPENAI_PARSE,
+                error = %err,
+                content_len = content.len(),
                 "Failed to parse API response."
             );
-            AgentError::JsonParseError(content)
+            AgentError::JsonParseError(err.to_string())
         }
         OpenAIError::InvalidArgument(msg) => {
             AgentError::RuntimeError(format!("Invalid argument: {msg}"))

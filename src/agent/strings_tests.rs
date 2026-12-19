@@ -112,6 +112,14 @@ fn callback_page_copy_is_not_empty() {
         ("MESSAGE_WAITING_FOR_CALLBACK", MESSAGE_WAITING_FOR_CALLBACK),
         ("MESSAGE_MISSING_CODE", MESSAGE_MISSING_CODE),
         ("MESSAGE_MISSING_STATE", MESSAGE_MISSING_STATE),
+        (
+            "MESSAGE_OAUTH_SERVER_ERROR_PREFIX",
+            MESSAGE_OAUTH_SERVER_ERROR_PREFIX,
+        ),
+        (
+            "MESSAGE_OAUTH_SERVER_ERROR_DESC_LABEL",
+            MESSAGE_OAUTH_SERVER_ERROR_DESC_LABEL,
+        ),
     ] {
         assert!(
             !message.trim().is_empty(),

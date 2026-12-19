@@ -631,3 +631,64 @@ fn select_chat_model_accepts_chatgpt_oauth_without_api_key_and_rejects_openai_wi
         ERR_API_KEY_INVALID
     );
 }
+
+#[test]
+fn deterministic_tie_breaking_and_configured_auth_priority_in_select_chat_model() {
+    let mut models = HashMap::new();
+    // Unconfigured placeholder model at cost 0 vs configured model at cost 5.
+    models.insert(
+        "a_unconfigured".to_string(),
+        LlmConfig {
+            model: "placeholder-model".to_string(),
+            backend: LlmBackendKind::OpenAiCompatible,
+            api_url: "https://api.openai.com/v1".to_string(),
+            api_key: "your-api-key-here".to_string(),
+            cost: Some(0),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    models.insert(
+        "z_configured".to_string(),
+        LlmConfig {
+            model: "real-model".to_string(),
+            backend: LlmBackendKind::OpenAiCompatible,
+            api_url: "https://api.openai.com/v1".to_string(),
+            api_key: "sk-real-key".to_string(),
+            cost: Some(5),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    let cfg = AgentConfigBuilder::new().with_models(models).build();
+    let chosen = cfg
+        .select_chat_model()
+        .expect("configured model must beat cheaper unconfigured placeholder");
+    assert_eq!(chosen.model, "real-model");
+
+    // Equal-cost configured models break ties deterministically by key ("a_tie" < "z_tie").
+    let mut tied = HashMap::new();
+    tied.insert(
+        "z_tie".to_string(),
+        LlmConfig {
+            model: "model-z".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            cost: Some(0),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    tied.insert(
+        "a_tie".to_string(),
+        LlmConfig {
+            model: "model-a".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            cost: Some(0),
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+    let tied_cfg = AgentConfigBuilder::new().with_models(tied).build();
+    assert_eq!(tied_cfg.model_for_use_case("chat").unwrap().0, "a_tie");
+    assert_eq!(tied_cfg.select_chat_model().unwrap().model, "model-a");
+}

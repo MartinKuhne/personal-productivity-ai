@@ -358,7 +358,10 @@ impl AppOrchestrator {
         // hand it to the agent. The agent's run loop reads only the
         // projected fields; the tool context (built per session)
         // carries the full `AppConfig` separately.
-        let agent_cfg = config.to_agent_config();
+        let agent_cfg = match self.config_storage.config_dir() {
+            Some(dir) => config.to_agent_config_with_path(dir.join("config.yaml")),
+            None => config.to_agent_config(),
+        };
         self.agent.set_agent_config(agent_cfg);
 
         self.content_libraries = config.content_libraries.clone();
@@ -436,6 +439,7 @@ impl AppOrchestrator {
         // needs `&self`, which the `agent_event_reader` borrow forbids until the
         // drain has finished ([FR-007]).
         let mut side_effects: Vec<ToolSideEffect> = Vec::new();
+        let mut should_refresh_llm_auth = false;
         loop {
             match reader.try_recv_exposing_lag() {
                 Ok(event) => {
@@ -468,6 +472,7 @@ impl AppOrchestrator {
                             self.agent.set_running(false);
                             self.agent.set_status(format!("Error: {}", error));
                             self.agent.clear_queued_prompts();
+                            should_refresh_llm_auth = true;
                         }
                         SeamAgentEvent::TokenUsage { usage, .. } => {
                             self.agent.apply_token_usage(usage.clone());
@@ -508,6 +513,9 @@ impl AppOrchestrator {
                     continue;
                 }
             }
+        }
+        if should_refresh_llm_auth {
+            self.refresh_llm_auth_status();
         }
         for effect in &side_effects {
             self.publish_tool_side_effect(effect);
@@ -977,23 +985,31 @@ impl AppOrchestrator {
     }
 
     /// Resolve the directory used for LLM OAuth token persistence from the
-    /// active agent config's `config_path` parent.
+    /// injected [`ConfigStorageHandler`](crate::config::ConfigStorageHandler)
+    /// first, falling back to the active agent config's `config_path` parent.
     ///
-    /// Returns `None` when `config_path` has no non-empty parent directory, and
-    /// under `#[cfg(test)]` also refuses platform-default user config folders
-    /// (`%APPDATA%\fastmd`, `%USERPROFILE%`, `$HOME`) so tests never read or
-    /// mutate live user credentials ([RUST-006]).
+    /// Returns `None` when no non-empty directory is configured, and under any
+    /// test runner (`#[cfg(test)]`, `NEXTEST`, or `FASTMD_IS_TESTING`) refuses
+    /// platform-default user config folders (`%APPDATA%\fastmd`, `%USERPROFILE%`,
+    /// `$HOME`) so tests never read or mutate live user credentials ([RUST-006],
+    /// [RUST-024]).
     pub(crate) fn llm_oauth_token_store_dir(&self) -> Option<PathBuf> {
-        let cfg = self.agent.agent_config();
-        let dir = cfg
-            .config_path()
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())?;
-        #[cfg(test)]
-        if is_platform_default_config_dir(dir) {
+        let candidate = self
+            .config_storage
+            .config_dir()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let cfg = self.agent.agent_config();
+                cfg.config_path()
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            })?;
+        if is_running_under_test_runner() && is_platform_default_config_dir(&candidate) {
             return None;
         }
-        Some(dir.to_path_buf())
+        Some(candidate)
     }
 
     /// Build [`ChatGptOAuthConfig`](crate::agent::lib::llm_oauth::ChatGptOAuthConfig)
@@ -1061,11 +1077,10 @@ impl AppOrchestrator {
                     }
                     Some(msg) => {
                         self.dialogs.set_llm_signed_in(&provider, false);
-                        tracing::error!(
-                            error_code = crate::agent::lib::llm_oauth::ERR_CODE_OAUTH_SIGN_IN_FAILED,
+                        tracing::warn!(
                             provider = %provider,
                             error = %msg,
-                            "LLM OAuth flow failed"
+                            "LLM OAuth flow completed with failure"
                         );
                         self.record_llm_auth_log(
                             crate::ui::strings::format_llm_oauth_sign_in_failed(&msg),
@@ -1100,7 +1115,7 @@ impl AppOrchestrator {
                 .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, false);
             return;
         }
-        match ChatGptOAuthClient::open_in_dir(&dir, self.chatgpt_oauth_config()) {
+        match ChatGptOAuthClient::shared_in_dir(&dir, self.chatgpt_oauth_config()) {
             Ok(client) => {
                 self.dialogs
                     .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, client.is_signed_in());
@@ -1141,7 +1156,10 @@ impl AppOrchestrator {
     }
 }
 
-#[cfg(test)]
+fn is_running_under_test_runner() -> bool {
+    cfg!(test) || std::env::var("NEXTEST").is_ok() || std::env::var("FASTMD_IS_TESTING").is_ok()
+}
+
 fn is_platform_default_config_dir(dir: &Path) -> bool {
     if let Ok(app_data) = std::env::var("APPDATA")
         && !app_data.is_empty()
@@ -1151,13 +1169,15 @@ fn is_platform_default_config_dir(dir: &Path) -> bool {
     }
     if let Ok(user_profile) = std::env::var("USERPROFILE")
         && !user_profile.is_empty()
-        && dir == Path::new(&user_profile)
+        && (dir == Path::new(&user_profile) || dir == Path::new(&user_profile).join(".fastmd"))
     {
         return true;
     }
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
-        && (dir == Path::new(&home) || dir == Path::new(&home).join(".config").join("fastmd"))
+        && (dir == Path::new(&home)
+            || dir == Path::new(&home).join(".fastmd")
+            || dir == Path::new(&home).join(".config").join("fastmd"))
     {
         return true;
     }

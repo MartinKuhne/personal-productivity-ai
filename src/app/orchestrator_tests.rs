@@ -2053,6 +2053,60 @@ fn chatgpt_oauth_config_extracts_client_id_from_chatgpt_oauth_model() {
     assert_eq!(orch.chatgpt_oauth_config().client_id, "custom-oauth-client");
 }
 
+#[test]
+fn chatgpt_oauth_config_prefers_selected_chat_model_over_alphabetical_fallback() {
+    use crate::config::{LlmBackendKind, LlmConfig};
+
+    let mut orch = harness();
+    orch.config.models.insert(
+        "a_model".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            oauth_client_id: Some("client-a".to_string()),
+            ..Default::default()
+        },
+    );
+    orch.config.models.insert(
+        "z_model".to_string(),
+        LlmConfig {
+            model: "gpt-5".to_string(),
+            backend: LlmBackendKind::ChatGptOAuth,
+            oauth_client_id: Some("client-z".to_string()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(orch.chatgpt_oauth_config().client_id, "client-a");
+
+    orch.config.selected_chat_model = Some("z_model".to_string());
+    assert_eq!(orch.chatgpt_oauth_config().client_id, "client-z");
+}
+
+#[test]
+fn drain_agent_event_bus_failed_refreshes_llm_auth_status() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+    use crate::bus::events::agent::AgentEvent as SeamAgentEvent;
+    use crate::config::FileConfigStorage;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut orch = harness();
+    orch.config_storage =
+        std::sync::Arc::new(FileConfigStorage::new(temp.path().join("config.yaml")));
+    orch.dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, true);
+
+    orch.agent_event_bus.publish(SeamAgentEvent::Failed {
+        session_id: uuid::Uuid::new_v4(),
+        error: "Your ChatGPT session has expired.".to_string(),
+    });
+    orch.drain_agent_event_bus();
+
+    assert!(
+        !orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY),
+        "Failed agent turn must resync UI signed-in state from token store"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // close_tabs_for_removed_files
 // ---------------------------------------------------------------------------

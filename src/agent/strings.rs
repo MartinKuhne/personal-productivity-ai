@@ -69,6 +69,12 @@ pub const ERR_CHATGPT_RATE_LIMITED: &str =
 /// Shown when the interactive ChatGPT OAuth sign-in flow cannot complete.
 pub const ERR_CHATGPT_SIGN_IN_FAILED: &str = "ChatGPT sign-in failed. Please try signing in again.";
 
+/// Prefix rendered in the browser loopback page when the OAuth server returns an `error` parameter.
+pub const MESSAGE_OAUTH_SERVER_ERROR_PREFIX: &str = "Authorization server returned error";
+
+/// Label rendered before the `error_description` value on the browser OAuth error page.
+pub const MESSAGE_OAUTH_SERVER_ERROR_DESC_LABEL: &str = "description";
+
 #[cfg(test)]
 #[path = "strings_tests.rs"]
 mod strings_tests;

@@ -35,7 +35,7 @@ fn default_token_store_dir() -> Option<PathBuf> {
 
 /// Analyze a single discovered image using the configured vision model and write
 /// the generated markdown description alongside the image.
-#[tracing::instrument(skip(config, tx, producer), name = "vision.process_image", fields(image = %job.image_path.display()))]
+#[tracing::instrument(skip_all, name = "vision.process_image")]
 pub async fn process_image(
     job: ImageJob,
     config: AppConfig,
@@ -71,7 +71,12 @@ pub(crate) async fn process_image_with_token_store_dir(
     let img_data = match std::fs::read(&job.image_path) {
         Ok(data) => data,
         Err(e) => {
-            tracing::error!(name = "vision.image.read_failed", path = %job.image_path.display(), error = %e, "Failed to read image file from disk. Likely cause: missing file or permission denied. Operator should verify file permissions.");
+            tracing::error!(
+                name = "vision.image.read_failed",
+                error_code = crate::error_codes::fs::READ_FAILED,
+                error = %e,
+                "Failed to read image file from disk. Likely cause: missing file or permission denied. Operator should verify file permissions."
+            );
             return Err(format!("Failed to read image: {}", e));
         }
     };
@@ -134,7 +139,13 @@ pub(crate) async fn process_image_with_token_store_dir(
         Ok(json) => {
             if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
                 if let Err(e) = std::fs::write(&job.md_path, content) {
-                    tracing::error!(name = "vision.output.write_failed", path = %job.md_path.display(), error = %e, "Failed to write markdown output from vision analysis. Operator should verify disk space and write permissions.");
+                    tracing::error!(
+                        name = "vision.output.write_failed",
+                        error_code = crate::error_codes::fs::WRITE_FAILED,
+                        image = %img_name,
+                        error = %e,
+                        "Failed to write markdown output from vision analysis. Operator should verify disk space and write permissions."
+                    );
                     let msg = format!("Failed to write markdown for {:?}: {}", img_name, e);
                     let _ = tx.send(
                         BackgroundLogEntry::new(LogCategory::ImageVision, msg.clone()).into(),
@@ -157,7 +168,13 @@ pub(crate) async fn process_image_with_token_store_dir(
                 );
                 Ok(())
             } else {
-                tracing::error!(name = "vision.api.no_content", image = %img_name, response = ?json, "Vision API returned no content in choices. Operator should check model compatibility.");
+                tracing::error!(
+                    name = "vision.api.no_content",
+                    error_code = crate::error_codes::fs::IMAGE_PROCESSING_FAILED,
+                    image = %img_name,
+                    has_choices = json.get("choices").is_some(),
+                    "Vision API returned no content in choices. Operator should check model compatibility."
+                );
                 let msg = format!("No content in response for {:?}", img_name);
                 let _ =
                     tx.send(BackgroundLogEntry::new(LogCategory::ImageVision, msg.clone()).into());
@@ -166,19 +183,50 @@ pub(crate) async fn process_image_with_token_store_dir(
         }
         Err(err) => {
             let err_msg = match &err {
-                AgentError::HttpError { status, .. } => {
-                    tracing::error!(name = "vision.api.request_failed", image = %img_name, status = status, "Vision API request failed with HTTP error.");
+                AgentError::HttpError { status, body } => {
+                    let snippet: String = body.chars().take(240).collect();
+                    tracing::error!(
+                        name = "vision.api.request_failed",
+                        error_code = crate::error_codes::agent::LLM_CLIENT_ERROR,
+                        image = %img_name,
+                        status = status,
+                        detail = %snippet,
+                        "Vision API request failed with HTTP error."
+                    );
                     format!("API request failed for {:?}: HTTP {}", img_name, status)
                 }
-                AgentError::JsonParseError(body) => {
-                    tracing::error!(name = "vision.api.invalid_json", error = %body, image = %img_name, "Failed to parse JSON response from vision API. Operator should check model provider.");
+                AgentError::JsonParseError(parse_err) => {
+                    let snippet: String = parse_err.chars().take(240).collect();
+                    tracing::error!(
+                        name = "vision.api.invalid_json",
+                        error_code = crate::error_codes::agent::LLM_CLIENT_ERROR,
+                        error = %snippet,
+                        image = %img_name,
+                        "Failed to parse JSON response from vision API. Operator should check model provider."
+                    );
                     format!(
                         "API request failed for {:?}: invalid JSON response",
                         img_name
                     )
                 }
+                AgentError::ConfigError(msg) => {
+                    tracing::error!(
+                        name = "vision.api.config_error",
+                        error_code = crate::error_codes::agent::LLM_CLIENT_ERROR,
+                        image = %img_name,
+                        error = %msg,
+                        "Vision API request aborted due to model or authentication configuration."
+                    );
+                    format!("API request failed for {:?}: {}", img_name, err)
+                }
                 _ => {
-                    tracing::error!(name = "vision.api.network_error", image = %img_name, error = %err, "Vision API request failed completely. Operator should check network connectivity.");
+                    tracing::error!(
+                        name = "vision.api.network_error",
+                        error_code = crate::error_codes::agent::LLM_CLIENT_ERROR,
+                        image = %img_name,
+                        error = %err,
+                        "Vision API request failed completely. Operator should check network connectivity."
+                    );
                     format!("API request failed for {:?}: {}", img_name, err)
                 }
             };

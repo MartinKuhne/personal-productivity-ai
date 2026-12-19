@@ -154,3 +154,58 @@ fn from_config_skips_chatgpt_oauth_embeddings_and_selects_openai_compatible() {
         .expect("OpenAI-compatible embedding model must be selected when ChatGptOAuth is skipped");
     assert_eq!(client.model_name(), "text-embedding-3-small");
 }
+
+#[test]
+fn embed_succeeds_across_os_thread_multi_thread_and_current_thread_tokio() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mock_rt = tokio::runtime::Runtime::new().unwrap();
+    let server = mock_rt.block_on(MockServer::start());
+    mock_rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(path("/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.75]}],
+                "model": "embed-test",
+                "usage": {"prompt_tokens": 2, "total_tokens": 2}
+            })))
+            .mount(&server)
+            .await;
+    });
+
+    let mut config = AppConfig::default();
+    config.models.insert(
+        "embed".to_string(),
+        llm_config("embed-test", &server.uri(), 0, &["embeddings"]),
+    );
+    let client = EmbeddingClient::from_config(&config).expect("client");
+
+    let r_os = client.embed(vec!["hello".to_string()]).expect("OS thread");
+    assert_eq!(r_os, vec![vec![0.25, 0.75]]);
+
+    let mt_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let r_mt = mt_rt.block_on(async {
+        client
+            .embed(vec!["hello".to_string()])
+            .expect("multi-thread Tokio must not panic")
+    });
+    assert_eq!(r_mt, vec![vec![0.25, 0.75]]);
+
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r_ct = ct_rt.block_on(async {
+        client
+            .embed(vec!["hello".to_string()])
+            .expect("current-thread Tokio must not panic")
+    });
+    assert_eq!(r_ct, vec![vec![0.25, 0.75]]);
+}

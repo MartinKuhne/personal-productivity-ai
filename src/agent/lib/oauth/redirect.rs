@@ -26,7 +26,8 @@
 //! Unit tests live in the sibling `redirect_tests.rs` sidecar.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -53,10 +54,30 @@ pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(120);
 /// user, come from the crate catalogue ([`crate::strings`]) so every string this
 /// server can put in front of a user is defined in one place.
 use crate::strings::{
-    MESSAGE_METHOD_REQUIRED, MESSAGE_MISSING_CODE, MESSAGE_MISSING_STATE, MESSAGE_SUCCESS,
+    MESSAGE_METHOD_REQUIRED, MESSAGE_MISSING_CODE, MESSAGE_MISSING_STATE,
+    MESSAGE_OAUTH_SERVER_ERROR_DESC_LABEL, MESSAGE_OAUTH_SERVER_ERROR_PREFIX, MESSAGE_SUCCESS,
     MESSAGE_WAITING_FOR_CALLBACK, REASON_BAD_REQUEST, REASON_METHOD_NOT_ALLOWED, REASON_NOT_FOUND,
     REASON_OK,
 };
+
+/// Shared shutdown guard owned by all clones of a [`LoopbackServer`].
+///
+/// When the last handle drops, sets `stop = true` and opens a brief
+/// self-connection to `127.0.0.1:<port>` so the blocking `accept()` loop
+/// wakes up immediately and releases both the background thread and port.
+struct LoopbackShutdown {
+    port: u16,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for LoopbackShutdown {
+    fn drop(&mut self) {
+        if !self.stop.swap(true, Ordering::AcqRel) {
+            let addr = SocketAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port));
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        }
+    }
+}
 
 /// A bound loopback HTTP server ready to accept one redirect
 /// request. The actual server lives on a background thread; this
@@ -72,6 +93,7 @@ pub struct LoopbackServer {
     callback_path: String,
     receiver: Arc<Mutex<mpsc::Receiver<Result<CallbackParams, OAuthError>>>>,
     timeout: Duration,
+    _shutdown: Arc<LoopbackShutdown>,
 }
 
 impl std::fmt::Debug for LoopbackServer {
@@ -85,9 +107,18 @@ impl std::fmt::Debug for LoopbackServer {
     }
 }
 
+/// `[NFR-004]` error code emitted when the loopback server fails to bind, accept, or receive.
+pub const ERR_CODE_OAUTH_LOOPBACK_FAILED: &str = "OAUTH-4002";
+
+/// `[NFR-004]` error code emitted when an OAuth redirect callback fails validation or times out.
+pub const ERR_CODE_OAUTH_CALLBACK_FAILED: &str = "OAUTH-4003";
+
+/// Placeholder used when redacting callback secrets in [`std::fmt::Debug`] ([NFR-009]).
+const REDACTED: &str = "[REDACTED]";
+
 /// One callback hit. Either carries the parsed query parameters
 /// (success) or an error envelope (RFC 6749 §4.1.2.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CallbackParams {
     /// `code` query parameter.
     pub code: String,
@@ -100,6 +131,16 @@ pub struct CallbackParams {
     pub extras: Vec<(String, String)>,
 }
 
+impl std::fmt::Debug for CallbackParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallbackParams")
+            .field("code", &REDACTED)
+            .field("state", &REDACTED)
+            .field("extras_count", &self.extras.len())
+            .finish()
+    }
+}
+
 /// Start a loopback server. The `callback_path` is the URI path
 /// the server responds to. The actual port is chosen by the OS
 /// (`bind(0)`) and reported back.
@@ -109,8 +150,15 @@ pub fn start(
 ) -> Result<LoopbackServer, OAuthError> {
     let callback_path = callback_path.unwrap_or(DEFAULT_CALLBACK_PATH).to_owned();
     let timeout = timeout.unwrap_or(DEFAULT_CALLBACK_TIMEOUT);
-    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .map_err(|e| OAuthError::Transport(format!("could not bind loopback server: {e}")))?;
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).map_err(|e| {
+        tracing::error!(
+            name = "oauth.loopback.bind_failed",
+            error_code = ERR_CODE_OAUTH_LOOPBACK_FAILED,
+            error = %e,
+            "could not bind OAuth loopback server"
+        );
+        OAuthError::Transport(format!("could not bind loopback server: {e}"))
+    })?;
     let port = match listener.local_addr() {
         Ok(addr) => addr.port(),
         Err(e) => {
@@ -125,9 +173,11 @@ pub fn start(
     let redirect_uri = format!("http://127.0.0.1:{port}{callback_path}");
 
     let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
     let path_for_thread = callback_path.clone();
     thread::spawn(move || {
-        if let Err(e) = run_loop(listener, &path_for_thread, tx.clone()) {
+        if let Err(e) = run_loop(listener, &path_for_thread, tx.clone(), &stop_for_thread) {
             let _ = tx.send(Err(e));
         }
     });
@@ -137,6 +187,7 @@ pub fn start(
         callback_path,
         receiver: Arc::new(Mutex::new(rx)),
         timeout,
+        _shutdown: Arc::new(LoopbackShutdown { port, stop }),
     })
 }
 
@@ -203,9 +254,11 @@ pub fn parse_redirect_uri(uri: &str) -> Result<LoopbackServer, OAuthError> {
     let redirect_uri = format!("http://127.0.0.1:{port}{path}");
 
     let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
     let path_for_thread = path.clone();
     thread::spawn(move || {
-        if let Err(e) = run_loop(listener, &path_for_thread, tx.clone()) {
+        if let Err(e) = run_loop(listener, &path_for_thread, tx.clone(), &stop_for_thread) {
             let _ = tx.send(Err(e));
         }
     });
@@ -216,6 +269,7 @@ pub fn parse_redirect_uri(uri: &str) -> Result<LoopbackServer, OAuthError> {
         callback_path: path,
         receiver: Arc::new(Mutex::new(rx)),
         timeout: DEFAULT_CALLBACK_TIMEOUT,
+        _shutdown: Arc::new(LoopbackShutdown { port, stop }),
     })
 }
 
@@ -231,29 +285,29 @@ impl LoopbackServer {
         match rx.recv_timeout(self.timeout) {
             Ok(Ok(params)) => Ok(params),
             Ok(Err(e)) => Err(e),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(OAuthError::CallbackTimeout(format!(
-                "no redirect hit within {:?}",
-                self.timeout
-            ))),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(OAuthError::Internal(
-                "loopback server thread disconnected unexpectedly".to_owned(),
-            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                tracing::error!(
+                    name = "oauth.loopback.callback_timeout",
+                    error_code = ERR_CODE_OAUTH_CALLBACK_FAILED,
+                    timeout_secs = self.timeout.as_secs(),
+                    "OAuth loopback callback timed out"
+                );
+                Err(OAuthError::CallbackTimeout(format!(
+                    "no redirect hit within {:?}",
+                    self.timeout
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                tracing::error!(
+                    name = "oauth.loopback.disconnected",
+                    error_code = ERR_CODE_OAUTH_LOOPBACK_FAILED,
+                    "OAuth loopback server thread disconnected unexpectedly"
+                );
+                Err(OAuthError::Internal(
+                    "loopback server thread disconnected unexpectedly".to_owned(),
+                ))
+            }
         }
-    }
-}
-
-impl Drop for LoopbackServer {
-    fn drop(&mut self) {
-        // The server thread exits when it serves one request or
-        // when the listener is closed; closing the listener is
-        // not straightforward from a different thread (Drop on
-        // `TcpListener` itself drops the OS handle, but we don't
-        // own it here). The thread blocks on `accept()`, so it
-        // will keep the OS handle alive. We leak it deliberately
-        // rather than introducing a shared `Arc<Mutex<Option<…>>>`
-        // for what's a one-shot 120s wait. The thread will be
-        // cleaned up by `accept` returning an error when the
-        // process exits.
     }
 }
 
@@ -261,32 +315,44 @@ fn run_loop(
     listener: TcpListener,
     callback_path: &str,
     tx: mpsc::Sender<Result<CallbackParams, OAuthError>>,
+    stop: &AtomicBool,
 ) -> Result<(), OAuthError> {
     // Single-shot. Accept exactly one request, then return so the
     // thread can exit. If the request isn't the configured
     // callback path, keep listening (the browser may have hit
     // the root or favicon first).
     loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (stream, _peer) = match listener.accept() {
             Ok(pair) => pair,
             Err(e) => {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let _ = tx.send(Err(OAuthError::Transport(format!(
                     "loopback accept failed: {e}"
                 ))));
                 return Ok(());
             }
         };
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // RFC 8252 §7.3: "the client SHOULD verify that the
         // request was made to the path configured in the
         // redirect URI." We do that before doing anything else.
         match handle_connection(stream, callback_path) {
             Ok(Some(params)) => {
                 // Success: send the params and stop.
+                stop.store(true, Ordering::Release);
                 let _ = tx.send(Ok(params));
                 return Ok(());
             }
             Ok(None) => continue, // Not the callback path; keep listening.
             Err(e) => {
+                stop.store(true, Ordering::Release);
                 let _ = tx.send(Err(e));
                 return Ok(());
             }
@@ -407,14 +473,28 @@ fn handle_connection(
             // No code: probably an error response (RFC 6749 §4.1.2.1).
             if let Some(err) = params.get("error") {
                 let desc = params.get("error_description").cloned().unwrap_or_default();
+                tracing::error!(
+                    name = "oauth.loopback.authorization_denied",
+                    error_code = ERR_CODE_OAUTH_CALLBACK_FAILED,
+                    oauth_error = %err,
+                    error_description = %desc,
+                    "OAuth authorization server returned error on redirect"
+                );
                 send_response(
                     &mut stream,
                     400,
                     REASON_BAD_REQUEST,
-                    &format!("Authorization server returned error='{err}'; description='{desc}'"),
+                    &format!(
+                        "{MESSAGE_OAUTH_SERVER_ERROR_PREFIX}='{err}'; {MESSAGE_OAUTH_SERVER_ERROR_DESC_LABEL}='{desc}'"
+                    ),
                 )?;
                 return Err(OAuthError::AuthorizationDenied(format!("{err}: {desc}")));
             }
+            tracing::error!(
+                name = "oauth.loopback.missing_code",
+                error_code = ERR_CODE_OAUTH_CALLBACK_FAILED,
+                "OAuth redirect callback missing code parameter"
+            );
             send_response(&mut stream, 400, REASON_BAD_REQUEST, MESSAGE_MISSING_CODE)?;
             return Err(OAuthError::AuthorizationDenied(
                 "redirect missing 'code'".to_owned(),
@@ -424,6 +504,11 @@ fn handle_connection(
     let state = match params.get("state") {
         Some(s) if !s.is_empty() => s.clone(),
         _ => {
+            tracing::error!(
+                name = "oauth.loopback.missing_state",
+                error_code = ERR_CODE_OAUTH_CALLBACK_FAILED,
+                "OAuth redirect callback missing state parameter"
+            );
             send_response(&mut stream, 400, REASON_BAD_REQUEST, MESSAGE_MISSING_STATE)?;
             return Err(OAuthError::AuthorizationDenied(
                 "redirect missing 'state'".to_owned(),
@@ -495,12 +580,31 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Escape HTML special characters so untrusted OAuth error query parameters
+/// cannot inject markup or scripts into the loopback callback page.
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Build the HTML document every reply carries: the status reason as the
 /// heading and the diagnostic message as the body text.
 fn html_document(reason: &str, message: &str) -> String {
+    let safe_reason = html_escape(reason);
+    let safe_message = html_escape(message);
     format!(
-        "<!doctype html><html><head><title>{reason}</title></head>\
-         <body><h1>{reason}</h1><p>{message}</p></body></html>"
+        "<!doctype html><html><head><title>{safe_reason}</title></head>\
+         <body><h1>{safe_reason}</h1><p>{safe_message}</p></body></html>"
     )
 }
 
@@ -520,6 +624,8 @@ fn send_response(
     let document = html_document(reason, message);
     let headers = format!(
         "HTTP/1.1 {code} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Security-Policy: default-src 'none'\r\n\
+         X-Content-Type-Options: nosniff\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
         document.len()
     );
@@ -531,11 +637,29 @@ fn send_response(
     Ok(())
 }
 
+/// Strip query parameters, fragments, and userinfo from a URL before logging
+/// so CSRF `state`, `code_challenge`, or credentials never appear in logs ([NFR-009]).
+pub fn sanitize_url_for_log(raw_url: &str) -> String {
+    match Url::parse(raw_url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        Err(_) => "<invalid-url>".to_owned(),
+    }
+}
+
 /// Launch the system default browser at the given URL. Best-effort:
 /// failure here doesn't fail the OAuth flow (the user can still
 /// copy/paste the URL into a browser), but it IS logged at warn.
 pub fn open_browser(url: &str) -> Result<(), OAuthError> {
-    tracing::info!(authorization_url = %url, "opening browser for OAuth authorization");
+    tracing::info!(
+        authorization_endpoint = %sanitize_url_for_log(url),
+        "opening browser for OAuth authorization"
+    );
     webbrowser::open(url)
         .map_err(|e| OAuthError::Transport(format!("failed to open system browser: {e}")))
 }

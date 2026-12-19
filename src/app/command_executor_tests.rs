@@ -1883,3 +1883,54 @@ fn sign_out_llm_oauth_without_config_dir_clears_signed_in_and_logs() {
             .any(|e| e.message == crate::ui::strings::LLM_OAUTH_SIGNED_OUT)
     );
 }
+
+#[test]
+fn start_and_sign_out_llm_oauth_reject_unknown_provider() {
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let mut orch = harness();
+    orch.dialogs
+        .set_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY, true);
+
+    orch.apply_user_command(UserCommand::StartLlmOAuth("unsupported_provider".into()));
+    assert!(
+        !orch
+            .dialogs
+            .is_llm_oauth_in_progress("unsupported_provider")
+    );
+    let (provider, error) = receive_llm_auth_event(&mut orch);
+    assert_eq!(provider, "unsupported_provider");
+    assert!(error.is_some());
+
+    orch.apply_user_command(UserCommand::SignOutLlmOAuth("unsupported_provider".into()));
+    assert!(
+        orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY),
+        "unknown provider sign-out must not touch ChatGPT state"
+    );
+}
+
+#[test]
+fn sign_out_llm_oauth_when_already_signed_out_is_idempotent() {
+    use crate::agent::config::AgentConfigBuilder;
+    use crate::agent::lib::llm_oauth::OPENAI_CHATGPT_PROVIDER_KEY;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut orch = harness();
+    orch.agent.set_agent_config(
+        AgentConfigBuilder::new()
+            .with_config_path(temp.path().join("config.yaml"))
+            .build(),
+    );
+    orch.apply_user_command(UserCommand::SignOutLlmOAuth(
+        OPENAI_CHATGPT_PROVIDER_KEY.to_string(),
+    ));
+    assert!(!orch.dialogs.is_llm_signed_in(OPENAI_CHATGPT_PROVIDER_KEY));
+    assert!(
+        orch.background_manager
+            .lock()
+            .unwrap()
+            .get_logs()
+            .iter()
+            .any(|e| e.message == crate::ui::strings::LLM_OAUTH_SIGNED_OUT)
+    );
+}

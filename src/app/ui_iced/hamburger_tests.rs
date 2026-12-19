@@ -512,3 +512,24 @@ fn test_chat_models_submenu_shows_chatgpt_auth_rows_and_emits_commands() {
         ))
     );
 }
+
+#[test]
+fn signed_in_without_configured_chatgpt_model_still_shows_sign_out_action() {
+    let mut vm = test_app_state().models.top;
+    vm.chatgpt_oauth_configured = false;
+    vm.chatgpt_signed_in = true;
+
+    let menu = hamburger_menu(&vm);
+    let chat = menu
+        .rows()
+        .iter()
+        .find(|row| row.key() == KEY_CHAT_MODELS)
+        .and_then(|row| row.child())
+        .expect("chat models submenu");
+    let last = chat
+        .rows()
+        .last()
+        .expect("sign-out row must remain visible");
+    assert_eq!(last.key(), KEY_CHATGPT_SIGN_OUT);
+    assert_eq!(last.label(), strings::MENU_SIGN_OUT_CHATGPT);
+}

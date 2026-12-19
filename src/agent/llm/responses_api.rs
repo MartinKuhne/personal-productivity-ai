@@ -128,11 +128,17 @@ pub fn build_responses_request(
     Value::Object(body)
 }
 
-/// Split leading consecutive `role == "system"` messages into a single joined instructions string.
+/// Split leading consecutive `role == "system"` or `role == "developer"` messages
+/// into a single joined instructions string.
 fn extract_leading_instructions(messages: &[Value]) -> (Option<String>, &[Value]) {
     let leading_count = messages
         .iter()
-        .take_while(|m| m.get("role").and_then(Value::as_str) == Some(ROLE_SYSTEM))
+        .take_while(|m| {
+            matches!(
+                m.get("role").and_then(Value::as_str),
+                Some(ROLE_SYSTEM) | Some(ROLE_DEVELOPER)
+            )
+        })
         .count();
 
     if leading_count == 0 {
@@ -448,7 +454,10 @@ pub fn parse_responses_json(resp: &Value) -> Result<Value, AgentError> {
     }
 
     if resp.get("status").and_then(Value::as_str) == Some("failed") {
-        let detail = extract_error_detail(resp.get("error").unwrap_or(resp));
+        let detail = resp
+            .get("error")
+            .map(extract_error_detail)
+            .unwrap_or_else(|| "Responses API reported status=failed".to_string());
         tracing::error!(
             name = "agent.responses.failed",
             error_code = ERR_CODE_RESPONSES_PARSE,
@@ -701,17 +710,34 @@ fn build_canonical_completion(
     Value::Object(root)
 }
 
+/// Truncate an error snippet to at most `max_chars` characters so verbose
+/// upstream error envelopes never bloat logs or leak full response payloads ([NFR-009]).
+fn truncate_error_snippet(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
 fn extract_error_detail(err_val: &Value) -> String {
     if let Some(s) = err_val.as_str() {
-        return s.to_string();
+        return truncate_error_snippet(s, 240);
     }
-    let code = err_val.get("code").and_then(Value::as_str);
+    let code = err_val
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| err_val.get("type").and_then(Value::as_str));
     let message = err_val.get("message").and_then(Value::as_str);
     match (code, message) {
-        (Some(c), Some(m)) if !c.is_empty() && !m.is_empty() => format!("{c}: {m}"),
-        (_, Some(m)) if !m.is_empty() => m.to_string(),
-        (Some(c), _) if !c.is_empty() => c.to_string(),
-        _ => serde_json::to_string(err_val).unwrap_or_else(|_| "Unknown error".to_string()),
+        (Some(c), Some(m)) if !c.is_empty() && !m.is_empty() => {
+            truncate_error_snippet(&format!("{c}: {m}"), 240)
+        }
+        (_, Some(m)) if !m.is_empty() => truncate_error_snippet(m, 240),
+        (Some(c), _) if !c.is_empty() => truncate_error_snippet(c, 240),
+        _ => "Unknown error".to_string(),
     }
 }
 
@@ -1055,7 +1081,10 @@ impl SseAccumulator {
         if let Some(pos) = self.tool_calls.iter().position(|tc| {
             (!item_id.is_empty() && tc.item_id == item_id)
                 || (!call_id.is_empty() && tc.call_id == call_id)
-                || (output_index.is_some() && tc.output_index == output_index)
+                || (output_index.is_some()
+                    && tc.output_index == output_index
+                    && (tc.item_id.is_empty() || item_id.is_empty())
+                    && (tc.call_id.is_empty() || call_id.is_empty()))
         }) {
             let tc = &mut self.tool_calls[pos];
             if tc.item_id.is_empty() && !item_id.is_empty() {
@@ -1131,14 +1160,15 @@ fn handle_sse_error_event(payload: &Value, is_response_failed: bool) -> AgentErr
             .get("response")
             .and_then(|r| r.get("error"))
             .or_else(|| payload.get("error"))
-            .unwrap_or(payload)
     } else {
-        payload.get("error").unwrap_or(payload)
+        payload.get("error")
     };
 
-    let detail = extract_error_detail(err_obj);
+    let detail = err_obj
+        .map(extract_error_detail)
+        .unwrap_or_else(|| extract_error_detail(payload));
     let status = err_obj
-        .get("status")
+        .and_then(|obj| obj.get("status"))
         .or_else(|| payload.get("status"))
         .and_then(Value::as_u64)
         .and_then(|s| u16::try_from(s).ok());
@@ -1173,7 +1203,11 @@ fn handle_sse_error_event(payload: &Value, is_response_failed: bool) -> AgentErr
 #[tracing::instrument(
     skip_all,
     name = "agent.responses.send",
-    fields(endpoint = %sanitize_endpoint_for_log(endpoint_url))
+    fields(
+        endpoint = %sanitize_endpoint_for_log(endpoint_url),
+        http.status_code = tracing::field::Empty,
+        elapsed_ms = tracing::field::Empty
+    )
 )]
 pub async fn send_responses_request(
     http_client: &reqwest::Client,
@@ -1181,6 +1215,7 @@ pub async fn send_responses_request(
     bearer_token: &str,
     body: &Value,
 ) -> Result<Value, AgentError> {
+    let started = std::time::Instant::now();
     let response = http_client
         .post(endpoint_url)
         .bearer_auth(bearer_token)
@@ -1189,6 +1224,7 @@ pub async fn send_responses_request(
         .send()
         .await
         .map_err(|e| {
+            tracing::Span::current().record("elapsed_ms", started.elapsed().as_millis() as u64);
             let err_str = e.to_string();
             let is_timeout = e.is_timeout() || e.is_connect();
             tracing::error!(
@@ -1207,6 +1243,8 @@ pub async fn send_responses_request(
 
     let status = response.status();
     let status_code = status.as_u16();
+    tracing::Span::current().record("http.status_code", status_code);
+    tracing::Span::current().record("elapsed_ms", started.elapsed().as_millis() as u64);
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)

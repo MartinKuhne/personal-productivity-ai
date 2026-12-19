@@ -120,7 +120,7 @@ pub fn s256(verifier: &str) -> String {
 /// `state` are strictly required. The remaining fields are the
 /// standard OAuth 2.1 parameters and SHOULD be populated when
 /// the caller has them.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthorizationUrlInputs<'a> {
     /// The AS metadata's `authorization_endpoint`.
     pub authorization_endpoint: &'a str,
@@ -136,6 +136,26 @@ pub struct AuthorizationUrlInputs<'a> {
     pub scope: Option<&'a str>,
     /// Canonical URI of the target resource (RFC 8707 `resource` parameter).
     pub resource: &'a str,
+}
+
+impl fmt::Debug for AuthorizationUrlInputs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthorizationUrlInputs")
+            .field(
+                "authorization_endpoint",
+                &super::redirect::sanitize_url_for_log(self.authorization_endpoint),
+            )
+            .field("client_id", &self.client_id)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("state", &REDACTED)
+            .field("pkce", &self.pkce)
+            .field("scope", &self.scope)
+            .field(
+                "resource",
+                &super::redirect::sanitize_url_for_log(self.resource),
+            )
+            .finish()
+    }
 }
 
 /// Build the authorization request URL. Per RFC 6749 §3.1 the

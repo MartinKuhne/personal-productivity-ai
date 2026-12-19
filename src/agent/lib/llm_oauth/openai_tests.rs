@@ -833,3 +833,294 @@ async fn concurrent_get_valid_access_token_coalesces_refresh_requests() {
     assert_eq!(r1.expect("first caller"), "coalesced-access");
     assert_eq!(r2.expect("second caller"), "coalesced-access");
 }
+
+#[tokio::test]
+async fn shared_in_dir_caches_client_per_canonical_dir_and_propagates_sign_out() {
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let cfg = ChatGptOAuthConfig::default();
+    let c1 = ChatGptOAuthClient::shared_in_dir(temp.path(), cfg.clone()).expect("shared 1");
+    let c2 = ChatGptOAuthClient::shared_in_dir(temp.path(), cfg.clone()).expect("shared 2");
+    assert!(
+        Arc::ptr_eq(&c1, &c2),
+        "shared_in_dir must return the same Arc for identical (dir, config)"
+    );
+
+    c1.store.put(
+        OPENAI_CHATGPT_PROVIDER_KEY,
+        make_stored_token("tok-shared", Some("rt-shared"), 3600, &["openid"]),
+    );
+    assert!(c2.is_signed_in());
+    c2.sign_out().expect("sign out through second handle");
+    assert!(
+        !c1.is_signed_in(),
+        "sign_out on one shared handle must immediately update sibling handles"
+    );
+
+    let cfg_with_override = ChatGptOAuthConfig {
+        browser_override: Some(Arc::new(|_| Ok(()))),
+        ..cfg
+    };
+    let uncached =
+        ChatGptOAuthClient::shared_in_dir(temp.path(), cfg_with_override).expect("uncached");
+    assert!(
+        !Arc::ptr_eq(&c1, &uncached),
+        "configs carrying browser_override must bypass the shared cache"
+    );
+}
+
+#[tokio::test]
+async fn sign_in_persists_issued_dynamic_client_id_and_reuses_it_without_agent_name_hint() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/authorize"))
+        .respond_with(|req: &Request| {
+            let query: HashMap<String, String> = req
+                .url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let redirect_uri = query.get("redirect_uri").expect("redirect_uri");
+            let state = query.get("state").expect("state");
+            let mut location = Url::parse(redirect_uri).expect("valid redirect_uri");
+            location
+                .query_pairs_mut()
+                .append_pair("code", "code-dyn")
+                .append_pair("state", state)
+                .append_pair("client_id", "oaiapp_issued_123");
+            ResponseTemplate::new(302).insert_header("Location", location.as_str())
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "dyn-access-1",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "dyn-refresh-1"
+        })))
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let client = ChatGptOAuthClient::open_in_dir(temp.path(), mock_config(&server)).expect("open");
+
+    let first = client.sign_in().await.expect("first sign-in");
+    assert_eq!(first.client_id.as_deref(), Some("oaiapp_issued_123"));
+    assert_eq!(
+        client
+            .store
+            .get_metadata(METADATA_KEY_ISSUED_CLIENT_ID)
+            .as_deref(),
+        Some("oaiapp_issued_123")
+    );
+
+    client.sign_out().expect("sign out");
+    let second = client.sign_in().await.expect("second sign-in");
+    assert_eq!(second.client_id.as_deref(), Some("oaiapp_issued_123"));
+
+    let requests = server.received_requests().await.expect("received requests");
+    let auth_reqs: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/api/accounts/authorize")
+        .collect();
+    assert_eq!(auth_reqs.len(), 2);
+
+    let q1: HashMap<String, String> = auth_reqs[0]
+        .url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        q1.get("client_id").map(String::as_str),
+        Some(DEFAULT_OPENAI_CLIENT_ID)
+    );
+    assert_eq!(
+        q1.get("agent_name_hint").map(String::as_str),
+        Some(DEFAULT_OPENAI_AGENT_NAME_HINT)
+    );
+    assert!(q1.contains_key("ext_agent_host_id"));
+
+    let q2: HashMap<String, String> = auth_reqs[1]
+        .url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    assert_eq!(
+        q2.get("client_id").map(String::as_str),
+        Some("oaiapp_issued_123")
+    );
+    assert!(
+        !q2.contains_key("agent_name_hint"),
+        "re-login with an issued client_id must omit agent_name_hint"
+    );
+    assert!(q2.contains_key("ext_agent_host_id"));
+
+    let token_reqs: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/api/accounts/oauth/token")
+        .collect();
+    assert_eq!(token_reqs.len(), 2);
+    for req in token_reqs {
+        let form = parse_form_body(&req.body);
+        assert_eq!(
+            form.get("client_id").map(String::as_str),
+            Some("oaiapp_issued_123")
+        );
+    }
+}
+
+#[tokio::test]
+async fn force_refresh_access_token_if_unchanged_coalesces_already_rotated_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "fresh-after-match",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "rt-new"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(TokenStore::in_memory());
+    store.put(
+        OPENAI_CHATGPT_PROVIDER_KEY,
+        make_stored_token("already-rotated", Some("rt-1"), 3600, &["openid"]),
+    );
+    let client = ChatGptOAuthClient::with_store(store, mock_config(&server));
+
+    // When another caller already rotated past `stale-rejected`, no network call fires.
+    let coalesced = client
+        .force_refresh_access_token_if_unchanged("stale-rejected")
+        .await
+        .expect("must return already-rotated token");
+    assert_eq!(coalesced, "already-rotated");
+    assert_eq!(
+        server.received_requests().await.expect("requests").len(),
+        0,
+        "coalesced 401 caller must not issue a duplicate refresh"
+    );
+
+    // When the stored token still matches the rejected token, refresh runs once.
+    let refreshed = client
+        .force_refresh_access_token_if_unchanged("already-rotated")
+        .await
+        .expect("must refresh matching rejected token");
+    assert_eq!(refreshed, "fresh-after-match");
+}
+
+#[tokio::test]
+async fn refresh_invalid_grant_removes_dead_session_from_disk_while_transient_error_keeps_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily unavailable"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": "invalid_grant",
+            "error_description": "Refresh token revoked"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let client = ChatGptOAuthClient::open_in_dir(temp.path(), mock_config(&server)).expect("open");
+    client
+        .persist_token(make_stored_token(
+            "expired-tok",
+            Some("rt-dead"),
+            -60,
+            &["openid"],
+        ))
+        .expect("seed token");
+
+    // 1. Transient 503 fails refresh but preserves the stored session.
+    let transient = client.get_valid_access_token().await;
+    assert!(transient.is_err());
+    assert!(
+        client.is_signed_in(),
+        "transient server error must not erase session"
+    );
+
+    // 2. Permanent `invalid_grant` removes the dead session from memory and disk.
+    let revoked = client.get_valid_access_token().await;
+    assert!(matches!(revoked, Err(OAuthError::RefreshFailed(_))));
+    assert!(
+        !client.is_signed_in(),
+        "invalid_grant must clear dead session so UI offers Sign In again"
+    );
+    let reopened =
+        ChatGptOAuthClient::open_in_dir(temp.path(), mock_config(&server)).expect("reopen");
+    assert!(!reopened.is_signed_in());
+}
+
+#[tokio::test]
+async fn sign_in_surfaces_authorization_denied_and_survives_browser_launch_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/accounts/authorize"))
+        .respond_with(|req: &Request| {
+            let query: HashMap<String, String> = req
+                .url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let redirect_uri = query.get("redirect_uri").expect("redirect_uri");
+            let mut location = Url::parse(redirect_uri).expect("valid redirect_uri");
+            location
+                .query_pairs_mut()
+                .append_pair("error", "access_denied")
+                .append_pair("error_description", "User declined consent");
+            ResponseTemplate::new(302).insert_header("Location", location.as_str())
+        })
+        .mount(&server)
+        .await;
+
+    let store = Arc::new(TokenStore::in_memory());
+    let client = ChatGptOAuthClient::with_store(store, mock_config(&server));
+    let err = client
+        .sign_in()
+        .await
+        .expect_err("denied consent must fail");
+    assert!(
+        matches!(err, OAuthError::AuthorizationDenied(_)),
+        "got {err:?}"
+    );
+    assert!(!client.is_signed_in());
+
+    // Best-effort browser launch: even when browser_override returns Err, hitting the
+    // callback still completes sign-in.
+    let ok_server = MockServer::start().await;
+    mount_authorize_redirect(&ok_server, "manual-code", None).await;
+    Mock::given(method("POST"))
+        .and(path("/api/accounts/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "manual-access",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&ok_server)
+        .await;
+
+    let mut cfg = mock_config(&ok_server);
+    cfg.browser_override = Some(Arc::new(|url: &str| {
+        let _ = redirect_following_browser()(url);
+        Err(OAuthError::Transport(
+            "simulated browser launch warning".to_owned(),
+        ))
+    }));
+    let ok_client = ChatGptOAuthClient::with_store(Arc::new(TokenStore::in_memory()), cfg);
+    let stored = ok_client
+        .sign_in()
+        .await
+        .expect("best-effort browser warning must not abort valid callback");
+    assert_eq!(stored.access_token, "manual-access");
+}

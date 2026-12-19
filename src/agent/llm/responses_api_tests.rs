@@ -834,22 +834,20 @@ fn test_build_request_edge_cases_system_array_developer_and_structured_tool_outp
     ];
 
     let req = build_responses_request("gpt-5", &messages, &Value::Null, 0, false);
-    assert_eq!(req["instructions"], "Line 1\nLine 2");
+    assert_eq!(req["instructions"], "Line 1\nLine 2\n\nDev instruction");
 
     let input = req["input"].as_array().unwrap();
-    assert_eq!(input.len(), 4);
-    assert_eq!(input[0]["role"], "developer");
-    assert_eq!(input[0]["content"][0]["text"], "Dev instruction");
-    assert_eq!(input[1]["content"].as_array().unwrap().len(), 3);
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[0]["content"].as_array().unwrap().len(), 3);
     assert_eq!(
-        input[1]["content"][2],
+        input[0]["content"][2],
         json!({ "type": "input_image", "image_url": "https://example.com/b.png" })
     );
-    assert_eq!(input[2]["role"], "assistant");
-    assert_eq!(input[2]["content"][0]["text"], "Assistant array text");
-    assert_eq!(input[3]["type"], "function_call_output");
-    assert_eq!(input[3]["call_id"], "call_json");
-    let parsed_output: Value = serde_json::from_str(input[3]["output"].as_str().unwrap()).unwrap();
+    assert_eq!(input[1]["role"], "assistant");
+    assert_eq!(input[1]["content"][0]["text"], "Assistant array text");
+    assert_eq!(input[2]["type"], "function_call_output");
+    assert_eq!(input[2]["call_id"], "call_json");
+    let parsed_output: Value = serde_json::from_str(input[2]["output"].as_str().unwrap()).unwrap();
     assert_eq!(parsed_output, json!({ "ok": true, "count": 3 }));
 }
 
@@ -970,4 +968,69 @@ async fn test_send_responses_request_error_logs_nfr004_code_and_redacts_bearer_t
         !logs.contains("leak_me_not"),
         "URL query params MUST be stripped before logging (NFR-009): {logs}"
     );
+}
+
+#[tokio::test]
+async fn test_send_responses_request_timeout_returns_timeout_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/slow"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(250))
+                .set_body_json(json!({"output": []})),
+        )
+        .mount(&server)
+        .await;
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(40))
+        .build()
+        .unwrap();
+    let url = format!("{}/slow", server.uri());
+    let err = send_responses_request(&client, &url, "tok", &json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::Timeout), "got {err:?}");
+}
+
+#[test]
+fn test_parse_responses_sse_distinct_tool_call_ids_sharing_output_index_do_not_merge() {
+    let sse = concat!(
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"list_notes\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.done\n",
+        "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_1\",\"call_id\":\"call_1\",\"arguments\":\"{\\\"dir\\\":\\\"a\\\"}\"}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"read_note\",\"arguments\":\"\"}}\n\n",
+        "event: response.function_call_arguments.done\n",
+        "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"item_id\":\"fc_2\",\"call_id\":\"call_2\",\"arguments\":\"{\\\"path\\\":\\\"b.md\\\"}\"}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    let parsed = parse_responses_sse(sse).expect("must parse distinct calls");
+    let tool_calls = parsed["choices"][0]["message"]["tool_calls"]
+        .as_array()
+        .expect("tool_calls array");
+    assert_eq!(
+        tool_calls.len(),
+        2,
+        "distinct item_id/call_id must not falsely merge even if output_index collides"
+    );
+    assert_eq!(tool_calls[0]["id"], "call_1");
+    assert_eq!(tool_calls[1]["id"], "call_2");
+}
+
+#[test]
+fn test_parse_responses_sse_incomplete_and_refusal_delta_events() {
+    let sse = concat!(
+        "event: response.refusal.delta\n",
+        "data: {\"type\":\"response.refusal.delta\",\"delta\":\"Cannot comply\"}\n\n",
+        "event: response.incomplete\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[]}}\n\n"
+    );
+
+    let parsed = parse_responses_sse(sse).expect("must parse incomplete + refusal SSE");
+    assert_eq!(parsed["choices"][0]["message"]["content"], "Cannot comply");
+    assert_eq!(parsed["choices"][0]["finish_reason"], "length");
 }

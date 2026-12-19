@@ -406,3 +406,53 @@ fn metadata_persists_and_survives_token_removal() {
         Some("urn:uuid:host-1")
     );
 }
+
+#[test]
+fn concurrent_put_and_flush_leaves_no_tmp_files_and_redacts_debug() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = std::sync::Arc::new(
+        TokenStore::open_named(dir.path(), "llm-oauth-tokens.json").expect("open"),
+    );
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let s = std::sync::Arc::clone(&store);
+        handles.push(std::thread::spawn(move || {
+            let mut resp = fake_response();
+            resp.access_token = format!("secret-tok-{i}");
+            s.put(
+                &format!("key-{i}"),
+                StoredToken::from_response(&resp, SystemTime::now(), None, None),
+            );
+            s.flush().expect("concurrent flush must succeed");
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+    store.flush().expect("final flush");
+
+    // Verify Debug output redacts all secret access/refresh tokens (NFR-009).
+    let dbg_store = format!("{store:?}");
+    assert!(!dbg_store.contains("secret-tok-"));
+    let stored = store.get("key-0").expect("key-0 present");
+    let dbg_tok = format!("{stored:?}");
+    assert!(!dbg_tok.contains("secret-tok-0"));
+    assert!(dbg_tok.contains("[REDACTED]"));
+
+    // Verify no leftover `.tmp` files remain and all 8 keys persisted.
+    let tmp_count = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(tmp_count, 0, "atomic flushes must leave zero .tmp files");
+
+    let reopened = TokenStore::open_named(dir.path(), "llm-oauth-tokens.json").expect("reopen");
+    for i in 0..8 {
+        assert_eq!(
+            reopened.get(&format!("key-{i}")).unwrap().access_token,
+            format!("secret-tok-{i}")
+        );
+    }
+}

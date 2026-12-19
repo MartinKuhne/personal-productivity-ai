@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::types::{OAuthError, TokenResponse};
@@ -37,6 +38,12 @@ pub const DEFAULT_EXPIRY_SKEW: Duration = Duration::from_secs(30);
 /// Default file name used for the on-disk MCP token store, written under
 /// the directory supplied to [`TokenStore::open`].
 pub const TOKEN_STORE_FILE_NAME: &str = "mcp-oauth-tokens.json";
+
+/// `[NFR-004]` error code emitted when reading/parsing the on-disk OAuth token store fails.
+pub const ERR_CODE_OAUTH_STORE_READ_FAILED: &str = "OAUTH-4004";
+
+/// `[NFR-004]` error code emitted when flushing the OAuth token store on drop fails.
+pub const ERR_CODE_OAUTH_STORE_WRITE_FAILED: &str = "OAUTH-4005";
 
 /// Schema version of the on-disk file. Bumped if we ever change
 /// the on-disk representation. We refuse to read unknown future
@@ -148,6 +155,9 @@ struct OnDiskStore {
 /// Thread-safe in-memory + on-disk token store.
 pub struct TokenStore {
     inner: Mutex<Inner>,
+    /// Serializes disk writes so concurrent `flush()` calls never race on
+    /// temp-file writes/renames or clear `dirty` out of order.
+    flush_lock: Mutex<()>,
     path: Option<PathBuf>,
     skew: Duration,
 }
@@ -167,6 +177,9 @@ struct Inner {
     tokens: HashMap<String, StoredToken>,
     metadata: HashMap<String, String>,
     dirty: bool,
+    /// Monotonically incremented on every mutation so `flush()` only clears
+    /// `dirty` when no newer mutation landed while disk I/O was in flight.
+    generation: u64,
 }
 
 impl TokenStore {
@@ -189,9 +202,12 @@ impl TokenStore {
                 Err(e) => {
                     // Treat an unreadable store as "no tokens"; the
                     // user would rather log in again than see the
-                    // app fail to start.
-                    tracing::warn!(
-                        path = %path.display(),
+                    // app fail to start. Log at ERROR with [NFR-004]
+                    // code and omit full user path per [NFR-009].
+                    tracing::error!(
+                        name = "oauth.store.read_failed",
+                        error_code = ERR_CODE_OAUTH_STORE_READ_FAILED,
+                        file = %file_name,
                         error = %e,
                         "could not read OAuth token store; starting empty"
                     );
@@ -206,7 +222,9 @@ impl TokenStore {
                 tokens,
                 metadata,
                 dirty: false,
+                generation: 0,
             }),
+            flush_lock: Mutex::new(()),
             path: Some(path),
             skew: DEFAULT_EXPIRY_SKEW,
         })
@@ -221,7 +239,9 @@ impl TokenStore {
                 tokens: HashMap::new(),
                 metadata: HashMap::new(),
                 dirty: false,
+                generation: 0,
             }),
+            flush_lock: Mutex::new(()),
             path: None,
             skew: DEFAULT_EXPIRY_SKEW,
         }
@@ -261,6 +281,7 @@ impl TokenStore {
         if let Ok(mut inner) = self.inner.lock() {
             inner.tokens.insert(resource.to_owned(), token);
             inner.dirty = true;
+            inner.generation = inner.generation.wrapping_add(1);
         }
     }
 
@@ -271,6 +292,7 @@ impl TokenStore {
             && inner.tokens.remove(resource).is_some()
         {
             inner.dirty = true;
+            inner.generation = inner.generation.wrapping_add(1);
         }
     }
 
@@ -290,6 +312,7 @@ impl TokenStore {
         {
             inner.tokens.clear();
             inner.dirty = true;
+            inner.generation = inner.generation.wrapping_add(1);
         }
     }
 
@@ -303,6 +326,7 @@ impl TokenStore {
         if let Ok(mut inner) = self.inner.lock() {
             inner.metadata.insert(key.to_owned(), value);
             inner.dirty = true;
+            inner.generation = inner.generation.wrapping_add(1);
         }
     }
 
@@ -323,6 +347,7 @@ impl TokenStore {
                 let generated = make_value();
                 inner.metadata.insert(key.to_owned(), generated.clone());
                 inner.dirty = true;
+                inner.generation = inner.generation.wrapping_add(1);
                 (generated, true)
             }
         };
@@ -334,12 +359,17 @@ impl TokenStore {
 
     /// Write the current state to disk if anything has changed.
     /// No-op for an in-memory store.
+    #[tracing::instrument(skip_all, name = "oauth.store.flush")]
     pub fn flush(&self) -> Result<(), OAuthError> {
         let path = match &self.path {
             Some(p) => p.clone(),
             None => return Ok(()),
         };
-        let snapshot = {
+        let _flush_guard = self
+            .flush_lock
+            .lock()
+            .map_err(|_| OAuthError::Internal("token store flush lock poisoned".to_owned()))?;
+        let (snapshotted_gen, snapshot) = {
             let inner = self
                 .inner
                 .lock()
@@ -347,19 +377,25 @@ impl TokenStore {
             if !inner.dirty {
                 return Ok(());
             }
-            OnDiskStore {
-                schema_version: STORE_SCHEMA_VERSION,
-                tokens: inner.tokens.clone(),
-                metadata: inner.metadata.clone(),
-            }
+            (
+                inner.generation,
+                OnDiskStore {
+                    schema_version: STORE_SCHEMA_VERSION,
+                    tokens: inner.tokens.clone(),
+                    metadata: inner.metadata.clone(),
+                },
+            )
         };
         write_disk(&path, &snapshot)?;
-        if let Ok(mut inner) = self.inner.lock() {
+        if let Ok(mut inner) = self.inner.lock()
+            && inner.generation == snapshotted_gen
+        {
             inner.dirty = false;
         }
         Ok(())
     }
 
+    #[tracing::instrument(skip_all, name = "oauth.store.read_disk")]
     fn read_disk(path: &Path) -> Result<OnDiskStore, OAuthError> {
         let body = std::fs::read_to_string(path)
             .map_err(|e| OAuthError::Transport(format!("read token store: {e}")))?;
@@ -378,13 +414,18 @@ impl TokenStore {
 impl Drop for TokenStore {
     fn drop(&mut self) {
         if let Err(e) = self.flush() {
-            tracing::warn!(
+            tracing::error!(
+                name = "oauth.store.drop_flush_failed",
+                error_code = ERR_CODE_OAUTH_STORE_WRITE_FAILED,
                 error = %e,
                 "failed to flush OAuth token store on drop"
             );
         }
     }
 }
+
+/// Process-wide sequence number for unique atomic temp filenames.
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn write_disk(path: &Path, store: &OnDiskStore) -> Result<(), OAuthError> {
     if let Some(parent) = path.parent() {
@@ -393,20 +434,32 @@ fn write_disk(path: &Path, store: &OnDiskStore) -> Result<(), OAuthError> {
     }
     let body = serde_json::to_string_pretty(store)
         .map_err(|e| OAuthError::Internal(format!("serialize token store: {e}")))?;
-    // Write to a sibling temp file and atomically rename, so a
-    // crash mid-write doesn't leave a truncated JSON file behind.
-    let tmp = path.with_extension("json.tmp");
+    // Write to a unique sibling temp file and atomically rename, so a
+    // crash mid-write doesn't leave a truncated JSON file behind and
+    // concurrent writers never collide on a fixed `.json.tmp` path.
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("oauth-tokens.json");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&tmp, body)
         .map_err(|e| OAuthError::Transport(format!("write token store: {e}")))?;
+    // Set restrictive permissions on the temp file before renaming into place.
+    // On Windows, same-directory rename preserves the ACL already set on `&tmp`,
+    // avoiding a redundant second `icacls` subprocess spawn per flush.
     set_owner_only_permissions(&tmp)?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| OAuthError::Transport(format!("rename token store: {e}")))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(OAuthError::Transport(format!("rename token store: {e}")));
+    }
+    #[cfg(not(windows))]
     set_owner_only_permissions(path)?;
     Ok(())
 }
 
 /// Set restrictive file permissions. POSIX: `0600`. Windows: best-effort
-/// ACL tightening via `icacls`.
+/// owner-only Full Control ACL via `icacls` without flashing a console window.
 fn set_owner_only_permissions(path: &Path) -> Result<(), OAuthError> {
     #[cfg(unix)]
     {
@@ -418,22 +471,28 @@ fn set_owner_only_permissions(path: &Path) -> Result<(), OAuthError> {
     }
     #[cfg(windows)]
     {
-        // On Windows we try to clear read permissions for "Everyone"
-        // and "Users" via icacls. This is best-effort — we don't
-        // fail the whole save if it errors.
+        use std::os::windows::process::CommandExt;
+        /// Windows process creation flag preventing a transient console window in GUI builds.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let path_str = match path.to_str() {
             Some(s) => s,
             None => return Ok(()),
         };
+        let username = match std::env::var("USERNAME") {
+            Ok(u) if !u.trim().is_empty() => u,
+            _ => return Ok(()),
+        };
+        // Grant Full Control `(F)` to the current owner while removing inherited
+        // ACLs for other users so subsequent flushes/refreshes can still replace
+        // the file cleanly.
         let _ = std::process::Command::new("icacls")
             .arg(path_str)
             .arg("/inheritance:r")
             .arg("/grant:r")
-            .arg(format!(
-                "{}:(R)",
-                std::env::var("USERNAME").unwrap_or_default()
-            ))
-            .status();
+            .arg(format!("{username}:(F)"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
     }
     Ok(())
 }

@@ -531,12 +531,17 @@ pub enum McpServerConfig {
 impl std::fmt::Debug for McpServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Stdio { command, args, env } => f
-                .debug_struct("McpServerConfig::Stdio")
-                .field("command", command)
-                .field("args", args)
-                .field("env", env)
-                .finish(),
+            Self::Stdio { command, args, env } => {
+                let redacted_env: HashMap<_, _> = env
+                    .keys()
+                    .map(|k| (k.clone(), REDACTED.to_string()))
+                    .collect();
+                f.debug_struct("McpServerConfig::Stdio")
+                    .field("command", command)
+                    .field("args", args)
+                    .field("env", &redacted_env)
+                    .finish()
+            }
             Self::Sse {
                 url,
                 headers,
@@ -579,6 +584,57 @@ pub struct AgentConfig {
     pub(crate) content_libraries: Vec<ContentLibrary>,
     pub(crate) system_library_name: Option<String>,
     pub(crate) web_fetch_allow_private_networks: bool,
+}
+
+/// Shared deterministic lowest-cost model selection for `use_case` across both
+/// [`AgentConfig`] and `AppConfig`.
+///
+/// Ranks by `(cost, key)` so equal-cost ties resolve deterministically instead
+/// of depending on `HashMap` hash seed order.
+pub fn model_for_use_case_from_map<'a>(
+    models: &'a HashMap<String, LlmConfig>,
+    use_case: &str,
+) -> Option<(&'a String, &'a LlmConfig)> {
+    models
+        .iter()
+        .filter(|(_, cfg)| cfg.has_use_case(use_case) && cfg.supports_use_case(use_case))
+        .min_by_key(|(key, cfg)| (cfg.get_cost(), key.as_str()))
+}
+
+/// Shared chat model selection logic used by both [`AgentConfig`] and `AppConfig`.
+///
+/// Respects an explicit `selected_chat_model` override first; otherwise selects
+/// the lowest-cost `"chat"` model, preferring models with valid auth
+/// configuration over unconfigured placeholders (with deterministic key
+/// tie-breaking), and finally falls back to the first model lexicographically.
+pub fn select_chat_model_from_map<'a>(
+    models: &'a HashMap<String, LlmConfig>,
+    selected_chat_model: Option<&str>,
+) -> Result<&'a LlmConfig, String> {
+    let model_cfg = if let Some(key) = selected_chat_model
+        && let Some(cfg) = models.get(key)
+    {
+        cfg
+    } else if let Some((_, cfg)) = models
+        .iter()
+        .filter(|(_, cfg)| cfg.has_use_case("chat") && cfg.supports_use_case("chat"))
+        .min_by_key(|(key, cfg)| (!cfg.is_configured_for_auth(), cfg.get_cost(), key.as_str()))
+    {
+        cfg
+    } else if let Some((_, cfg)) = models
+        .iter()
+        .min_by_key(|(key, cfg)| (!cfg.is_configured_for_auth(), key.as_str()))
+    {
+        cfg
+    } else {
+        return Err(ERR_NO_MODELS_CONFIGURED.to_string());
+    };
+
+    if !model_cfg.is_configured_for_auth() {
+        return Err(ERR_API_KEY_INVALID.to_string());
+    }
+
+    Ok(model_cfg)
 }
 
 impl AgentConfig {
@@ -653,46 +709,17 @@ impl AgentConfig {
 
     /// Cheapest configured model that declares `use_case`, if any.
     ///
-    /// Ranking uses [`LlmConfig::get_cost`], so a model with no declared price
-    /// counts as free ([AGENT-005]) and wins against a priced one. Among
-    /// candidates that rank equally, `HashMap` iteration order decides — the
-    /// map has no defined order, so callers must not depend on which tied
-    /// model is returned.
+    /// Ranking uses `(cost, key)` so a model with no declared price counts as
+    /// free ([AGENT-005]) and equal-cost ties break deterministically by model key.
     pub fn model_for_use_case(&self, use_case: impl AsRef<str>) -> Option<(&String, &LlmConfig)> {
-        let uc_ref = use_case.as_ref();
-        self.models
-            .iter()
-            .filter(|(_, cfg)| cfg.has_use_case(uc_ref) && cfg.supports_use_case(uc_ref))
-            .min_by_key(|(_, cfg)| cfg.get_cost())
+        model_for_use_case_from_map(&self.models, use_case.as_ref())
     }
 
     /// Select a chat model, preferring the explicitly chosen `selected_chat_model`,
-    /// then the lowest-cost `"chat"` model, falling back to the first available model,
-    /// and validating backend authentication configuration.
+    /// then the lowest-cost `"chat"` model (preferring configured credentials),
+    /// falling back to the first available model, and validating backend auth.
     pub fn select_chat_model(&self) -> Result<&LlmConfig, String> {
-        let model_cfg = if let Some(key) = &self.selected_chat_model {
-            if let Some(cfg) = self.models.get(key) {
-                cfg
-            } else if let Some((_key, model_cfg)) = self.model_for_use_case("chat") {
-                model_cfg
-            } else if let Some(model_cfg) = self.models.values().next() {
-                model_cfg
-            } else {
-                return Err(ERR_NO_MODELS_CONFIGURED.to_string());
-            }
-        } else if let Some((_key, model_cfg)) = self.model_for_use_case("chat") {
-            model_cfg
-        } else if let Some(model_cfg) = self.models.values().next() {
-            model_cfg
-        } else {
-            return Err(ERR_NO_MODELS_CONFIGURED.to_string());
-        };
-
-        if !model_cfg.is_configured_for_auth() {
-            return Err(ERR_API_KEY_INVALID.to_string());
-        }
-
-        Ok(model_cfg)
+        select_chat_model_from_map(&self.models, self.selected_chat_model.as_deref())
     }
 }
 

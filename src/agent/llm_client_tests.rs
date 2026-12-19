@@ -938,7 +938,7 @@ async fn test_chat_completion_async_chatgpt_oauth_happy_path_json_response() {
     let req_body: serde_json::Value = requests[0].body_json().unwrap();
     assert_eq!(req_body["model"], "gpt-5");
     assert_eq!(req_body["instructions"], "Be concise.");
-    assert_eq!(req_body["stream"], true);
+    assert_eq!(req_body["stream"], false);
     assert_eq!(req_body["store"], false);
     assert_eq!(req_body["max_output_tokens"], 2048);
     assert_eq!(req_body["tools"][0]["name"], "list_notes");
@@ -1263,7 +1263,7 @@ async fn test_chat_completion_async_chatgpt_oauth_double_401_fails_cleanly_witho
         .await
         .expect_err("double 401 must fail with auth expired");
     assert!(
-        matches!(err, AgentError::ConfigError(ref msg) if msg == ERR_CHATGPT_AUTH_EXPIRED),
+        matches!(err, AgentError::ConfigError(ref msg) if msg.starts_with(ERR_CHATGPT_AUTH_EXPIRED)),
         "unexpected error: {err:?}"
     );
 }
@@ -1305,7 +1305,7 @@ async fn test_chat_completion_async_chatgpt_oauth_401_when_refresh_fails_returns
         .await
         .expect_err("401 without refresh token must fail with auth expired");
     assert!(
-        matches!(err, AgentError::ConfigError(ref msg) if msg == ERR_CHATGPT_AUTH_EXPIRED),
+        matches!(err, AgentError::ConfigError(ref msg) if msg.starts_with(ERR_CHATGPT_AUTH_EXPIRED)),
         "unexpected error: {err:?}"
     );
 }
@@ -1414,4 +1414,299 @@ async fn test_chat_completion_async_chatgpt_oauth_retries_transient_503_then_suc
         resp["choices"][0]["message"]["content"],
         "Recovered from 503"
     );
+}
+
+#[tokio::test]
+async fn test_chat_completion_chatgpt_oauth_sets_stream_true_only_for_codex_backend_url() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::TempDir::new().unwrap();
+    seed_chatgpt_token(
+        dir.path(),
+        "valid-token-codex",
+        Some("rt-codex"),
+        Some(future_epoch_secs(3600)),
+        None,
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/backend-api/codex/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Codex reply"}]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let client = make_chatgpt_oauth_client(
+        dir.path(),
+        format!("{}/backend-api/codex/responses", server.uri()),
+        None,
+        None,
+    );
+    let resp = client
+        .chat_completion_async(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &serde_json::Value::Null,
+        )
+        .await
+        .expect("codex endpoint must succeed");
+    assert_eq!(resp["choices"][0]["message"]["content"], "Codex reply");
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = requests[0].body_json().unwrap();
+    assert_eq!(body["stream"], true);
+}
+
+#[test]
+fn test_chat_completion_sync_works_from_os_thread_multi_thread_and_current_thread_tokio() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mock_rt = tokio::runtime::Runtime::new().unwrap();
+    let server = mock_rt.block_on(MockServer::start());
+    mock_rt.block_on(async {
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Sync OK"}]
+                }]
+            })))
+            .mount(&server)
+            .await;
+    });
+
+    let dir = tempfile::TempDir::new().unwrap();
+    seed_chatgpt_token(
+        dir.path(),
+        "sync-token",
+        None,
+        Some(future_epoch_secs(3600)),
+        None,
+    );
+    let client = make_chatgpt_oauth_client(
+        dir.path(),
+        format!("{}/v1/responses", server.uri()),
+        None,
+        None,
+    );
+    let msgs = vec![serde_json::json!({"role": "user", "content": "ping"})];
+
+    // 1. Plain OS thread
+    let r_os = client
+        .chat_completion(&msgs, &serde_json::Value::Null)
+        .expect("OS thread sync completion");
+    assert_eq!(r_os["choices"][0]["message"]["content"], "Sync OK");
+
+    // 2. Multi-threaded Tokio runtime
+    let mt_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let r_mt = mt_rt.block_on(async {
+        client
+            .chat_completion(&msgs, &serde_json::Value::Null)
+            .expect("multi-thread Tokio sync completion must not panic")
+    });
+    assert_eq!(r_mt["choices"][0]["message"]["content"], "Sync OK");
+
+    // 3. Current-thread Tokio runtime
+    let ct_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let r_ct = ct_rt.block_on(async {
+        client
+            .chat_completion(&msgs, &serde_json::Value::Null)
+            .expect("current-thread Tokio sync completion must not panic")
+    });
+    assert_eq!(r_ct["choices"][0]["message"]["content"], "Sync OK");
+}
+
+#[tokio::test]
+async fn test_chat_completion_chatgpt_oauth_401_then_429_direct_403_and_corrupt_store() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    // (a) Corrupt llm-oauth-tokens.json degrades cleanly to ERR_CHATGPT_NOT_SIGNED_IN.
+    let corrupt_dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        corrupt_dir
+            .path()
+            .join(crate::lib::llm_oauth::LLM_TOKEN_STORE_FILE_NAME),
+        "{not valid json",
+    )
+    .unwrap();
+    let corrupt_client = make_chatgpt_oauth_client(
+        corrupt_dir.path(),
+        "http://127.0.0.1:1/v1/responses".to_string(),
+        None,
+        None,
+    );
+    let corrupt_err = corrupt_client
+        .chat_completion_async(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &serde_json::Value::Null,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        corrupt_err
+            .user_message()
+            .contains(ERR_CHATGPT_NOT_SIGNED_IN),
+        "got {corrupt_err:?}"
+    );
+
+    // (b) Direct 403 returns HttpError without attempting refresh.
+    let dir_403 = tempfile::TempDir::new().unwrap();
+    seed_chatgpt_token(
+        dir_403.path(),
+        "tok-403",
+        Some("rt-403"),
+        Some(future_epoch_secs(3600)),
+        None,
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/forbidden"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client_403 = make_chatgpt_oauth_client(
+        dir_403.path(),
+        format!("{}/forbidden", server.uri()),
+        Some(format!("{}/token", server.uri())),
+        None,
+    );
+    let err_403 = client_403
+        .chat_completion_async(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &serde_json::Value::Null,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_403, AgentError::HttpError { status: 403, .. }));
+
+    // (c) 401 -> refresh -> 429 maps cleanly to ERR_CHATGPT_RATE_LIMITED.
+    let dir_401_429 = tempfile::TempDir::new().unwrap();
+    seed_chatgpt_token(
+        dir_401_429.path(),
+        "stale-tok",
+        Some("rt-401-429"),
+        Some(future_epoch_secs(3600)),
+        None,
+    );
+    Mock::given(method("POST"))
+        .and(path("/rl-after-401"))
+        .and(header("authorization", "Bearer stale-tok"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("expired"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "fresh-tok",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rl-after-401"))
+        .and(header("authorization", "Bearer fresh-tok"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "45")
+                .set_body_string("quota exceeded"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client_401_429 = make_chatgpt_oauth_client(
+        dir_401_429.path(),
+        format!("{}/rl-after-401", server.uri()),
+        Some(format!("{}/token", server.uri())),
+        None,
+    );
+    let err_429 = client_401_429
+        .chat_completion_async(
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            &serde_json::Value::Null,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_429.user_message().contains(ERR_CHATGPT_RATE_LIMITED),
+        "got {err_429:?}"
+    );
+    assert!(err_429.user_message().contains("45"), "got {err_429:?}");
+}
+
+#[test]
+fn test_from_agent_config_blocks_platform_default_config_dirs() {
+    let mut models = std::collections::HashMap::new();
+    models.insert(
+        "chatgpt".to_string(),
+        LlmConfig {
+            backend: LlmBackendKind::ChatGptOAuth,
+            model: "gpt-5".to_string(),
+            ..Default::default()
+        },
+    );
+
+    if let Ok(app_data) = std::env::var("APPDATA")
+        && !app_data.is_empty()
+    {
+        let cfg = crate::config::AgentConfigBuilder::new()
+            .with_models(models.clone())
+            .with_config_path(PathBuf::from(&app_data).join("fastmd").join("config.yaml"))
+            .build();
+        let client = LLMClient::from_agent_config(&cfg, Some("chatgpt")).unwrap();
+        assert!(matches!(
+            client.transport(),
+            LlmTransport::ChatGptOAuth {
+                token_store_dir: None,
+                ..
+            }
+        ));
+    }
+
+    if let Ok(user_profile) = std::env::var("USERPROFILE")
+        && !user_profile.is_empty()
+    {
+        let cfg = crate::config::AgentConfigBuilder::new()
+            .with_models(models)
+            .with_config_path(
+                PathBuf::from(&user_profile)
+                    .join(".fastmd")
+                    .join("config.yaml"),
+            )
+            .build();
+        let client = LLMClient::from_agent_config(&cfg, Some("chatgpt")).unwrap();
+        assert!(matches!(
+            client.transport(),
+            LlmTransport::ChatGptOAuth {
+                token_store_dir: None,
+                ..
+            }
+        ));
+    }
 }

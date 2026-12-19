@@ -15,19 +15,38 @@ use std::path::Path;
 /// not offer (NFR-004).
 const WEB_DELEGATE_UNKNOWN_TOOL_ERROR: &str = "WEB-4001";
 
+/// Error code logged when the delegate cannot select a configured chat model (NFR-004).
+const WEB_DELEGATE_CONFIG_ERROR: &str = "WEB-4008";
+
+/// Error code logged when the delegate LLM completion request fails (NFR-004).
+const WEB_DELEGATE_API_ERROR: &str = "WEB-4009";
+
+/// Error code logged when the delegate LLM response has an invalid schema (NFR-004).
+const WEB_DELEGATE_SCHEMA_ERROR: &str = "WEB-4010";
+
 /// Delegates web research tasks to a dedicated sub-agent turn loop using LLM completions.
 ///
 /// The loop stops when the model delivers its answer, when a turn returns no
 /// tool calls, or when a tool call cannot be resolved: a tool the delegate does
 /// not offer is recorded as an error envelope and the delegation ends there
 /// instead of being retried for the whole `max_loops` budget.
+#[tracing::instrument(
+    skip_all,
+    name = "tool.web_delegate",
+    fields(instruction_len = instruction.len())
+)]
 pub fn tool_web_delegate(
     config: &AgentConfig,
     instruction: &str,
     cache: &crate::tools::registry::cache::ToolCache,
 ) -> Result<crate::tools::dtos::WebDelegateResponse, String> {
     let model_cfg = config.select_chat_model().map_err(|e| {
-        tracing::warn!(name = "tool.web_delegate.missing_api_key", "{}", e);
+        tracing::error!(
+            name = "tool.web_delegate.missing_api_key",
+            error_code = WEB_DELEGATE_CONFIG_ERROR,
+            error = %e,
+            "Delegate could not select a configured chat model."
+        );
         e
     })?;
 
@@ -108,6 +127,7 @@ pub fn tool_web_delegate(
             Err(e) => {
                 tracing::error!(
                     name = "tool.web_delegate.api_request_failed",
+                    error_code = WEB_DELEGATE_API_ERROR,
                     error = %e,
                     "Delegate API request failed."
                 );
@@ -117,14 +137,25 @@ pub fn tool_web_delegate(
         let choice = match resp_val.get("choices").and_then(|c| c.get(0)) {
             Some(c) => c,
             None => {
-                tracing::error!(name = "tool.web_delegate.invalid_schema", response = ?resp_val, "Delegate API response missing 'choices' array. Operator should verify model configuration.");
+                tracing::error!(
+                    name = "tool.web_delegate.invalid_schema",
+                    error_code = WEB_DELEGATE_SCHEMA_ERROR,
+                    model = %model_name,
+                    has_choices = resp_val.get("choices").is_some(),
+                    "Delegate API response missing 'choices' array. Operator should verify model configuration."
+                );
                 return Err("No choices in delegate response".to_string());
             }
         };
         let message = match choice.get("message") {
             Some(m) => m.clone(),
             None => {
-                tracing::error!(name = "tool.web_delegate.missing_message", choice = ?choice, "Delegate API response missing 'message' field. Operator should verify model configuration.");
+                tracing::error!(
+                    name = "tool.web_delegate.missing_message",
+                    error_code = WEB_DELEGATE_SCHEMA_ERROR,
+                    model = %model_name,
+                    "Delegate API response missing 'message' field. Operator should verify model configuration."
+                );
                 return Err("No message in delegate choice".to_string());
             }
         };
