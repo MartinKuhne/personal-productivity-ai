@@ -1481,3 +1481,70 @@ fn test_menu_keyboard_lane_merges_into_the_app_subscription() {
     let again = super::menu_keyboard_events();
     drop(again);
 }
+
+#[test]
+fn test_prompt_history_key_to_message_maps_unmodified_ignored_arrows() {
+    let up = iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp);
+    let down = iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown);
+    let none = iced::keyboard::Modifiers::empty();
+
+    assert_eq!(
+        super::prompt_history_key_to_message(
+            pressed(up.clone(), none),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique()
+        ),
+        Some(Message::Agent(
+            crate::ui_iced::message::AgentMessage::HistoryPrevious
+        ))
+    );
+    assert_eq!(
+        super::prompt_history_key_to_message(
+            pressed(down.clone(), none),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique()
+        ),
+        Some(Message::Agent(
+            crate::ui_iced::message::AgentMessage::HistoryNext
+        ))
+    );
+    // Releases, captured events, modified chords, and non-arrow keys are ignored.
+    assert_eq!(
+        super::prompt_history_key_to_message(
+            released(up.clone(), none),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique()
+        ),
+        None
+    );
+    assert_eq!(
+        super::prompt_history_key_to_message(
+            pressed(up.clone(), none),
+            iced::event::Status::Captured,
+            iced::window::Id::unique()
+        ),
+        None
+    );
+    assert_eq!(
+        super::prompt_history_key_to_message(
+            pressed(up.clone(), iced::keyboard::Modifiers::CTRL),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique()
+        ),
+        None
+    );
+    assert_eq!(
+        super::prompt_history_key_to_message(
+            pressed(
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+                none
+            ),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique()
+        ),
+        None
+    );
+
+    let lane: iced::Subscription<Message> = super::prompt_history_keyboard_events();
+    drop(lane);
+}

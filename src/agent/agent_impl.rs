@@ -22,6 +22,9 @@ pub fn run_agent(ctx: AgentContext) -> (Vec<serde_json::Value>, usize) {
     run_agent_inner(ctx)
 }
 fn run_agent_inner(ctx: AgentContext) -> (Vec<serde_json::Value>, usize) {
+    // Record the submitted prompt immediately so it is preserved even if LLM
+    // resolution or inference subsequently fails (VFS-111).
+    ctx.observer.on_prompt_submitted(&ctx.prompt);
     let llm = match resolve_ll_client(&ctx) {
         Some(c) => c,
         None => return (Vec::new(), ctx.start_turn),

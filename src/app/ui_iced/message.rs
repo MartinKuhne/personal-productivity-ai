@@ -551,6 +551,28 @@ pub enum AgentMessage {
         /// The field's new contents.
         text: String,
     },
+    /// The command-input field gained or lost keyboard focus.
+    ///
+    /// Tracked so the ArrowUp/ArrowDown prompt-history subscription is mounted
+    /// only while the prompt field holds focus.
+    InputFocusChanged {
+        /// `true` when the prompt field gained focus, `false` when it blurred.
+        focused: bool,
+    },
+    /// The command-input field settled its value on blur without submitting.
+    ///
+    /// Kept separate from [`Self::InputChanged`] so a blur immediately after
+    /// recalling a prompt does not overwrite the recalled text with the stale
+    /// pre-recall buffer held inside `TextInputController`.
+    InputFocusCommitted {
+        /// The settled text reported by the field on focus loss.
+        text: String,
+    },
+    /// Recall the previous (older) submitted prompt (`ArrowUp` in the prompt field).
+    HistoryPrevious,
+    /// Recall the next (newer) submitted prompt, or restore the live draft
+    /// (`ArrowDown` in the prompt field).
+    HistoryNext,
     /// The user submitted the command input (`Enter` without `Shift`).
     /// The reducer parses the intent into one or more [`UserCommand`]s.
     Submit {

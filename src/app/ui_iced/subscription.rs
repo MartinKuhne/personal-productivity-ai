@@ -96,7 +96,7 @@ use crate::bus::events::directory::DirectoryChanged;
 use crate::bus::events::file::FileChanged;
 use crate::bus::events::{AgentEvent, BackgroundEvent, ConfigArrived};
 use crate::ui_iced::message::{
-    BusSource, InboundMessage, MenuMessage, Message, OverlayMessage, WindowMessage,
+    AgentMessage, BusSource, InboundMessage, MenuMessage, Message, OverlayMessage, WindowMessage,
 };
 use hoarfrost::surface::menu::cascade::MenuKey;
 
@@ -471,6 +471,52 @@ pub fn menu_key_to_message(
         _ => return None,
     };
     Some(Message::Menu(MenuMessage::Key(menu_key)))
+}
+
+/// The prompt-history navigation keyboard lane.
+///
+/// Mounted **only while the agent prompt input holds focus** (and no menu is
+/// open), mirroring [`menu_keyboard_events`] so ArrowUp/ArrowDown are never
+/// intercepted from text editors, scrollables, or menus elsewhere in the app.
+pub fn prompt_history_keyboard_events() -> iced::Subscription<Message> {
+    iced::event::listen_with(prompt_history_key_to_message)
+}
+
+/// Pure `ArrowUp` / `ArrowDown` → prompt-history recall mapping.
+///
+/// * **`Status::Ignored` only.** Single-line `iced::widget::text_input` does
+///   not consume `ArrowUp` or `ArrowDown`, so they arrive `Ignored`; any widget
+///   that consumes them keeps them.
+/// * **`KeyPressed` only.** A release is not a navigation step.
+/// * **Unmodified navigation only.** `Ctrl`/`Cmd`/`Alt` chords are ignored so
+///   system or editor shortcuts are not hijacked.
+///
+/// [RUST-020]: pure.
+#[must_use]
+pub fn prompt_history_key_to_message(
+    event: iced::Event,
+    status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    if status != iced::event::Status::Ignored {
+        return None;
+    }
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) = event
+    else {
+        return None;
+    };
+    if modifiers.control() || modifiers.command() || modifiers.alt() {
+        return None;
+    }
+    match key {
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => {
+            Some(Message::Agent(AgentMessage::HistoryPrevious))
+        }
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => {
+            Some(Message::Agent(AgentMessage::HistoryNext))
+        }
+        _ => None,
+    }
 }
 
 /// Pure `Esc` → dismiss mapping for the keyboard lane ([UI-056]).

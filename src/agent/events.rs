@@ -178,6 +178,12 @@ pub struct DelegateToolCall {
 pub trait AgentEventObserver: Send + Sync {
     /// Emitted when a new session starts.
     fn on_session_started(&self);
+    /// Emitted when a prompt is submitted for execution, before LLM inference
+    /// begins (VFS-111).
+    ///
+    /// Default implementation is a no-op so existing observers that do not
+    /// need eager prompt logging remain unchanged.
+    fn on_prompt_submitted(&self, _prompt: &str) {}
     /// Emitted when a session finishes with full history.
     fn on_session_finished(&self, history: Vec<serde_json::Value>);
     /// Emitted when turn status changes.
@@ -207,6 +213,7 @@ pub type AgentObserverFactory = Arc<dyn Fn(Uuid) -> Arc<dyn AgentEventObserver> 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentObserverEvent {
     SessionStarted,
+    PromptSubmitted(String),
     SessionFinished(Vec<serde_json::Value>),
     Status(AgentStatus),
     Thinking(String),
@@ -253,6 +260,12 @@ impl AgentEventObserver for RecordingObserver {
             .lock()
             .unwrap()
             .push(AgentObserverEvent::SessionStarted);
+    }
+    fn on_prompt_submitted(&self, prompt: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(AgentObserverEvent::PromptSubmitted(prompt.to_string()));
     }
     fn on_session_finished(&self, history: Vec<serde_json::Value>) {
         self.events

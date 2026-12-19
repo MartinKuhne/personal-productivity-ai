@@ -145,7 +145,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::Tree(message) => tasks.extend(reduce_tree(state, message)),
         Message::Tab(message) => reduce_tab(state, message),
         Message::Editor(message) => tasks.extend(reduce_editor(state, message)),
-        Message::Agent(message) => reduce_agent(state, message),
+        Message::Agent(message) => tasks.extend(reduce_agent(state, message)),
         Message::Search(message) => tasks.extend(reduce_search(state, message)),
         Message::Logs(message) => reduce_logs(state, message),
         Message::Theme(message) => reduce_theme(state, message),
@@ -947,6 +947,13 @@ fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> 
             // launch (`UIF-WIN-001`).
             state.app.persisted_ui_state.left_panel_width = state.app.layout.left_panel_width;
             state.app.persisted_ui_state.right_panel_width = state.app.layout.right_panel_width;
+            state.app.persisted_ui_state.agent_prompt_history = state
+                .app
+                .orchestrator
+                .agent_panel_state
+                .prompt_history
+                .entries()
+                .to_vec();
             if snapshot.minimized {
                 tracing::info!(
                     "Window is minimized on close; preserving last normal window geometry"
@@ -2137,19 +2144,90 @@ fn close_editor(state: &mut AppState) {
 // ───────────────────────────── agent / search ─────────────────────────────
 
 /// Agent panel and command-input reductions (UI-041).
-fn reduce_agent(state: &mut AppState, message: AgentMessage) {
+fn reduce_agent(state: &mut AppState, message: AgentMessage) -> Vec<Task<Message>> {
     match message {
         AgentMessage::InputChanged { text } => {
             state.app.orchestrator.agent_panel_state.command_input = text;
+            state.overlay.prompt_recalled = false;
+            Vec::new()
+        }
+        AgentMessage::InputFocusChanged { focused } => {
+            state.overlay.prompt_input_focused = focused;
+            Vec::new()
+        }
+        AgentMessage::InputFocusCommitted { text } => {
+            if !state.overlay.prompt_recalled {
+                state.app.orchestrator.agent_panel_state.command_input = text;
+            }
+            Vec::new()
+        }
+        AgentMessage::HistoryPrevious => {
+            let panel = &mut state.app.orchestrator.agent_panel_state;
+            let Some(recalled) = panel.prompt_history.recall_previous(&panel.command_input) else {
+                return Vec::new();
+            };
+            panel.command_input = recalled;
+            state.overlay.prompt_recalled = true;
+            vec![iced::widget::operation::move_cursor_to_end(
+                crate::ui_iced::agent::prompt_input::PROMPT_INPUT_ID,
+            )]
+        }
+        AgentMessage::HistoryNext => {
+            let panel = &mut state.app.orchestrator.agent_panel_state;
+            let Some(recalled) = panel.prompt_history.recall_next() else {
+                return Vec::new();
+            };
+            panel.command_input = recalled;
+            state.overlay.prompt_recalled = true;
+            vec![iced::widget::operation::move_cursor_to_end(
+                crate::ui_iced::agent::prompt_input::PROMPT_INPUT_ID,
+            )]
         }
         AgentMessage::Submit { text } => {
-            let commands = submit_commands(state.app.agent().state().running, &text);
+            let submitted = if state.overlay.prompt_recalled {
+                state
+                    .app
+                    .orchestrator
+                    .agent_panel_state
+                    .command_input
+                    .clone()
+            } else {
+                text
+            };
+            state.overlay.prompt_recalled = false;
+            let commands = submit_commands(state.app.agent().state().running, &submitted);
+            if !commands.is_empty() {
+                state
+                    .app
+                    .orchestrator
+                    .agent_panel_state
+                    .prompt_history
+                    .push(&submitted);
+                state.app.persisted_ui_state.agent_prompt_history = state
+                    .app
+                    .orchestrator
+                    .agent_panel_state
+                    .prompt_history
+                    .entries()
+                    .to_vec();
+                if let Err(error) =
+                    persisted::save_ui_state(state.storage.as_ref(), &state.app.persisted_ui_state)
+                {
+                    tracing::error!(
+                        name = persisted::UI_STATE_SAVE_ERROR_CODE,
+                        %error,
+                        "Failed to persist agent prompt history"
+                    );
+                }
+            }
             for command in commands {
                 publish_and_drain(state, command);
             }
+            Vec::new()
         }
         AgentMessage::ThinkingToggled { expanded } => {
             state.overlay.thinking_expanded = expanded;
+            Vec::new()
         }
         AgentMessage::ScrollReported {
             offset_y,
@@ -2161,6 +2239,7 @@ fn reduce_agent(state: &mut AppState, message: AgentMessage) {
                 viewport_height,
                 content_height,
             });
+            Vec::new()
         }
     }
 }

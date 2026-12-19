@@ -2196,3 +2196,31 @@ fn test_boot_with_persisted_uses_the_supplied_snapshot_rather_than_re_reading_st
         "the supplied scale multiplier must survive into the scale request"
     );
 }
+
+#[test]
+fn test_boot_with_persisted_hydrates_agent_prompt_history() {
+    let mut persisted = populated_persisted();
+    persisted.agent_prompt_history = vec!["earlier".to_string(), "latest".to_string()];
+
+    let (state, _task) = boot_with_persisted(
+        LaunchInputs {
+            config: marker_config(),
+            config_bus: Bus::<ConfigArrived>::new(),
+            config_storage: Arc::new(InMemoryConfigStorage::new()),
+            ui_state_storage: Arc::new(InMemoryUiStateStorage::new()),
+            args: vec!["fastmd_iced".to_string()],
+        },
+        persisted,
+    );
+
+    assert_eq!(
+        state
+            .app
+            .orchestrator
+            .agent_panel_state
+            .prompt_history
+            .entries(),
+        &["earlier", "latest"],
+        "boot must restore persisted agent prompt history into AgentPanelState"
+    );
+}

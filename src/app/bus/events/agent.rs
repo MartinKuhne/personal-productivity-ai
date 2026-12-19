@@ -249,6 +249,12 @@ impl AgentEventObserver for CompositeAgentEventObserver {
         }
     }
 
+    fn on_prompt_submitted(&self, prompt: &str) {
+        for obs in &self.observers {
+            obs.on_prompt_submitted(prompt);
+        }
+    }
+
     fn on_session_finished(&self, history: Vec<serde_json::Value>) {
         for obs in &self.observers {
             obs.on_session_finished(history.clone());

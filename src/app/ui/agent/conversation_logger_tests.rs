@@ -646,3 +646,104 @@ fn test_conversation_logger_observer_orphan_tool_result_recorded_with_empty_args
         "orphan tool result must still be logged with its result string"
     );
 }
+
+// ---- VFS-111: initial prompt persisted immediately on submission ----
+
+#[test]
+fn test_on_prompt_submitted_saves_initial_prompt_before_session_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let conv_dir = temp.path().join("Conversations");
+    let observer = ConversationLoggerObserver::new(Uuid::new_v4(), conv_dir);
+
+    observer.on_prompt_submitted("Initial question");
+
+    let log_path = observer
+        .get_log_path()
+        .expect("log file must exist immediately after initial prompt submission");
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(content, "## Prompt (1)\n\nInitial question\n\n");
+
+    observer.on_session_finished(vec![
+        serde_json::json!({"role": "user", "content": "Initial question"}),
+        serde_json::json!({"role": "assistant", "content": "Answer."}),
+    ]);
+
+    let finished = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        finished,
+        "## Prompt (1)\n\nInitial question\n\n## Response (1)\n\nAnswer.\n\n"
+    );
+    assert_eq!(observer.get_turn_number(), 1);
+}
+
+#[test]
+fn test_on_prompt_submitted_preserved_when_session_fails_with_empty_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let conv_dir = temp.path().join("Conversations");
+    let observer = ConversationLoggerObserver::new(Uuid::new_v4(), conv_dir);
+
+    observer.on_prompt_submitted("Prompt before API error");
+    observer.on_session_finished(Vec::new());
+
+    let log_path = observer.get_log_path().expect("log file must exist");
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        content,
+        "## Prompt (1)\n\nPrompt before API error\n\n## Response (1)\n\n\n\n"
+    );
+    assert_eq!(observer.get_turn_number(), 1);
+}
+
+#[test]
+fn test_consecutive_on_prompt_submitted_advances_turn_number() {
+    let temp = tempfile::tempdir().unwrap();
+    let conv_dir = temp.path().join("Conversations");
+    let observer = ConversationLoggerObserver::new(Uuid::new_v4(), conv_dir);
+
+    observer.on_prompt_submitted("First without finish");
+    observer.on_prompt_submitted("Second prompt");
+
+    let log_path = observer.get_log_path().expect("log file must exist");
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        content,
+        "## Prompt (1)\n\nFirst without finish\n\n## Prompt (2)\n\nSecond prompt\n\n"
+    );
+}
+
+#[test]
+fn test_on_prompt_submitted_ignores_blank_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let conv_dir = temp.path().join("Conversations");
+    let observer = ConversationLoggerObserver::new(Uuid::new_v4(), conv_dir.clone());
+
+    observer.on_prompt_submitted("   ");
+    assert!(observer.get_log_path().is_none());
+    assert!(!conv_dir.exists());
+}
+
+#[test]
+fn test_run_agent_logs_initial_prompt_even_when_llm_client_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let conv_dir = temp.path().join("Conversations");
+    let session_id = Uuid::new_v4();
+    let observer = std::sync::Arc::new(ConversationLoggerObserver::new(session_id, conv_dir));
+
+    // Empty AgentConfig has no model/API key, so resolve_ll_client returns None.
+    let ctx = fastmd_agent::AgentContextBuilder::new(
+        fastmd_agent::config::AgentConfig::default(),
+        session_id,
+        "Unanswered initial prompt".to_string(),
+    )
+    .with_system_prompts(Vec::new())
+    .with_observer(observer.clone())
+    .build();
+
+    fastmd_agent::run_agent(ctx);
+
+    let log_path = observer
+        .get_log_path()
+        .expect("initial prompt must be saved even when LLM client fails to resolve");
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(content, "## Prompt (1)\n\nUnanswered initial prompt\n\n");
+}
