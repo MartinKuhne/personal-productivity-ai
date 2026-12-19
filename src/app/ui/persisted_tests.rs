@@ -14,6 +14,22 @@ fn test_default_is_empty() {
     assert!(s.window_y.is_none());
     assert!(s.font_size_scale.is_none());
     assert!(s.expanded_dirs.is_empty());
+    assert!(s.agent_prompt_history.is_empty());
+}
+
+#[test]
+fn test_agent_prompt_history_round_trips_and_omits_when_empty() {
+    let empty_json = serde_json::to_string(&PersistedUiState::default()).unwrap();
+    assert!(!empty_json.contains("agent_prompt_history"));
+
+    let state = PersistedUiState {
+        schema_version: CURRENT_SCHEMA_VERSION,
+        agent_prompt_history: vec!["first".to_string(), "second".to_string()],
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&state).unwrap();
+    let restored: PersistedUiState = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.agent_prompt_history, vec!["first", "second"]);
 }
 
 #[test]

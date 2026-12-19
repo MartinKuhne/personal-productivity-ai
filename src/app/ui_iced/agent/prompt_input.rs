@@ -377,10 +377,12 @@ pub fn clear_session_message() -> Message {
 ///
 /// Typing updates the host-owned command input, Enter submits the tier's value,
 /// and Escape restores the pre-edit value through the same input-change
-/// message. A focus-loss commit resynchronizes the final value without
-/// submitting it; focus edges have no prompt-side effect. Clear is deliberately
-/// ignored: the prompt uses a non-clearable text-entry model and has no clear
-/// affordance.
+/// message. A focus-loss commit emits [`AgentMessage::InputFocusCommitted`] so
+/// the reducer can ignore a stale pre-recall buffer without submitting it.
+/// Focus edges emit [`AgentMessage::InputFocusChanged`] so the reducer can gate
+/// the prompt-history ArrowUp/ArrowDown subscription on focus. Clear is
+/// deliberately ignored: the prompt uses a non-clearable text-entry model and
+/// has no clear affordance.
 fn prompt_field_emit(emission: TextInputEmission) -> Option<Message> {
     match emission {
         TextInputEmission::Changed(live) => Some(Message::Agent(AgentMessage::InputChanged {
@@ -390,14 +392,17 @@ fn prompt_field_emit(emission: TextInputEmission) -> Option<Message> {
             text: commit.value().to_string(),
         })),
         TextInputEmission::FocusCommitted(commit) => {
-            Some(Message::Agent(AgentMessage::InputChanged {
+            Some(Message::Agent(AgentMessage::InputFocusCommitted {
                 text: commit.value().to_string(),
             }))
         }
         TextInputEmission::Cancelled(cancel) => Some(Message::Agent(AgentMessage::InputChanged {
             text: cancel.restored().to_string(),
         })),
-        TextInputEmission::FocusChanged(_) | TextInputEmission::Cleared(_) => None,
+        TextInputEmission::FocusChanged(focused) => {
+            Some(Message::Agent(AgentMessage::InputFocusChanged { focused }))
+        }
+        TextInputEmission::Cleared(_) => None,
     }
 }
 
@@ -415,8 +420,9 @@ fn prompt_field_emit(emission: TextInputEmission) -> Option<Message> {
 ///   [`submit_commands`])
 /// * Queue while running → [`AgentMessage::Submit`] (reducer queues)
 /// * Stop while running → [`UserCommand::CancelAgent`]
-/// * blur → [`AgentMessage::InputChanged`] with the settled value, never Submit
-/// * focus edges and clear tiers → no message
+/// * blur → [`AgentMessage::InputFocusCommitted`] with the settled value, never Submit
+/// * focus edges → [`AgentMessage::InputFocusChanged`]
+/// * clear tier → no message
 #[must_use]
 pub fn agent_prompt_row(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
     let palette = Palette::fastmd_dark();

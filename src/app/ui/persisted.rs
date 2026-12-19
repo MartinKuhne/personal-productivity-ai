@@ -88,6 +88,13 @@ pub struct PersistedUiState {
     /// neither [`CURRENT_SCHEMA_VERSION`] nor the v0→v1 migration.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub overlay_geometry: BTreeMap<String, String>,
+    /// Previously submitted agent prompts (oldest first), persisted across
+    /// restarts for Up/Down recall in the agent prompt input.
+    ///
+    /// `#[serde(default)]` keeps every pre-existing v1 payload readable without
+    /// bumping [`CURRENT_SCHEMA_VERSION`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_prompt_history: Vec<String>,
 }
 
 #[cfg(test)]

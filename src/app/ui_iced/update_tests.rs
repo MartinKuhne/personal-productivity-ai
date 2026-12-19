@@ -2942,6 +2942,127 @@ fn test_agent_submit_of_blank_text_publishes_nothing() {
         }),
     );
     assert_eq!(drained(&spy), Vec::<UserCommand>::new());
+    assert!(
+        state
+            .app
+            .orchestrator
+            .agent_panel_state
+            .prompt_history
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_agent_prompt_history_recall_persists_and_guards_stale_controller_value() {
+    let (mut state, storage) = fresh_state();
+
+    // Submit two prompts — both are recorded and persisted immediately.
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::Submit {
+            text: "first prompt".to_string(),
+        }),
+    );
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::Submit {
+            text: "second prompt".to_string(),
+        }),
+    );
+    assert_eq!(
+        state
+            .app
+            .orchestrator
+            .agent_panel_state
+            .prompt_history
+            .entries(),
+        &["first prompt", "second prompt"]
+    );
+    let saved_json = storage
+        .saved_json()
+        .expect("history must be persisted on submit");
+    let restored: crate::ui::PersistedUiState = serde_json::from_str(&saved_json).unwrap();
+    assert_eq!(
+        restored.agent_prompt_history,
+        vec!["first prompt", "second prompt"]
+    );
+
+    // Focus tracking toggles the prompt-input focus flag.
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::InputFocusChanged { focused: true }),
+    );
+    assert!(state.overlay.prompt_input_focused);
+
+    // Type a draft, then recall previous prompts with ArrowUp.
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::InputChanged {
+            text: "my draft".to_string(),
+        }),
+    );
+    let _ = update(&mut state, Message::Agent(AgentMessage::HistoryPrevious));
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "second prompt"
+    );
+    assert!(state.overlay.prompt_recalled);
+
+    // Blur with a stale pre-recall controller value must not overwrite recalled text.
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::InputFocusCommitted {
+            text: "my draft".to_string(),
+        }),
+    );
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "second prompt"
+    );
+
+    // ArrowUp again walks to the first prompt; ArrowDown restores second then draft.
+    let _ = update(&mut state, Message::Agent(AgentMessage::HistoryPrevious));
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "first prompt"
+    );
+    let _ = update(&mut state, Message::Agent(AgentMessage::HistoryNext));
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "second prompt"
+    );
+    let _ = update(&mut state, Message::Agent(AgentMessage::HistoryNext));
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "my draft"
+    );
+
+    // Submitting right after recall uses the recalled prompt even if Submit carries stale text.
+    // The agent is running from the first submit, so this queues the recalled prompt.
+    let spy = command_spy(&state);
+    let _ = update(&mut state, Message::Agent(AgentMessage::HistoryPrevious));
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::Submit {
+            text: "stale draft".to_string(),
+        }),
+    );
+    assert_eq!(
+        drained(&spy).first(),
+        Some(&UserCommand::QueueAgentPrompt("second prompt".into()))
+    );
+    assert!(!state.overlay.prompt_recalled);
+    // Stored history remains intact across recalls and session clears.
+    let _ = update(&mut state, Message::Command(UserCommand::ClearAgentSession));
+    assert_eq!(
+        state
+            .app
+            .orchestrator
+            .agent_panel_state
+            .prompt_history
+            .entries(),
+        &["first prompt", "second prompt"]
+    );
 }
 
 #[test]
