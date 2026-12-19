@@ -39,6 +39,11 @@ fn run_agent_inner(ctx: AgentContext) -> (Vec<serde_json::Value>, usize) {
         .load()
         .registry
         .get_schema(&ctx.agent_config, &ctx.prompt);
+    let approval_engine =
+        std::sync::Arc::new(crate::tools::approval::ToolApprovalEngine::from_config(
+            ctx.agent_config.tool_approval(),
+            ctx.tool_approval_gate.clone(),
+        ));
     let executor = crate::tool_executor::ToolExecutorBuilder::new(
         std::sync::Arc::new(ctx.agent_config.clone()),
         ctx.file_observer.clone(),
@@ -46,6 +51,8 @@ fn run_agent_inner(ctx: AgentContext) -> (Vec<serde_json::Value>, usize) {
         ctx.tool_context.clone(),
     )
     .with_tool_call_policy(ctx.tool_call_policy.clone())
+    .with_approval_engine(approval_engine)
+    .with_cancel_flag(ctx.cancel_flag.clone())
     .with_uuid_gen(ctx.uuid_gen.clone())
     .build();
 

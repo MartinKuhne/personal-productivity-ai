@@ -209,6 +209,10 @@ pub struct AppConfig {
     /// Defaults to `false` (SSRF guard active).
     #[serde(default)]
     pub web_fetch_allow_private_networks: bool,
+    /// Human-in-the-loop tool-call approval policy configuration.
+    /// Defaults to `approve_all`.
+    #[serde(default)]
+    pub tool_approval: crate::agent::tools::approval::ApprovalPolicyConfig,
 }
 
 impl std::fmt::Debug for AppConfig {
@@ -244,6 +248,7 @@ impl std::fmt::Debug for AppConfig {
                 "web_fetch_allow_private_networks",
                 &self.web_fetch_allow_private_networks,
             )
+            .field("tool_approval", &self.tool_approval)
             .finish()
     }
 }
@@ -274,6 +279,7 @@ impl Default for AppConfig {
             qdrant_api_key: None,
             qdrant_collection: None,
             web_fetch_allow_private_networks: false,
+            tool_approval: crate::agent::tools::approval::ApprovalPolicyConfig::default(),
         }
     }
 }
@@ -329,6 +335,7 @@ impl AppConfig {
             .with_content_libraries(self.content_libraries.clone())
             .with_system_library_name(self.system_library_name.clone())
             .with_web_fetch_allow_private_networks(self.web_fetch_allow_private_networks)
+            .with_tool_approval(self.tool_approval.clone())
             .build()
     }
 

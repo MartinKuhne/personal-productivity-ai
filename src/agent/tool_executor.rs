@@ -7,11 +7,17 @@
 use crate::AgentToolContext;
 use crate::config::AgentConfig;
 use crate::events::ToolSideEffect;
+use crate::strings::ERR_TOOL_APPROVAL_CANCELLED;
 use crate::tools::Safety;
+use crate::tools::approval::{
+    ApprovalVerdict, AutoApproveGate, ToolApprovalEngine, ToolCallRequest,
+};
+use crate::tools::dtos::ToolResponse;
 use crate::tools::registry::execute_tool;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Cheap, shallow-clone handle to a shared cache. The
 /// `ToolExecutor` does not own a `ToolCache` directly; the
@@ -56,6 +62,8 @@ pub struct ToolExecutor {
     /// When the `browser` Cargo feature is off the session is a
     /// stub that returns `SessionError::Disabled`.
     policy: std::sync::Arc<dyn crate::tools::policy::ToolCallPolicy>,
+    approval_engine: Arc<ToolApprovalEngine>,
+    cancel_flag: Arc<AtomicBool>,
     cache: SharedCache,
     /// Catalog-level bundle. The executor snapshots this per
     /// parallel worker (`ArcSwap::load`) and per sequential
@@ -81,6 +89,8 @@ pub struct ToolExecutorBuilder {
     cache: SharedCache,
     tool_context: std::sync::Arc<arc_swap::ArcSwap<AgentToolContext>>,
     policy: Option<std::sync::Arc<dyn crate::tools::policy::ToolCallPolicy>>,
+    approval_engine: Option<Arc<ToolApprovalEngine>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
     uuid_gen: Option<std::sync::Arc<dyn crate::utils::uuid::UuidGenerator>>,
     extensions: crate::tools::extensions::Extensions,
 }
@@ -108,6 +118,8 @@ impl ToolExecutorBuilder {
             cache,
             tool_context,
             policy: None,
+            approval_engine: None,
+            cancel_flag: None,
             uuid_gen: None,
             extensions: crate::tools::extensions::Extensions::default(),
         }
@@ -119,6 +131,18 @@ impl ToolExecutorBuilder {
         policy: std::sync::Arc<dyn crate::tools::policy::ToolCallPolicy>,
     ) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Set the human-in-the-loop tool-call approval engine.
+    pub fn with_approval_engine(mut self, engine: Arc<ToolApprovalEngine>) -> Self {
+        self.approval_engine = Some(engine);
+        self
+    }
+
+    /// Set the cancellation flag consulted while awaiting human approval.
+    pub fn with_cancel_flag(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(cancel_flag);
         self
     }
 
@@ -137,12 +161,23 @@ impl ToolExecutorBuilder {
     }
 
     pub fn build(self) -> ToolExecutor {
+        let approval_engine = self.approval_engine.unwrap_or_else(|| {
+            Arc::new(ToolApprovalEngine::from_config(
+                self.config.tool_approval(),
+                Arc::new(AutoApproveGate),
+            ))
+        });
+        let cancel_flag = self
+            .cancel_flag
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         ToolExecutor {
             config: self.config,
             file_observer: self.file_observer,
             policy: self
                 .policy
                 .unwrap_or_else(|| Arc::new(crate::tools::policy::DefaultToolCallPolicy)),
+            approval_engine,
+            cancel_flag,
             cache: self.cache,
             tool_context: self.tool_context,
             uuid_gen: self
@@ -161,22 +196,81 @@ impl ToolExecutor {
         let mut safe_calls = Vec::new();
         let mut unsafe_calls = Vec::new();
         for tc in tool_calls {
-            let func_name = tc
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(|n| n.as_str())
-                .unwrap_or("");
+            let func_name = extract_str(tc, &["function", "name"]);
             if self.classify(func_name) == Safety::ReadOnly {
                 safe_calls.push(tc.clone());
             } else {
                 unsafe_calls.push(tc.clone());
             }
         }
-        let mut results = self.execute_parallel(&safe_calls);
-        results.extend(self.execute_sequential(&unsafe_calls));
-        self.record_tool_errors(&results);
-        let side_effects = self.extract_side_effects(&results);
+
+        let mut executed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut cancelled = self.cancel_flag.load(Ordering::SeqCst);
+
+        // Evaluate approval sequentially before parallel dispatch so the human
+        // gate is never flooded by concurrent prompts from worker threads.
+        let mut approved_safe = Vec::with_capacity(safe_calls.len());
+        for tc in &safe_calls {
+            if cancelled {
+                skipped.push(cancelled_record(tc));
+                continue;
+            }
+            match self.check_approval(tc) {
+                ApprovalVerdict::Allowed => approved_safe.push(tc.clone()),
+                ApprovalVerdict::Denied { message } => skipped.push(error_record(tc, message)),
+                ApprovalVerdict::Cancelled => {
+                    cancelled = true;
+                    skipped.push(cancelled_record(tc));
+                }
+            }
+        }
+
+        if !approved_safe.is_empty() {
+            executed.extend(self.execute_parallel(&approved_safe));
+        }
+
+        for tc in &unsafe_calls {
+            if cancelled || self.cancel_flag.load(Ordering::SeqCst) {
+                cancelled = true;
+                skipped.push(cancelled_record(tc));
+                continue;
+            }
+            match self.check_approval(tc) {
+                ApprovalVerdict::Allowed => executed.push(self.execute_one_sequential(tc)),
+                ApprovalVerdict::Denied { message } => skipped.push(error_record(tc, message)),
+                ApprovalVerdict::Cancelled => {
+                    cancelled = true;
+                    skipped.push(cancelled_record(tc));
+                }
+            }
+        }
+
+        self.record_tool_errors(&executed);
+        let side_effects = self.extract_side_effects(&executed);
+        let mut results = skipped;
+        results.extend(executed);
         (results, side_effects)
+    }
+
+    fn check_approval(&self, tc: &serde_json::Value) -> ApprovalVerdict {
+        let call_id = extract_str(tc, &["id"]).to_string();
+        let tool_name = extract_str(tc, &["function", "name"]).to_string();
+        let arguments = extract_str(tc, &["function", "arguments"]).to_string();
+        let (safety, group, requires_user_confirmation) = self
+            .tool_context
+            .load()
+            .registry
+            .approval_metadata(&tool_name);
+        let req = ToolCallRequest {
+            call_id,
+            tool_name,
+            arguments,
+            safety,
+            group,
+            requires_user_confirmation,
+        };
+        self.approval_engine.check(&req, &self.cancel_flag)
     }
 
     /// Per-TOOL-021: record the most recent execution-kind error on
@@ -270,34 +364,29 @@ impl ToolExecutor {
         completed
     }
 
-    fn execute_sequential(&self, calls: &[serde_json::Value]) -> Vec<ToolCallRecord> {
-        let mut results = Vec::new();
-        let extensions = self.extensions.clone();
-        for tc in calls {
-            let call_id = extract_str(tc, &["id"]).to_string();
-            let func_name = extract_str(tc, &["function", "name"]).to_string();
-            let func_args = extract_str(tc, &["function", "arguments"]).to_string();
+    fn execute_one_sequential(&self, tc: &serde_json::Value) -> ToolCallRecord {
+        let call_id = extract_str(tc, &["id"]).to_string();
+        let func_name = extract_str(tc, &["function", "name"]).to_string();
+        let func_args = extract_str(tc, &["function", "arguments"]).to_string();
 
-            let pdf = self.policy.clone();
-            let snapshot = self.tool_context.load();
-            let dispatcher = &snapshot.registry;
-            let ctx = build_tool_ctx(
-                self.config.clone(),
-                self.file_observer.clone(),
-                self.cache.clone(),
-                self.uuid_gen.clone(),
-                pdf,
-                extensions.clone(),
-            );
-            let result = execute_tool(dispatcher, &ctx, &func_name, &func_args);
-            results.push(ToolCallRecord {
-                call_id,
-                name: func_name,
-                arguments: func_args,
-                result,
-            });
+        let pdf = self.policy.clone();
+        let snapshot = self.tool_context.load();
+        let dispatcher = &snapshot.registry;
+        let ctx = build_tool_ctx(
+            self.config.clone(),
+            self.file_observer.clone(),
+            self.cache.clone(),
+            self.uuid_gen.clone(),
+            pdf,
+            self.extensions.clone(),
+        );
+        let result = execute_tool(dispatcher, &ctx, &func_name, &func_args);
+        ToolCallRecord {
+            call_id,
+            name: func_name,
+            arguments: func_args,
+            result,
         }
-        results
     }
 
     fn extract_side_effects(&self, results: &[ToolCallRecord]) -> Vec<ToolSideEffect> {
@@ -368,6 +457,24 @@ fn build_tool_ctx(
         .with_tool_call_policy(policy)
         .with_extensions(extensions)
         .build()
+}
+
+fn error_record(tc: &serde_json::Value, message: String) -> ToolCallRecord {
+    let call_id = extract_str(tc, &["id"]).to_string();
+    let name = extract_str(tc, &["function", "name"]).to_string();
+    let arguments = extract_str(tc, &["function", "arguments"]).to_string();
+    let result = serde_json::to_string(&ToolResponse::<serde_json::Value>::Error { message })
+        .unwrap_or_else(|_| r#"{"status":"error","message":"Tool call denied"}"#.to_string());
+    ToolCallRecord {
+        call_id,
+        name,
+        arguments,
+        result,
+    }
+}
+
+fn cancelled_record(tc: &serde_json::Value) -> ToolCallRecord {
+    error_record(tc, ERR_TOOL_APPROVAL_CANCELLED.to_string())
 }
 
 fn extract_str<'a>(val: &'a serde_json::Value, path: &[&str]) -> &'a str {

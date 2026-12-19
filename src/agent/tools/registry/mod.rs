@@ -157,6 +157,22 @@ impl ToolRegistry {
             .unwrap_or(Safety::Mutating)
     }
 
+    /// Snapshot the static metadata consulted by the tool-call approval engine.
+    ///
+    /// Unknown tool names return `(Safety::Mutating, None, false)` so policy
+    /// presets treat them conservatively.
+    pub fn approval_metadata(&self, name: &str) -> (Safety, Option<ToolGroupId>, bool) {
+        self.descriptor(name)
+            .map(|d| {
+                (
+                    d.safety,
+                    Some(d.group.clone()),
+                    d.profile.requires_user_confirmation,
+                )
+            })
+            .unwrap_or((Safety::Mutating, None, false))
+    }
+
     /// Execute a tool by name (called by `ToolExecutor`).
     pub fn execute_tool(
         &self,

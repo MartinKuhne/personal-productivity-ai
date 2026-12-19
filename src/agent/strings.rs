@@ -75,6 +75,21 @@ pub const MESSAGE_OAUTH_SERVER_ERROR_PREFIX: &str = "Authorization server return
 /// Label rendered before the `error_description` value on the browser OAuth error page.
 pub const MESSAGE_OAUTH_SERVER_ERROR_DESC_LABEL: &str = "description";
 
+/// Prefix returned when a tool call is blocked by the configured approval policy.
+pub const ERR_TOOL_APPROVAL_DENIED_POLICY: &str = "Tool call denied by approval policy";
+
+/// Prefix returned when a tool call is rejected by a human or approval gate.
+pub const ERR_TOOL_APPROVAL_DENIED_USER: &str = "Tool call denied by user";
+
+/// Returned when a tool call is skipped because the session was cancelled.
+pub const ERR_TOOL_APPROVAL_CANCELLED: &str = "Tool call cancelled by user";
+
+/// Returned when waiting for human approval times out (fail-closed).
+pub const ERR_TOOL_APPROVAL_TIMEOUT: &str = "Approval request timed out";
+
+/// Returned when the approval gate channel is closed or unanswered (fail-closed).
+pub const ERR_TOOL_APPROVAL_CHANNEL_CLOSED: &str = "Approval channel closed before decision";
+
 #[cfg(test)]
 #[path = "strings_tests.rs"]
 mod strings_tests;
