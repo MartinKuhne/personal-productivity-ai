@@ -9,6 +9,7 @@
 //!
 //! Requirements: see [`SPEC.md`](SPEC.md) (TOOL-001..TOOL-010, TOOL-014..024) for the full specification.
 
+pub mod approval;
 pub mod blocking;
 pub mod browser;
 pub mod browser_locator;
@@ -64,7 +65,8 @@ use std::any::TypeId;
 /// classify tools without matching on string names. The default
 /// classification is [`Safety::Mutating`] (the conservative choice for
 /// any tool that has not yet been audited).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Safety {
     /// Read-only / idempotent. Multiple safe tool calls may run in
     /// parallel within a single agent turn.

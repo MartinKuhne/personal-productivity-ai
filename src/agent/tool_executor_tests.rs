@@ -352,3 +352,119 @@ fn test_split_library_prefix_strips_leading_slash_and_dot() {
     assert_eq!(res.0, "MyLib");
     assert_eq!(res.1, std::path::PathBuf::from("notes/b.md"));
 }
+
+// ---- Tool approval policy engine integration ----
+
+struct RecordingApprovalGate {
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+    outcome: crate::tools::approval::ApprovalOutcome,
+}
+
+impl crate::tools::approval::ToolApprovalGate for RecordingApprovalGate {
+    fn request_approval(
+        &self,
+        prompt: crate::tools::approval::ApprovalPrompt,
+        _cancel_flag: &std::sync::atomic::AtomicBool,
+    ) -> crate::tools::approval::ApprovalOutcome {
+        self.seen.lock().unwrap().push(prompt.request.tool_name);
+        self.outcome.clone()
+    }
+}
+
+#[test]
+fn test_execute_all_denies_mutating_and_skips_group_error_recording() {
+    let ctx = make_test_context();
+    let config = Arc::new(
+        AgentConfigBuilder::new()
+            .with_tool_approval(crate::tools::approval::ApprovalPolicyConfig {
+                rule_set: crate::tools::approval::ApprovalRuleSet::DenyMutating,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let bus = Arc::new(crate::tools::observer::DefaultFileObserver);
+    let cache = Arc::new(crate::tools::registry::cache::ToolCache::new());
+    let executor = ToolExecutorBuilder::new(config.clone(), bus, cache, ctx.clone()).build();
+
+    let calls = vec![
+        serde_json::json!({ "id": "m1", "function": { "name": "create_note", "arguments": r#"{"path":"MyLib/a.md","content":"hi"}"# }}),
+    ];
+    let (records, effects) = executor.execute_all(&calls);
+    assert_eq!(records.len(), 1);
+    assert!(effects.is_empty());
+    let parsed: serde_json::Value = serde_json::from_str(&records[0].result).unwrap();
+    assert_eq!(parsed["status"], "error");
+    assert!(
+        parsed["message"]
+            .as_str()
+            .unwrap()
+            .contains(crate::strings::ERR_TOOL_APPROVAL_DENIED_POLICY)
+    );
+    // Policy denial must NOT pollute the tool group's error badge.
+    let filesystem = ToolGroupId::Internal(InternalToolGroup::Filesystem);
+    let groups = ctx.load().registry.groups(&config);
+    let fs = groups.iter().find(|g| g.id == filesystem).unwrap();
+    assert!(fs.last_error.is_none());
+}
+
+#[test]
+fn test_execute_all_prompts_gate_sequentially_and_caches_session_approval() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gate = Arc::new(RecordingApprovalGate {
+        seen: seen.clone(),
+        outcome: crate::tools::approval::ApprovalOutcome::ApproveSession,
+    });
+    let engine = Arc::new(crate::tools::approval::ToolApprovalEngine::new(
+        crate::tools::approval::ApprovalPolicy::from_rule_set(
+            crate::tools::approval::ApprovalRuleSet::AskAll,
+        ),
+        gate,
+    ));
+    let ctx = make_test_context();
+    let config = Arc::new(AgentConfig::default());
+    let bus = Arc::new(crate::tools::observer::DefaultFileObserver);
+    let cache = Arc::new(crate::tools::registry::cache::ToolCache::new());
+    let executor = ToolExecutorBuilder::new(config, bus, cache, ctx)
+        .with_approval_engine(engine)
+        .build();
+
+    let calls = vec![
+        serde_json::json!({ "id": "r1", "function": { "name": "read_note", "arguments": "{}" }}),
+        serde_json::json!({ "id": "r2", "function": { "name": "read_note", "arguments": "{}" }}),
+        serde_json::json!({ "id": "m1", "function": { "name": "create_note", "arguments": "{}" }}),
+    ];
+    let (records, _) = executor.execute_all(&calls);
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["read_note".to_string(), "create_note".to_string()]
+    );
+}
+
+#[test]
+fn test_execute_all_pre_cancelled_returns_cancelled_for_all_calls() {
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ctx = make_test_context();
+    let config = Arc::new(AgentConfig::default());
+    let bus = Arc::new(crate::tools::observer::DefaultFileObserver);
+    let cache = Arc::new(crate::tools::registry::cache::ToolCache::new());
+    let executor = ToolExecutorBuilder::new(config, bus, cache, ctx)
+        .with_cancel_flag(cancel)
+        .build();
+
+    let calls = vec![
+        serde_json::json!({ "id": "r1", "function": { "name": "read_note", "arguments": "{}" }}),
+        serde_json::json!({ "id": "m1", "function": { "name": "create_note", "arguments": "{}" }}),
+    ];
+    let (records, effects) = executor.execute_all(&calls);
+    assert_eq!(records.len(), 2);
+    assert!(effects.is_empty());
+    for record in records {
+        let parsed: serde_json::Value = serde_json::from_str(&record.result).unwrap();
+        assert_eq!(parsed["status"], "error");
+        assert_eq!(
+            parsed["message"],
+            crate::strings::ERR_TOOL_APPROVAL_CANCELLED
+        );
+    }
+}

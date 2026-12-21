@@ -287,6 +287,7 @@ pub struct AgentSessionBuilder {
     file_observer: Option<std::sync::Arc<dyn crate::tools::observer::OnFileChanged>>,
     observer_factory: Option<AgentObserverFactory>,
     policy: Option<Arc<dyn crate::tools::policy::ToolCallPolicy>>,
+    tool_approval_gate: Option<Arc<dyn crate::tools::approval::ToolApprovalGate>>,
     tool_context: Option<Arc<arc_swap::ArcSwap<crate::AgentToolContext>>>,
     initial_agent_config: Option<AgentConfig>,
     agent_config_provider: Option<Arc<std::sync::RwLock<AgentConfig>>>,
@@ -299,6 +300,7 @@ impl AgentSessionBuilder {
             file_observer: None,
             observer_factory: None,
             policy: None,
+            tool_approval_gate: None,
             tool_context: None,
             initial_agent_config: None,
             agent_config_provider: None,
@@ -330,6 +332,16 @@ impl AgentSessionBuilder {
         policy: Arc<dyn crate::tools::policy::ToolCallPolicy>,
     ) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Set the human-in-the-loop approval gate invoked when the configured
+    /// approval rule set asks for confirmation.
+    pub fn with_tool_approval_gate(
+        mut self,
+        gate: Arc<dyn crate::tools::approval::ToolApprovalGate>,
+    ) -> Self {
+        self.tool_approval_gate = Some(gate);
         self
     }
 
@@ -379,6 +391,9 @@ impl AgentSessionBuilder {
         let policy = self
             .policy
             .unwrap_or_else(|| Arc::new(crate::tools::policy::DefaultToolCallPolicy));
+        let tool_approval_gate = self
+            .tool_approval_gate
+            .unwrap_or_else(|| Arc::new(crate::tools::approval::AutoApproveGate));
         let tool_context = self
             .tool_context
             .expect("AgentSession requires with_tool_context");
@@ -394,6 +409,7 @@ impl AgentSessionBuilder {
             agent_config_provider.clone(),
             file_observer,
             policy,
+            tool_approval_gate,
             tool_context,
             self.extensions.clone(),
         );
@@ -439,12 +455,14 @@ struct SessionExecutionState {
 /// builds a per-session `AgentContext` from the prompt + shared resources and
 /// runs `run_agent` inline (no double-spawn). The driver processes prompts
 /// sequentially — one session at a time.
+#[allow(clippy::too_many_arguments)]
 fn spawn_driver(
     prompt_rx: std::sync::mpsc::Receiver<AgentPrompt>,
     observer_factory: AgentObserverFactory,
     agent_config_provider: Arc<std::sync::RwLock<AgentConfig>>,
     file_observer: std::sync::Arc<dyn crate::tools::observer::OnFileChanged>,
     policy: Arc<dyn crate::tools::policy::ToolCallPolicy>,
+    tool_approval_gate: Arc<dyn crate::tools::approval::ToolApprovalGate>,
     tool_context: Arc<arc_swap::ArcSwap<crate::AgentToolContext>>,
     extensions: crate::tools::extensions::Extensions,
 ) -> JoinHandle<()> {
@@ -483,6 +501,7 @@ fn spawn_driver(
                     .with_cancel_flag(prompt.cancel_flag)
                     .with_history(history.clone())
                     .with_tool_call_policy(policy.clone())
+                    .with_tool_approval_gate(tool_approval_gate.clone())
                     .with_extensions(extensions.clone())
                     .with_cache(std::sync::Arc::new(
                         crate::tools::registry::cache::ToolCache::new(),

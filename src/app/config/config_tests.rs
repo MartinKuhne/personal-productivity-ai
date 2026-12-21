@@ -2936,3 +2936,47 @@ models:
     assert_eq!(min_cost_embeds.len(), 1);
     assert_eq!(min_cost_embeds[0].0, "embedder");
 }
+
+#[test]
+fn test_tool_approval_defaults_to_approve_all() {
+    use crate::agent::tools::approval::ApprovalRuleSet;
+
+    let config: AppConfig = serde_norway::from_str("{}").expect("empty config deserializes");
+    assert_eq!(config.tool_approval.rule_set, ApprovalRuleSet::ApproveAll);
+    assert!(config.tool_approval.rules.is_empty());
+
+    let projected = config.to_agent_config_with_path(PathBuf::from("test.yaml"));
+    assert_eq!(
+        projected.tool_approval().rule_set,
+        ApprovalRuleSet::ApproveAll
+    );
+}
+
+#[test]
+fn test_tool_approval_yaml_projects_to_agent_config() {
+    use crate::agent::tools::approval::{ApprovalAction, ApprovalRuleSet};
+
+    let yaml = r#"
+tool_approval:
+  rule_set: ask_high_risk
+  approval_timeout_secs: 60
+  rules:
+    - name: allow_read
+      group: filesystem
+      safety: read_only
+      action: allow
+"#;
+    let config: AppConfig =
+        serde_norway::from_str(yaml).expect("AppConfig with tool_approval must deserialize");
+    let projected = config.to_agent_config_with_path(PathBuf::from("test.yaml"));
+    assert_eq!(
+        projected.tool_approval().rule_set,
+        ApprovalRuleSet::AskHighRisk
+    );
+    assert_eq!(projected.tool_approval().approval_timeout_secs, Some(60));
+    assert_eq!(projected.tool_approval().rules.len(), 1);
+    assert_eq!(
+        projected.tool_approval().rules[0].action,
+        ApprovalAction::Allow
+    );
+}

@@ -46,6 +46,8 @@ pub struct AgentContext {
     /// the session is a stub; the `browser_*` tools are not
     /// registered and the field stays unused.
     pub tool_call_policy: std::sync::Arc<dyn crate::tools::policy::ToolCallPolicy>,
+    /// Human-in-the-loop gate invoked when the approval policy asks for confirmation.
+    pub tool_approval_gate: Arc<dyn crate::tools::approval::ToolApprovalGate>,
     /// Shared PDF-backing tracker — gives tools access to
     /// the set of Markdown files that have a `.pdf` sibling.
     /// Shared tool cache — held as an `Arc` so the executor
@@ -105,6 +107,7 @@ pub struct AgentContextBuilder {
     model_name: Option<String>,
     system_prompts: Option<Vec<String>>,
     tool_call_policy: Option<std::sync::Arc<dyn crate::tools::policy::ToolCallPolicy>>,
+    tool_approval_gate: Option<Arc<dyn crate::tools::approval::ToolApprovalGate>>,
     cache: Option<Arc<crate::tools::registry::cache::ToolCache>>,
     tool_context: Option<Arc<arc_swap::ArcSwap<crate::AgentToolContext>>>,
     uuid_gen: Option<Arc<dyn crate::utils::uuid::UuidGenerator>>,
@@ -150,6 +153,7 @@ impl AgentContextBuilder {
             system_prompts: None,
             model_name: None,
             tool_call_policy: None,
+            tool_approval_gate: None,
             cache: None,
             tool_context: None,
             uuid_gen: None,
@@ -222,6 +226,15 @@ impl AgentContextBuilder {
         self
     }
 
+    /// Set the human-in-the-loop approval gate invoked on `Ask` decisions.
+    pub fn with_tool_approval_gate(
+        mut self,
+        gate: Arc<dyn crate::tools::approval::ToolApprovalGate>,
+    ) -> Self {
+        self.tool_approval_gate = Some(gate);
+        self
+    }
+
     /// Set the tool cache used to memoise repeated tool results.
     pub fn with_cache(mut self, cache: Arc<crate::tools::registry::cache::ToolCache>) -> Self {
         self.cache = Some(cache);
@@ -284,6 +297,9 @@ impl AgentContextBuilder {
             tool_call_policy: self.tool_call_policy.unwrap_or_else(|| {
                 std::sync::Arc::new(crate::tools::policy::DefaultToolCallPolicy)
             }),
+            tool_approval_gate: self
+                .tool_approval_gate
+                .unwrap_or_else(|| Arc::new(crate::tools::approval::AutoApproveGate)),
             selected_files: self.selected_files,
             system_prompts: self
                 .system_prompts

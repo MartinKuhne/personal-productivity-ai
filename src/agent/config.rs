@@ -584,6 +584,7 @@ pub struct AgentConfig {
     pub(crate) content_libraries: Vec<ContentLibrary>,
     pub(crate) system_library_name: Option<String>,
     pub(crate) web_fetch_allow_private_networks: bool,
+    pub(crate) tool_approval: crate::tools::approval::ApprovalPolicyConfig,
 }
 
 /// Shared deterministic lowest-cost model selection for `use_case` across both
@@ -707,6 +708,11 @@ impl AgentConfig {
         self.web_fetch_allow_private_networks
     }
 
+    /// Configured human-in-the-loop tool-call approval policy.
+    pub fn tool_approval(&self) -> &crate::tools::approval::ApprovalPolicyConfig {
+        &self.tool_approval
+    }
+
     /// Cheapest configured model that declares `use_case`, if any.
     ///
     /// Ranking uses `(cost, key)` so a model with no declared price counts as
@@ -747,6 +753,7 @@ pub struct AgentConfigBuilder {
     content_libraries: Vec<ContentLibrary>,
     system_library_name: Option<String>,
     web_fetch_allow_private_networks: bool,
+    tool_approval: crate::tools::approval::ApprovalPolicyConfig,
 }
 
 impl AgentConfigBuilder {
@@ -769,6 +776,7 @@ impl AgentConfigBuilder {
             content_libraries: Vec::new(),
             system_library_name: None,
             web_fetch_allow_private_networks: false,
+            tool_approval: crate::tools::approval::ApprovalPolicyConfig::default(),
         }
     }
 
@@ -853,6 +861,15 @@ impl AgentConfigBuilder {
         self
     }
 
+    /// Sets the human-in-the-loop tool-call approval policy configuration.
+    pub fn with_tool_approval(
+        mut self,
+        policy: crate::tools::approval::ApprovalPolicyConfig,
+    ) -> Self {
+        self.tool_approval = policy;
+        self
+    }
+
     pub fn build(self) -> AgentConfig {
         AgentConfig {
             models: self.models,
@@ -871,6 +888,7 @@ impl AgentConfigBuilder {
             content_libraries: self.content_libraries,
             system_library_name: self.system_library_name,
             web_fetch_allow_private_networks: self.web_fetch_allow_private_networks,
+            tool_approval: self.tool_approval,
         }
     }
 }
