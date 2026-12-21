@@ -586,7 +586,7 @@ fn prompt_emissions_map_to_the_existing_agent_message_contract() {
         prompt_field_emit(TextInputEmission::FocusCommitted(Commit::new(
             "blurred".to_string()
         ))),
-        Some(Message::Agent(AgentMessage::InputChanged {
+        Some(Message::Agent(AgentMessage::InputFocusCommitted {
             text: "blurred".to_string(),
         }))
     );
@@ -606,10 +606,13 @@ fn prompt_focus_loss_syncs_the_value_without_submitting() {
 
     assert_eq!(
         messages,
-        vec![Message::Agent(AgentMessage::InputChanged {
-            text: "typed prompt".to_string(),
-        })],
-        "blur must preserve the settled text but must never dispatch Submit"
+        vec![
+            Message::Agent(AgentMessage::InputFocusCommitted {
+                text: "typed prompt".to_string(),
+            }),
+            Message::Agent(AgentMessage::InputFocusChanged { focused: false }),
+        ],
+        "blur must preserve the settled text, report focus loss, and never dispatch Submit"
     );
 }
 
@@ -642,14 +645,18 @@ fn prompt_cancel_restores_the_host_owned_text_without_submitting() {
 }
 
 #[test]
-fn prompt_focus_and_unavailable_clear_emissions_have_no_message() {
+fn prompt_focus_edges_report_focus_and_clear_emission_has_no_message() {
     assert_eq!(
         prompt_field_emit(TextInputEmission::FocusChanged(true)),
-        None
+        Some(Message::Agent(AgentMessage::InputFocusChanged {
+            focused: true,
+        }))
     );
     assert_eq!(
         prompt_field_emit(TextInputEmission::FocusChanged(false)),
-        None
+        Some(Message::Agent(AgentMessage::InputFocusChanged {
+            focused: false,
+        }))
     );
     assert_eq!(
         prompt_field_emit(TextInputEmission::Cleared(Commit::new(String::new()))),
@@ -804,21 +811,29 @@ fn live_prompt_blur_syncs_without_submitting() {
     let _ = ui.click(">");
 
     let messages: Vec<Message> = ui.into_messages().collect();
-    let synced_values: Vec<_> = messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::Agent(AgentMessage::InputChanged { text }) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        synced_values.len() >= 2,
-        "focus loss must synchronize after the keystroke stream, got {synced_values:?}"
+    let last_change = messages.iter().rev().find_map(|message| match message {
+        Message::Agent(AgentMessage::InputChanged { text }) => Some(text.as_str()),
+        _ => None,
+    });
+    let focus_commit = messages.iter().rev().find_map(|message| match message {
+        Message::Agent(AgentMessage::InputFocusCommitted { text }) => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(
+        last_change,
+        Some("draft"),
+        "the last keystroke must carry the settled value, got {messages:?}"
     );
     assert_eq!(
-        &synced_values[synced_values.len() - 2..],
-        ["draft", "draft"],
-        "the last keystroke and focus-loss commit must both carry the settled value"
+        focus_commit,
+        Some("draft"),
+        "the focus-loss commit must carry the settled value, got {messages:?}"
+    );
+    assert!(
+        messages.contains(&Message::Agent(AgentMessage::InputFocusChanged {
+            focused: false,
+        })),
+        "blur must emit InputFocusChanged(false), got {messages:?}"
     );
     assert!(
         !messages

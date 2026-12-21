@@ -433,6 +433,7 @@ fn test_composite_forwards_the_remaining_observer_methods() {
         path: PathBuf::from("notes/a.md"),
     };
 
+    composite.on_prompt_submitted("hello".into());
     composite.on_tool_call_started("id".into(), "grep".into(), serde_json::json!({}));
     composite.on_tool_result(
         "id".into(),
@@ -445,6 +446,7 @@ fn test_composite_forwards_the_remaining_observer_methods() {
     composite.on_failed("boom".into());
 
     let expected = vec![
+        AgentObserverEvent::PromptSubmitted("hello".into()),
         AgentObserverEvent::ToolCallStarted {
             id: "id".into(),
             name: "grep".into(),

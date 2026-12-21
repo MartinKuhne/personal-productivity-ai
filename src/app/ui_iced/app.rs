@@ -869,6 +869,19 @@ pub struct OverlayState {
     /// [`WarmSession`] is shared across all controls for cross-control warm
     /// handoff (100ms window per `time.delay.tooltip_warm`).
     pub tooltip: TooltipState,
+    /// Whether the agent prompt input currently holds keyboard focus.
+    ///
+    /// Drives conditional mounting of
+    /// [`subscription::prompt_history_keyboard_events`] so ArrowUp/ArrowDown
+    /// recall prompts only while the user is in the prompt field.
+    pub prompt_input_focused: bool,
+    /// Whether `agent_panel_state.command_input` was most recently populated by
+    /// history recall rather than typing.
+    ///
+    /// Guards `Submit` and `InputFocusCommitted` against the stale `current`
+    /// buffer retained inside `hoarfrost::widget::text_input`'s controller
+    /// when a recall replaces text during an open editing gesture.
+    pub prompt_recalled: bool,
 }
 
 impl Default for OverlayState {
@@ -906,6 +919,8 @@ impl Default for OverlayState {
             surfaces: SurfaceRegistry::new(),
             pre_rank: PreRankCoordinator::new(),
             tooltip: TooltipState::default(),
+            prompt_input_focused: false,
+            prompt_recalled: false,
         }
     }
 }
@@ -2117,6 +2132,10 @@ pub fn build_state(
     let (mut panes, band) = layout::middle_band_state();
     layout::apply_pane_widths(&mut panes, &band, &layout, viewport.width);
 
+    let mut agent_panel_state = AgentPanelState::new();
+    agent_panel_state.prompt_history = crate::ui::agent::panel_state::PromptHistory::from_entries(
+        persisted.agent_prompt_history.clone(),
+    );
     let mut app = FastMdApp::from_parts(
         crate::orchestrator::AppOrchestrator {
             content_libraries: config.content_libraries.clone(),
@@ -2156,7 +2175,7 @@ pub fn build_state(
             agent_event_reader: Some(agent_event_reader),
             agent_event_lagged: false,
             agent_transcript: AgentTranscript::new(uuid::Uuid::nil()),
-            agent_panel_state: AgentPanelState::new(),
+            agent_panel_state,
             user_command_bus,
             user_command_reader: Some(user_command_reader),
         },
@@ -2457,6 +2476,8 @@ pub fn launch(inputs: LaunchInputs) -> iced::Result {
         // still yields at most one menu consumer at a time.
         if state.overlay.hamburger_open || state.overlay.context_menu.is_some() {
             iced::Subscription::batch([base, subscription::menu_keyboard_events()])
+        } else if state.overlay.prompt_input_focused {
+            iced::Subscription::batch([base, subscription::prompt_history_keyboard_events()])
         } else {
             base
         }

@@ -108,18 +108,18 @@ pub fn format_write_tool_calls(records: &[MutatingToolCallRecord]) -> String {
     out
 }
 
-/// Formats a turn entry with prompt, response, and mutating tool calls (VFS-111, VFS-113, VFS-114).
-pub fn format_turn_entry(
+/// Formats a prompt section `## Prompt (nnn)\n\n{prompt}\n\n` (VFS-111, VFS-113).
+pub fn format_prompt_section(turn_number: usize, prompt: &str) -> String {
+    format!("{}\n\n{}\n\n", format_prompt_heading(turn_number), prompt)
+}
+
+/// Formats a response section `## Response (nnn)\n\n{response}{write_tools}\n\n` (VFS-111, VFS-113, VFS-114).
+pub fn format_response_section(
     turn_number: usize,
-    prompt: &str,
     response: &str,
     write_tools: &[MutatingToolCallRecord],
 ) -> String {
     let mut entry = String::new();
-    entry.push_str(&format_prompt_heading(turn_number));
-    entry.push_str("\n\n");
-    entry.push_str(prompt);
-    entry.push_str("\n\n");
     entry.push_str(&format_response_heading(turn_number));
     entry.push_str("\n\n");
     entry.push_str(response);
@@ -128,10 +128,23 @@ pub fn format_turn_entry(
     entry
 }
 
+/// Formats a turn entry with prompt, response, and mutating tool calls (VFS-111, VFS-113, VFS-114).
+pub fn format_turn_entry(
+    turn_number: usize,
+    prompt: &str,
+    response: &str,
+    write_tools: &[MutatingToolCallRecord],
+) -> String {
+    let mut entry = format_prompt_section(turn_number, prompt);
+    entry.push_str(&format_response_section(turn_number, response, write_tools));
+    entry
+}
+
 #[derive(Default)]
 struct SessionLogState {
     file_path: Option<PathBuf>,
     turn_number: usize,
+    prompt_written: bool,
     started_tool_calls: HashMap<String, (String, String)>,
     mutating_tool_records: Vec<MutatingToolCallRecord>,
 }
@@ -195,26 +208,7 @@ impl ConversationLoggerObserver {
             })
             .unwrap_or_default()
     }
-}
-
-impl AgentEventObserver for ConversationLoggerObserver {
-    fn on_session_started(&self) {}
-
-    fn on_session_finished(&self, history: Vec<serde_json::Value>) {
-        let Some(user_prompt) = Self::extract_user_prompt(&history) else {
-            return;
-        };
-        let assistant_response = Self::extract_assistant_response(&history);
-
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-
-        let path = match state.file_path.clone() {
-            Some(p) => p,
-            None => conversation_log_path(&self.conversations_dir, Local::now()),
-        };
-
+    fn append_entry(&self, path: &std::path::Path, entry: &str) -> bool {
         if let Some(parent) = path.parent()
             && let Err(e) = std::fs::create_dir_all(parent)
         {
@@ -224,21 +218,13 @@ impl AgentEventObserver for ConversationLoggerObserver {
                 error = %e,
                 "Failed to create conversations directory."
             );
-            return;
+            return false;
         }
-
-        let turn = state.turn_number + 1;
-        let entry = format_turn_entry(
-            turn,
-            &user_prompt,
-            &assistant_response,
-            &state.mutating_tool_records,
-        );
 
         let write_result = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&path)
+            .open(path)
             .and_then(|mut file| {
                 file.write_all(entry.as_bytes())?;
                 file.flush()
@@ -250,11 +236,81 @@ impl AgentEventObserver for ConversationLoggerObserver {
                 error = %e,
                 "Failed to write to conversation log file."
             );
+            return false;
+        }
+        true
+    }
+}
+
+impl AgentEventObserver for ConversationLoggerObserver {
+    fn on_session_started(&self) {}
+
+    fn on_prompt_submitted(&self, prompt: &str) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+
+        // If a prior turn logged its prompt but exited before `on_session_finished`
+        // (e.g., LLM client resolution failed), advance the turn counter so the
+        // new heading never collides with the orphaned prompt heading.
+        if state.prompt_written {
+            state.turn_number += 1;
+            state.prompt_written = false;
+            state.mutating_tool_records.clear();
+            state.started_tool_calls.clear();
+        }
+
+        let path = match state.file_path.clone() {
+            Some(p) => p,
+            None => conversation_log_path(&self.conversations_dir, Local::now()),
+        };
+        let turn = state.turn_number + 1;
+        let entry = format_prompt_section(turn, prompt);
+
+        if !self.append_entry(&path, &entry) {
+            return;
+        }
+
+        state.file_path = Some(path);
+        state.prompt_written = true;
+    }
+
+    fn on_session_finished(&self, history: Vec<serde_json::Value>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+
+        let assistant_response = Self::extract_assistant_response(&history);
+        let path = match state.file_path.clone() {
+            Some(p) => p,
+            None => conversation_log_path(&self.conversations_dir, Local::now()),
+        };
+        let turn = state.turn_number + 1;
+
+        let entry = if state.prompt_written {
+            format_response_section(turn, &assistant_response, &state.mutating_tool_records)
+        } else {
+            let Some(user_prompt) = Self::extract_user_prompt(&history) else {
+                return;
+            };
+            format_turn_entry(
+                turn,
+                &user_prompt,
+                &assistant_response,
+                &state.mutating_tool_records,
+            )
+        };
+
+        if !self.append_entry(&path, &entry) {
             return;
         }
 
         state.file_path = Some(path);
         state.turn_number = turn;
+        state.prompt_written = false;
         state.mutating_tool_records.clear();
         state.started_tool_calls.clear();
     }
