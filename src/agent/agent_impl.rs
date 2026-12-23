@@ -371,11 +371,11 @@ fn process_tool_results(
             // the real content); only the message we push into the
             // conversation history is wrapped.
             //
-            // `web_delegate` carries a `tool_call_trace` field that is
-            // purely a UI artefact (already pushed into `full_response`
-            // above). Strip it from the LLM-bound payload so the model
-            // only sees the `status` and `result` fields, avoiding
-            // redundant context bloat.
+            // `web_delegate` carries a `tool_calls` array (and historically
+            // `tool_call_trace`) that is purely a UI artefact (already handed
+            // to the observer above). Strip it from the LLM-bound payload so
+            // the parent model only sees `status` and `result`, avoiding
+            // massive context bloat from uncompressed sub-agent fetches.
             let llm_result = strip_web_delegate_trace(&record.name, &record.result);
             let wrapped = datamark::wrap_tool_result(&record.name, &llm_result);
             messages.push(serde_json::json!({
@@ -386,26 +386,34 @@ fn process_tool_results(
         }
     }
 }
-/// Strip the `tool_call_trace` field from a `web_delegate` tool result
+
+const WEB_DELEGATE_TOOL_NAME: &str = "web_delegate";
+const FIELD_DATA: &str = "data";
+const FIELD_TOOL_CALLS: &str = "tool_calls";
+const FIELD_TOOL_CALL_TRACE: &str = "tool_call_trace";
+
+/// Strip UI-only sub-agent trace fields from a `web_delegate` tool result
 /// before the result is handed to the LLM.
 ///
-/// `tool_call_trace` is a UI-only artefact (sub-agent tool-call log
-/// formatted for the response window). Returning it to the LLM as part
-/// of the tool result bloats the conversation with redundant content
-/// that the `result` field already summarises. This helper parses the
-/// `ToolResponse::Success { data }` envelope, removes `tool_call_trace`
-/// from `data` when present, and re-serialises. On any parse failure the
-/// original string is returned unchanged so the LLM still gets a result.
+/// `WebDelegateResponse::tool_calls` (and the legacy `tool_call_trace` field)
+/// is a UI-only artefact (sub-agent tool-call log formatted for the transcript).
+/// Returning it to the LLM as part of the tool result bloats the parent
+/// conversation with raw sub-agent search/fetch payloads that `result` already
+/// summarises. This helper parses the `ToolResponse::Success { data }` envelope,
+/// removes `tool_calls` and `tool_call_trace` from `data` when present, and
+/// re-serialises. On any parse failure the original string is returned unchanged
+/// so the LLM still gets a result.
 fn strip_web_delegate_trace(fn_name: &str, result: &str) -> String {
-    if fn_name != "web_delegate" {
+    if fn_name != WEB_DELEGATE_TOOL_NAME {
         return result.to_string();
     }
     let mut parsed = match serde_json::from_str::<serde_json::Value>(result) {
         Ok(v) => v,
         Err(_) => return result.to_string(),
     };
-    if let Some(data) = parsed.get_mut("data").and_then(|d| d.as_object_mut()) {
-        data.remove("tool_call_trace");
+    if let Some(data) = parsed.get_mut(FIELD_DATA).and_then(|d| d.as_object_mut()) {
+        data.remove(FIELD_TOOL_CALLS);
+        data.remove(FIELD_TOOL_CALL_TRACE);
     }
     serde_json::to_string(&parsed).unwrap_or_else(|_| result.to_string())
 }
