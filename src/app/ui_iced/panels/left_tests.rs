@@ -3884,6 +3884,75 @@ fn note_skill_files_is_empty_when_the_skill_folder_does_not_exist() {
     );
 }
 
+#[test]
+fn folder_skill_files_lists_seeded_folder_read_only_and_handles_missing_dir() {
+    let (app, dir) = app_with_system_lib();
+    assert!(
+        folder_skill_files(&app).is_empty(),
+        "a missing folder-skill directory must return an empty listing"
+    );
+    assert!(
+        !dir.path()
+            .join(SKILLS_SUBDIR)
+            .join(FOLDER_SKILLS_SUBDIR)
+            .exists(),
+        "the read-only path must not create the folder-skill directory"
+    );
+
+    seed_skills(dir.path());
+    let skills = folder_skill_files(&app);
+    assert_eq!(
+        skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tidy"],
+        "only folder skills must be listed"
+    );
+    assert_eq!(
+        skills[0].path,
+        dir.path()
+            .join(SKILLS_SUBDIR)
+            .join(FOLDER_SKILLS_SUBDIR)
+            .join("tidy.md")
+    );
+}
+
+#[test]
+fn from_app_with_skills_uses_supplied_listings_and_matches_from_app_otherwise() {
+    let (app, dir) = app_with_system_lib();
+    seed_skills(dir.path());
+
+    let baseline = LeftPanelViewModel::from_app(&app);
+    let injected_folder = vec![SkillFile {
+        name: "custom_folder".to_string(),
+        path: PathBuf::from("/virtual/folder/custom_folder.md"),
+    }];
+    let injected_note = vec![SkillFile {
+        name: "custom_note".to_string(),
+        path: PathBuf::from("/virtual/note/custom_note.md"),
+    }];
+    let injected = LeftPanelViewModel::from_app_with_skills(
+        &app,
+        injected_folder.clone(),
+        injected_note.clone(),
+    );
+
+    assert_eq!(injected.folder_skills, injected_folder);
+    assert_eq!(injected.note_skills, injected_note);
+    assert_eq!(injected.rows, baseline.rows);
+    assert_eq!(injected.query, baseline.query);
+    assert_eq!(injected.is_searching, baseline.is_searching);
+    assert_eq!(injected.results, baseline.results);
+    assert_eq!(injected.selected_file, baseline.selected_file);
+    assert_eq!(injected.selected_files, baseline.selected_files);
+    assert_eq!(injected.pdf_backed, baseline.pdf_backed);
+    assert_eq!(injected.typst_available, baseline.typst_available);
+    assert_eq!(injected.multi_select, baseline.multi_select);
+    assert_eq!(injected.hovered_row, baseline.hovered_row);
+    assert_eq!(injected.row_width, baseline.row_width);
+}
+
 /// The app-owned clamp and the widget ids are pinned here because nothing else
 /// asserts them.
 ///

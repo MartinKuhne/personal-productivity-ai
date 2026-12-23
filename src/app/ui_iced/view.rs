@@ -283,38 +283,41 @@ fn toc_entry_button(entry: &ToCEntry) -> Button<'static, Message> {
 /// above them, bottom-most first.
 ///
 /// The tree/tab context menu and the top-bar hamburger are both rendered by
-/// the `hoarfrost` menu engine and folded into the base here, each with its own
-/// click-away blocker and solved card geometry. Higher windows are stacked
-/// above them as full-screen overlays. The reducer keeps the two menus
-/// mutually exclusive, so at most one menu surface is live per frame.
+/// the `hoarfrost` menu engine and appended as sibling layers immediately above
+/// `base_bands`, each with its own click-away blocker and solved card geometry.
+/// Keeping `base_bands` permanently at index `0` of the root `stack` preserves
+/// its iced widget `Tree` (cached shaped paragraphs and scroll offsets) across
+/// menu open/close transitions. Higher windows are stacked above them as
+/// full-screen overlays. The reducer keeps the two menus mutually exclusive, so
+/// at most one menu surface is live per frame.
 ///
 /// The tooltip subsystem (`UIF-ATOM-007`) mounts as a presentation layer above
 /// all z-bands — it is not a z-band itself and does not participate in escape
 /// handling. Dismissal is a pre-pass in the reducer.
 fn overlay_host(state: &AppState) -> iced::Element<'_, Message> {
-    let mut base = base_bands(state);
+    let mut all = vec![base_bands(state)];
 
     if let Some(menu) = state.overlay.context_menu.as_ref() {
-        base = crate::ui_iced::context_menu::overlay(base, &menu.cascade, &menu.rects);
+        all.extend(crate::ui_iced::context_menu::overlay_layers(
+            &menu.cascade,
+            &menu.rects,
+        ));
     }
 
     if state.overlay.hamburger_open {
-        base = crate::ui_iced::hamburger::overlay(
-            base,
+        all.extend(crate::ui_iced::hamburger::overlay_layers(
             &state.overlay.hamburger_cascade,
             &state.overlay.hamburger_rects,
-        );
+        ));
     }
 
-    let layers: Vec<iced::Element<'_, Message>> = state
-        .mounted_layers()
-        .into_iter()
-        .filter(|layer| *layer != OverlayLayer::ContextMenu)
-        .map(|layer| overlay_element(layer, state))
-        .collect();
-
-    let mut all = vec![base];
-    all.extend(layers);
+    all.extend(
+        state
+            .mounted_layers()
+            .into_iter()
+            .filter(|layer| *layer != OverlayLayer::ContextMenu)
+            .map(|layer| overlay_element(layer, state)),
+    );
 
     // Tooltip presentation layer — mounted above all z-bands (`UIF-ATOM-007`).
     if let Some(tooltip_element) = tooltip_layer(state) {
@@ -421,7 +424,7 @@ fn tooltip_layer(state: &AppState) -> Option<iced::Element<'_, Message>> {
 fn overlay_element(layer: OverlayLayer, state: &AppState) -> iced::Element<'_, Message> {
     match layer {
         OverlayLayer::ContextMenu => unreachable!(
-            "the context menu is folded into the base by overlay_host, never stacked here"
+            "the context menu is appended as sibling layers after base_bands by overlay_host, never stacked here"
         ),
         OverlayLayer::Editor => match state.overlay.editor.as_ref() {
             Some(buffer) => editor_modal(buffer, state.viewport),

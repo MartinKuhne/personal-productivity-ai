@@ -1073,3 +1073,95 @@ fn test_the_batch_layer_mounts_the_framed_card() {
         "and carry the framed card's own id"
     );
 }
+
+#[test]
+fn test_overlay_host_preserves_base_tree_across_context_menu_open_and_close() {
+    use iced::advanced::widget::Tree;
+    use iced::advanced::widget::tree::Tag;
+
+    let mut state = fresh_state();
+    state.overlay.context_menu = None;
+
+    let closed = view(&state);
+    let mut tree = Tree::new(closed.as_widget());
+    drop(closed);
+    let base_tag = tree.children[0].tag;
+    assert_ne!(
+        base_tag,
+        Tag::stateless(),
+        "base_bands root child must be the stateful MouseArea"
+    );
+    assert_eq!(tree.children.len(), 1);
+
+    open_context_menu(&mut state, iced::Point::new(10.0, 20.0));
+    let opened = view(&state);
+    tree.diff(opened.as_widget());
+    drop(opened);
+    assert_eq!(
+        tree.children[0].tag, base_tag,
+        "opening the context menu must keep base_bands at root child 0 so Tree::diff preserves cached text paragraphs and scroll state"
+    );
+    assert!(
+        tree.children.len() > 1,
+        "menu blocker and card must be mounted as sibling layers above base_bands"
+    );
+
+    state.overlay.context_menu = None;
+    let closed_again = view(&state);
+    tree.diff(closed_again.as_widget());
+    drop(closed_again);
+    assert_eq!(
+        tree.children[0].tag, base_tag,
+        "closing the context menu must keep base_bands at root child 0"
+    );
+    assert_eq!(tree.children.len(), 1);
+}
+
+#[test]
+fn test_overlay_host_preserves_base_tree_across_hamburger_open_and_close() {
+    use crate::ui_iced::message::MenuMessage;
+    use crate::ui_iced::update::update;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::widget::tree::Tag;
+
+    let mut state = fresh_state();
+
+    let closed = view(&state);
+    let mut tree = Tree::new(closed.as_widget());
+    drop(closed);
+    let base_tag = tree.children[0].tag;
+    assert_ne!(
+        base_tag,
+        Tag::stateless(),
+        "base_bands root child must be the stateful MouseArea"
+    );
+    assert_eq!(tree.children.len(), 1);
+
+    let _ = update(&mut state, Message::Menu(MenuMessage::Opened));
+    assert!(
+        state.overlay.hamburger_open,
+        "fixture must open the hamburger menu"
+    );
+    let opened = view(&state);
+    tree.diff(opened.as_widget());
+    drop(opened);
+    assert_eq!(
+        tree.children[0].tag, base_tag,
+        "opening the hamburger menu must keep base_bands at root child 0 so Tree::diff preserves cached text paragraphs and scroll state"
+    );
+    assert!(
+        tree.children.len() > 1,
+        "hamburger blocker and card must be mounted as sibling layers above base_bands"
+    );
+
+    let _ = update(&mut state, Message::Menu(MenuMessage::Closed));
+    assert!(!state.overlay.hamburger_open);
+    let closed_again = view(&state);
+    tree.diff(closed_again.as_widget());
+    drop(closed_again);
+    assert_eq!(
+        tree.children[0].tag, base_tag,
+        "closing the hamburger menu must keep base_bands at root child 0"
+    );
+    assert_eq!(tree.children.len(), 1);
+}

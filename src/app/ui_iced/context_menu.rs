@@ -365,6 +365,15 @@ pub fn dismiss_message() -> Message {
     Message::Tree(TreeMessage::ContextMenuClosed)
 }
 
+/// Builds the click-away blocker and open context-menu card layers as siblings
+/// to append above `base_bands` without wrapping it in a nested `Stack`.
+///
+/// Delegates to [`menu_surface::overlay_layers`] with [`dismiss_message`].
+#[must_use]
+pub fn overlay_layers<'a>(cascade: &MenuCascade, rects: &[Rectangle]) -> Vec<Element<'a, Message>> {
+    menu_surface::overlay_layers(cascade, rects, dismiss_message())
+}
+
 /// Renders the open context-menu cards above `base`, plus the click-away
 /// blocker.
 ///

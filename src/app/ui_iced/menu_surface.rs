@@ -321,6 +321,40 @@ pub fn card_element<'a>(
     )
 }
 
+/// Builds the floating layers for every open card of `cascade` plus the
+/// click-away blocker that dismisses the whole tree, without wrapping the base
+/// element in an extra [`stack()`].
+///
+/// Returning sibling layers lets callers such as `view::overlay_host` keep the
+/// base window permanently at index `0` of one root [`stack()`] so opening or
+/// closing a menu never changes the base child's widget tag or wipes its cached
+/// `Tree`.
+///
+/// `rects` is the output of [`open_card_rects`] for the same cascade and
+/// viewport, index-aligned with [`MenuCascade::open_cards`]. `dismiss` is the
+/// message the blocker publishes when the user clicks outside every card.
+#[must_use]
+pub fn overlay_layers<'a>(
+    cascade: &MenuCascade,
+    rects: &[Rectangle],
+    dismiss: Message,
+) -> Vec<Element<'a, Message>> {
+    if !cascade.is_open() {
+        return Vec::new();
+    }
+
+    let mut layers: Vec<Element<'a, Message>> = Vec::with_capacity(1 + rects.len());
+    layers.push(overlay::input_blocker(dismiss).into());
+    layers.extend(
+        cascade
+            .open_cards()
+            .iter()
+            .zip(rects)
+            .map(|(card, rect)| card_element(card, cascade, *rect)),
+    );
+    layers
+}
+
 /// Renders every open card of `cascade` above `base`, plus the click-away
 /// blocker that dismisses the whole tree.
 ///
@@ -333,23 +367,16 @@ pub fn overlay<'a>(
     rects: &[Rectangle],
     dismiss: Message,
 ) -> Element<'a, Message> {
-    if !cascade.is_open() {
+    let layers = overlay_layers(cascade, rects, dismiss);
+    if layers.is_empty() {
         return base;
     }
 
-    let mut layers: Vec<Element<'a, Message>> = vec![base, overlay::input_blocker(dismiss).into()];
-    layers.extend(
-        cascade
-            .open_cards()
-            .iter()
-            .zip(rects)
-            .map(|(card, rect)| card_element(card, cascade, *rect)),
-    );
+    let mut all = Vec::with_capacity(1 + layers.len());
+    all.push(base);
+    all.extend(layers);
 
-    stack(layers)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    stack(all).width(Length::Fill).height(Length::Fill).into()
 }
 
 /// Solves the viewport rectangle of every open card, root first.

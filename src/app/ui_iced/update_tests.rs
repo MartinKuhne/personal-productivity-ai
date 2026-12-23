@@ -422,6 +422,43 @@ fn test_cursor_moved_is_stored_as_the_overlay_anchor_source() {
 }
 
 #[test]
+fn test_cursor_moved_records_position_without_rebuilding_view_models() {
+    let (mut state, _storage) = fresh_state();
+    let tabs_before = state.models.center.tabs.len();
+
+    state
+        .app
+        .orchestrator
+        .tabs
+        .tabs
+        .push(PathBuf::from("/notes/unrebuilt.md"));
+
+    let _ = update(
+        &mut state,
+        Message::Layout(LayoutMessage::CursorMoved {
+            point: Point::new(42.0, 84.0),
+        }),
+    );
+
+    assert_eq!(state.overlay.cursor, Some(Point::new(42.0, 84.0)));
+    assert_eq!(
+        state.models.center.tabs.len(),
+        tabs_before,
+        "CursorMoved must not run finish_frame / rebuild_view_models"
+    );
+
+    let _ = update(
+        &mut state,
+        Message::Boot(BootMessage::FontLoadFinished(None)),
+    );
+    assert_eq!(
+        state.models.center.tabs.len(),
+        tabs_before + 1,
+        "a subsequent normal message must rebuild the view-models"
+    );
+}
+
+#[test]
 fn test_tree_auto_fit_sets_and_persists_the_left_panel_width() {
     let (mut state, _storage) = fresh_state();
     with_viewport(&mut state, VIEWPORT);
@@ -4097,9 +4134,7 @@ fn test_config_arrival_projects_onto_the_orchestrator_and_the_agent() {
     // Populate the tree cache first so the invalidation below is observable.
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
     let before = state
         .app
@@ -4388,9 +4423,7 @@ fn test_frame_tail_populates_the_tree_cache_and_clears_the_dirty_flag() {
 
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
 
     assert!(
@@ -4423,9 +4456,7 @@ fn test_frame_tail_adds_new_paths_to_the_existing_tree_index() {
 
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
     let initial_tree = state
         .app
@@ -4448,9 +4479,7 @@ fn test_frame_tail_adds_new_paths_to_the_existing_tree_index() {
 
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
 
     let updated_tree = state
@@ -4488,9 +4517,7 @@ fn test_frame_tail_rebuilds_the_tree_index_after_a_file_removal() {
         .insert(library_root.clone());
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
     let initial_reset_revision = state
         .app
@@ -4525,9 +4552,7 @@ fn test_frame_tail_does_not_rebuild_the_tree_while_it_is_clean() {
 
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
 
     let rows = state.app.cached_tree_rows.clone().expect("cache present");
@@ -4542,18 +4567,14 @@ fn test_a_dirty_tree_is_re_derived_rather_than_served_from_the_stale_cache() {
     seed_rows(&mut state, vec![file_row("/notes/a.md")]);
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
     let before = state.app.cached_tree_rows.clone().expect("cached");
 
     state.app.orchestrator.selection.tree_dirty = true;
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
 
     let after = state.app.cached_tree_rows.clone().expect("cached again");
@@ -4577,9 +4598,7 @@ fn test_every_update_rebuilds_the_view_models() {
         .push(PathBuf::from("/notes/a.md"));
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
 
     assert_eq!(
@@ -4597,9 +4616,7 @@ fn test_frame_tail_syncs_panel_widths_into_the_persisted_snapshot() {
 
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
 
     assert_eq!(state.app.persisted_ui_state.left_panel_width, Some(211.0));
@@ -4620,9 +4637,7 @@ fn test_frame_tail_joins_a_finished_batch_and_drops_the_cancel_flag() {
 
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
 
     assert!(
@@ -7076,9 +7091,7 @@ fn test_inbound_file_changed_batch_applies_every_event() {
     // orchestrator_and_the_agent` uses).
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
     let before = state
         .app
@@ -7143,9 +7156,7 @@ fn test_inbound_directory_changed_arms_apply_every_event() {
     let (mut state, _storage) = fresh_state();
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
     let before = state
         .app
@@ -7300,9 +7311,7 @@ fn test_inbound_background_batch_applies_every_event() {
     let (mut state, _storage) = fresh_state();
     let _ = update(
         &mut state,
-        Message::Layout(LayoutMessage::CursorMoved {
-            point: Point::new(0.0, 0.0),
-        }),
+        Message::Boot(BootMessage::FontLoadFinished(None)),
     );
     let before = state
         .app
@@ -7358,4 +7367,148 @@ fn test_inbound_background_batch_applies_every_event() {
         indexed_before + 2,
         "one rebuild must index both parsed files of the burst"
     );
+}
+
+#[test]
+fn test_skill_cache_avoids_disk_rescans_and_invalidates_on_relevant_events() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let note_dir = temp.path().join("Skills").join("Note");
+    let folder_dir = temp.path().join("Skills").join("Folder");
+    std::fs::create_dir_all(&note_dir).expect("create note skills dir");
+    std::fs::create_dir_all(&folder_dir).expect("create folder skills dir");
+    let initial_note = note_dir.join("summarize.md");
+    std::fs::write(&initial_note, "summarize").expect("write initial note skill");
+
+    let mut config = AppConfig::default();
+    config.content_libraries = vec![ContentLibrary {
+        root_folder: temp.path().to_string_lossy().into_owned(),
+        name: "System".to_string(),
+        kind: "text".to_string(),
+        readonly: false,
+        priority: 0,
+    }];
+    let config_bus = Bus::<ConfigArrived>::new();
+    let mut state = crate::ui_iced::app::build_state(
+        config.clone(),
+        &config_bus,
+        Arc::new(InMemoryConfigStorage::new()),
+        Arc::new(InMemoryUiStateStorage::new()),
+        crate::ui::PersistedUiState::default(),
+    );
+    seed_rows(&mut state, vec![file_row("/notes/a.md")]);
+
+    assert_eq!(
+        state.skill_cache.rebuild_count(),
+        1,
+        "initial boot populates skill cache once"
+    );
+    assert_eq!(state.models.left.note_skills.len(), 1);
+    assert_eq!(state.models.center.note_skills.len(), 1);
+
+    // Unrelated updates must not re-scan the skill directories.
+    let _ = update(
+        &mut state,
+        Message::Tree(TreeMessage::RowEntered {
+            path: PathBuf::from("/notes/a.md"),
+        }),
+    );
+    let _ = update(
+        &mut state,
+        Message::Tree(TreeMessage::ContextMenuOpened {
+            path: PathBuf::from("/notes/a.md"),
+        }),
+    );
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::FileChanged(
+            crate::bus::events::FileChanged::discovered_one(PathBuf::from("/notes/unrelated.md")),
+        )),
+    );
+    assert_eq!(
+        state.skill_cache.rebuild_count(),
+        1,
+        "hover, context menu open, and unrelated file changes must hit skill_cache"
+    );
+
+    // Adding a note skill and receiving a FileChanged inside Skills/Note refreshes once.
+    let new_skill = note_dir.join("new_skill.md");
+    std::fs::write(&new_skill, "new skill").expect("write new note skill");
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::FileChanged(
+            crate::bus::events::FileChanged::discovered_one(new_skill),
+        )),
+    );
+    assert_eq!(state.skill_cache.rebuild_count(), 2);
+    assert!(
+        state
+            .models
+            .left
+            .note_skills
+            .iter()
+            .any(|skill| skill.name == "new_skill")
+    );
+    assert!(
+        state
+            .models
+            .center
+            .note_skills
+            .iter()
+            .any(|skill| skill.name == "new_skill")
+    );
+
+    // DirectoryChanged affecting a skill directory invalidates the cache.
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::DirectoryChanged(
+            crate::bus::events::DirectoryChanged {
+                path: folder_dir,
+                kind: crate::bus::events::DirectoryChangedKind::Added,
+            },
+        )),
+    );
+    assert_eq!(state.skill_cache.rebuild_count(), 3);
+
+    // ConfigArrived invalidates the cache even when the root path stays the same.
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::ConfigArrived(Arc::new(config))),
+    );
+    assert_eq!(state.skill_cache.rebuild_count(), 4);
+}
+
+#[test]
+fn test_transcript_cache_skips_reparsing_on_unrelated_updates() {
+    let (mut state, _storage) = fresh_state();
+    let initial = state.transcript_cache.rebuild_count();
+    assert_eq!(initial, 1, "initial boot populates transcript cache once");
+
+    // Repeated unrelated updates and rebuilds must hit the cache.
+    for _ in 0..5 {
+        let _ = update(
+            &mut state,
+            Message::Boot(BootMessage::FontLoadFinished(None)),
+        );
+    }
+    assert_eq!(
+        state.transcript_cache.rebuild_count(),
+        1,
+        "unchanged transcript content must not be re-parsed"
+    );
+
+    // Changing transcript content triggers exactly one re-parse.
+    state.app.orchestrator.agent_transcript.content = "**User:** ping\n\npong".to_string();
+    let _ = update(
+        &mut state,
+        Message::Boot(BootMessage::FontLoadFinished(None)),
+    );
+    assert_eq!(state.transcript_cache.rebuild_count(), 2);
+    assert_eq!(state.models.agent.turns.len(), 2);
+
+    // Another unrelated update hits the cache again.
+    let _ = update(
+        &mut state,
+        Message::Boot(BootMessage::FontLoadFinished(None)),
+    );
+    assert_eq!(state.transcript_cache.rebuild_count(), 2);
 }

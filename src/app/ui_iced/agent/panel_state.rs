@@ -308,6 +308,40 @@ pub struct AgentPanelViewModel {
     pub file_context: Option<(String, f32)>,
 }
 
+/// Cached parsed turns for the agent transcript buffer.
+///
+/// Avoids re-running `iced::widget::markdown::parse` on every unrelated UI
+/// update when `agent_transcript.content` has not changed.
+#[derive(Debug, Default)]
+pub struct AgentTranscriptCache {
+    content: String,
+    turns: Vec<TranscriptTurn>,
+    populated: bool,
+    rebuilds: u64,
+}
+
+impl AgentTranscriptCache {
+    /// Returns the cached turns for `content`, parsing only on the first call
+    /// or when `content` differs from the previously parsed string.
+    pub fn get_or_parse(&mut self, content: &str) -> &[TranscriptTurn] {
+        if self.populated && self.content == content {
+            return &self.turns;
+        }
+        self.content.clear();
+        self.content.push_str(content);
+        self.turns = turns_from_content(content);
+        self.populated = true;
+        self.rebuilds += 1;
+        &self.turns
+    }
+
+    /// Number of times this cache has parsed transcript content.
+    #[must_use]
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuilds
+    }
+}
+
 impl AgentPanelViewModel {
     /// Snapshots the agent panel's inputs off `app`:
     /// `agent_panel_state.command_input`,
@@ -316,6 +350,15 @@ impl AgentPanelViewModel {
     /// `selection().agent_context(..)` / `selection().prompt_dir(..)`,
     /// and `content_libraries()`.
     pub fn from_app(app: &FastMdApp) -> Self {
+        let turns = turns_from_content(&app.orchestrator.agent_transcript.content);
+        Self::from_app_with_turns(app, turns)
+    }
+
+    /// [`Self::from_app`] with pre-parsed transcript turns supplied by the
+    /// caller, avoiding redundant markdown re-parsing when the transcript
+    /// buffer has not changed.
+    #[must_use]
+    pub fn from_app_with_turns(app: &FastMdApp, turns: Vec<TranscriptTurn>) -> Self {
         let panel = &app.orchestrator.agent_panel_state;
         let transcript = &app.orchestrator.agent_transcript;
         let state = app.agent().state();
@@ -328,7 +371,6 @@ impl AgentPanelViewModel {
         let file_context = compute_file_context(active_file.as_deref(), &prompt_prefix);
 
         let visible = true;
-        let turns = turns_from_content(&transcript.content);
         let thinking = transcript.thinking.clone();
 
         Self {

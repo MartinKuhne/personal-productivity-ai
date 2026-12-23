@@ -129,6 +129,19 @@ const TRIGGER_HAMBURGER_OPEN: &str = "menu.opened";
 /// `impl UpdateFn ... for T where T: Fn(&mut State, Message) -> C, C:
 /// Into<Task<Message>>` (`iced-0.14.0/src/application.rs:609-617`).
 pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
+    // Pointer motion updates only the root-space anchor point read by menus,
+    // dialogs, and pointer-anchored tooltips. No panel view-model reads
+    // `overlay.cursor`, and `CursorMoved` never dismisses menus, so skipping
+    // `finish_frame` / `rebuild_view_models` avoids full rebuild storms while
+    // moving the mouse toward a right-click target.
+    if let Message::Layout(LayoutMessage::CursorMoved { point }) = message {
+        state.overlay.cursor = Some(point);
+        if state.overlay.tooltip.active_tooltip.is_some() {
+            tick_tooltips(state);
+        }
+        return Task::none();
+    }
+
     let mut tasks: Vec<Task<Message>> = Vec::new();
 
     // A context-menu row carries its own intent message, so the reducer has to
@@ -403,6 +416,20 @@ fn finish_frame(state: &mut AppState) -> Vec<Task<Message>> {
     state.app.orchestrator.handle_file_selection();
     join_finished_batch(state);
 
+    tick_tooltips(state);
+
+    state.rebuild_view_models();
+    tasks.extend(follow_scroll_tasks(state));
+    if let Some(scroll_task) = consume_search_scroll_task(state) {
+        tasks.push(scroll_task);
+    }
+    sync_persisted_panel_widths(state);
+
+    tasks
+}
+
+/// Ticks all tooltip hover-delay controllers and records warm-handoff state.
+fn tick_tooltips(state: &mut AppState) {
     // Tooltip subsystem: tick all controllers with the current frame time.
     // This drives the hover-delay state machines and updates visibility.
     let now = TimeMs::now();
@@ -422,15 +449,6 @@ fn finish_frame(state: &mut AppState) -> Vec<Task<Message>> {
     if tools_error_vis.is_visible() {
         tooltip.warm_session.note_visible(now);
     }
-
-    state.rebuild_view_models();
-    tasks.extend(follow_scroll_tasks(state));
-    if let Some(scroll_task) = consume_search_scroll_task(state) {
-        tasks.push(scroll_task);
-    }
-    sync_persisted_panel_widths(state);
-
-    tasks
 }
 
 /// Drop a hover pointer that no longer names a row the tree can render
@@ -2686,6 +2704,9 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
             // carries is applied here rather than re-read off a second
             // subscriber. The extra `process_file_events` call keeps the
             // `Workspace` drains (both buses) running.
+            for entry in &event.files {
+                state.skill_cache.invalidate_if_affects(&entry.path);
+            }
             state.app.orchestrator.apply_file_changed(event);
             state.app.orchestrator.process_file_events();
         }
@@ -2694,11 +2715,15 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
             // drain hoisted out of the loop: the whole burst lands in one
             // tree rebuild.
             for event in events {
+                for entry in &event.files {
+                    state.skill_cache.invalidate_if_affects(&entry.path);
+                }
                 state.app.orchestrator.apply_file_changed(event);
             }
             state.app.orchestrator.process_file_events();
         }
         InboundMessage::DirectoryChanged(event) => {
+            state.skill_cache.invalidate_if_affects(&event.path);
             state.app.orchestrator.apply_directory_changed(event);
             state.app.orchestrator.process_file_events();
         }
@@ -2707,6 +2732,7 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
             // drain hoisted out of the loop: the whole burst lands in one
             // tree rebuild.
             for event in events {
+                state.skill_cache.invalidate_if_affects(&event.path);
                 state.app.orchestrator.apply_directory_changed(event);
             }
             state.app.orchestrator.process_file_events();
@@ -2856,6 +2882,7 @@ fn apply_config_arrival(state: &mut AppState, config: &AppConfig) {
         .collect();
     state.app.orchestrator.config = config.clone();
     state.app.orchestrator.refresh_llm_auth_status();
+    state.skill_cache.invalidate();
     tracing::info!(
         name = "config.arrived",
         "FastMdApp populated from ConfigArrived event"
