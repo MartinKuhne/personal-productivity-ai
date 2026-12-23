@@ -81,9 +81,9 @@ fn test_log_prompt_context_emits_empty_context() {
     );
 }
 
-/// `strip_web_delegate_trace` must remove the `tool_call_trace` field
-/// from a `web_delegate` tool result so it is never sent to the LLM,
-/// while preserving `status` and `result`.
+/// `strip_web_delegate_trace` must remove the legacy `tool_call_trace`
+/// field from a `web_delegate` tool result so it is never sent to the
+/// LLM, while preserving `status` and `result`.
 #[test]
 fn test_strip_web_delegate_trace_removes_trace_field() {
     let result = serde_json::json!({
@@ -152,5 +152,195 @@ fn test_strip_web_delegate_trace_no_trace_field_unchanged() {
             .and_then(|d| d.get("result"))
             .and_then(|r| r.as_str()),
         Some("answer")
+    );
+}
+
+/// Regression test: `strip_web_delegate_trace` must remove `tool_calls`
+/// from a real serialized `ToolResponse::Success { data: WebDelegateResponse }`
+/// payload so raw sub-agent tool results do not bloat the parent prompt.
+#[test]
+fn test_strip_web_delegate_trace_removes_tool_calls_from_dto_response() {
+    use crate::events::DelegateToolCall;
+    use crate::tools::dtos::{ToolResponse, WebDelegateResponse};
+
+    let dto = ToolResponse::Success {
+        data: WebDelegateResponse {
+            result: "Concise summary".to_string(),
+            tool_calls: vec![DelegateToolCall {
+                name: "web_fetch".to_string(),
+                args: serde_json::json!({"url": "https://example.com"}),
+                result: serde_json::json!({
+                    "status": "success",
+                    "data": {"content": "HUGE_UNCOMPRESSED_PAGE_BODY"}
+                }),
+            }],
+        },
+    };
+    let raw = serde_json::to_string(&dto).expect("serialize WebDelegateResponse");
+    let stripped = strip_web_delegate_trace("web_delegate", &raw);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stripped).expect("stripped result is valid JSON");
+
+    assert!(
+        parsed
+            .get("data")
+            .and_then(|d| d.get("tool_calls"))
+            .is_none(),
+        "tool_calls must be removed from LLM-bound payload: {stripped}"
+    );
+    assert!(
+        !stripped.contains("HUGE_UNCOMPRESSED_PAGE_BODY"),
+        "raw delegate tool output must not remain in LLM-bound payload: {stripped}"
+    );
+    assert_eq!(
+        parsed
+            .get("data")
+            .and_then(|d| d.get("result"))
+            .and_then(|r| r.as_str()),
+        Some("Concise summary")
+    );
+    assert_eq!(
+        parsed.get("status").and_then(|s| s.as_str()),
+        Some("success")
+    );
+}
+
+/// Regression test: when `web_delegate` hits `max_loops` with an empty
+/// `result` string, `tool_calls` must still be stripped rather than leaking
+/// all sub-agent fetches into the parent conversation.
+#[test]
+fn test_strip_web_delegate_trace_removes_tool_calls_when_result_is_empty() {
+    use crate::events::DelegateToolCall;
+    use crate::tools::dtos::{ToolResponse, WebDelegateResponse};
+
+    let dto = ToolResponse::Success {
+        data: WebDelegateResponse {
+            result: String::new(),
+            tool_calls: vec![DelegateToolCall {
+                name: "web_fetch".to_string(),
+                args: serde_json::json!({"url": "https://example.com"}),
+                result: serde_json::json!({"status": "success", "data": {"content": "PAGE_DATA"}}),
+            }],
+        },
+    };
+    let raw = serde_json::to_string(&dto).expect("serialize empty WebDelegateResponse");
+    let stripped = strip_web_delegate_trace("web_delegate", &raw);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stripped).expect("stripped result is valid JSON");
+
+    assert!(
+        parsed
+            .get("data")
+            .and_then(|d| d.get("tool_calls"))
+            .is_none(),
+        "tool_calls must be removed even when result is empty: {stripped}"
+    );
+    assert_eq!(
+        parsed
+            .get("data")
+            .and_then(|d| d.get("result"))
+            .and_then(|r| r.as_str()),
+        Some("")
+    );
+}
+
+/// Error envelopes returned by `web_delegate` must pass through intact.
+#[test]
+fn test_strip_web_delegate_trace_preserves_error_envelope() {
+    use crate::tools::dtos::{ToolResponse, WebDelegateResponse};
+
+    let dto = ToolResponse::<WebDelegateResponse>::Error {
+        message: "delegate failed".to_string(),
+    };
+    let raw = serde_json::to_string(&dto).expect("serialize WebDelegateResponse error");
+    let stripped = strip_web_delegate_trace("web_delegate", &raw);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stripped).expect("stripped error result is valid JSON");
+
+    assert_eq!(parsed.get("status").and_then(|s| s.as_str()), Some("error"));
+    assert_eq!(
+        parsed.get("message").and_then(|m| m.as_str()),
+        Some("delegate failed")
+    );
+}
+
+/// Narrow integration test: `process_tool_results` must forward the full
+/// `tool_calls` trace to the UI observer while stripping `tool_calls` from
+/// the datamarked `role: "tool"` message appended to LLM `messages`.
+#[test]
+fn test_process_tool_results_strips_tool_calls_for_llm_but_preserves_for_observer() {
+    use crate::events::{AgentObserverEvent, DelegateToolCall, RecordingObserver};
+    use crate::tools::dtos::{ToolResponse, WebDelegateResponse};
+
+    let dto = ToolResponse::Success {
+        data: WebDelegateResponse {
+            result: "Concise summary".to_string(),
+            tool_calls: vec![DelegateToolCall {
+                name: "web_fetch".to_string(),
+                args: serde_json::json!({"url": "https://example.com"}),
+                result: serde_json::json!({
+                    "status": "success",
+                    "data": {"content": "RAW_DELEGATE_PAGE_BODY"}
+                }),
+            }],
+        },
+    };
+    let record = ToolCallRecord {
+        call_id: "call_1".to_string(),
+        name: "web_delegate".to_string(),
+        arguments: r#"{"instruction":"find stores"}"#.to_string(),
+        result: serde_json::to_string(&dto).expect("serialize ToolResponse"),
+    };
+    let tool_calls = vec![serde_json::json!({
+        "id": "call_1",
+        "function": {
+            "name": "web_delegate",
+            "arguments": "{}"
+        }
+    })];
+    let mut messages = Vec::new();
+    let observer = RecordingObserver::new();
+
+    process_tool_results(&[record], &tool_calls, &mut messages, &observer);
+
+    let events = observer.events();
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        AgentObserverEvent::ToolResult { id, name, result } => {
+            assert_eq!(id, "call_1");
+            assert_eq!(name, "web_delegate");
+            let observer_calls = result
+                .get("data")
+                .and_then(|d| d.get("tool_calls"))
+                .and_then(|tc| tc.as_array())
+                .expect("observer must receive structured tool_calls trace");
+            assert_eq!(observer_calls.len(), 1);
+        }
+        other => panic!("expected ToolResult event, got {other:?}"),
+    }
+
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0].get("role").and_then(|r| r.as_str()),
+        Some("tool")
+    );
+    assert_eq!(
+        messages[0].get("tool_call_id").and_then(|id| id.as_str()),
+        Some("call_1")
+    );
+    let content = messages[0]
+        .get("content")
+        .and_then(|c| c.as_str())
+        .expect("tool message content must be a string");
+    assert!(content.starts_with(datamark::EXTERNAL_DATA_START));
+    assert!(content.ends_with(datamark::EXTERNAL_DATA_END));
+    assert!(content.contains("Concise summary"));
+    assert!(
+        !content.contains("tool_calls"),
+        "LLM tool message must not contain tool_calls: {content}"
+    );
+    assert!(
+        !content.contains("RAW_DELEGATE_PAGE_BODY"),
+        "LLM tool message must not contain raw delegate page body: {content}"
     );
 }
