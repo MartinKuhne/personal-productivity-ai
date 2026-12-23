@@ -52,9 +52,9 @@ use crate::ui::theme::Palette;
 use crate::ui_iced::message::Message;
 
 pub use panel_state::{
-    AgentPanelState, AgentPanelViewModel, AgentTranscript, TranscriptBlock, TranscriptTurn,
-    TurnRole, split_user_turn, thinking_section_visible, transcript_is_empty, turns_from_content,
-    waiting_for_first_response,
+    AgentPanelState, AgentPanelViewModel, AgentTranscript, AgentTranscriptCache, TranscriptBlock,
+    TranscriptTurn, TurnRole, split_user_turn, thinking_section_visible, transcript_is_empty,
+    turns_from_content, waiting_for_first_response,
 };
 pub use prompt_input::{
     agent_prompt_row, cancel_enabled, clear_session_message, queue_display, queue_enabled,

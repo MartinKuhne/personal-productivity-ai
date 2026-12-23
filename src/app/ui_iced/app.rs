@@ -56,7 +56,7 @@
 //! Unit tests live in the sibling `app_tests.rs` sidecar.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use iced::widget::pane_grid;
@@ -66,7 +66,7 @@ use crate::background::Task as BackgroundTask;
 use crate::background::logs::BackgroundLogs;
 use crate::bus::core::Bus;
 use crate::bus::events::config::ConfigArrived;
-use crate::config::{AppConfig, ConfigStorageHandler, ContentLibrary};
+use crate::config::{AppConfig, ConfigStorageHandler, ContentLibrary, SkillFile};
 use crate::error_codes::menu as menu_codes;
 use crate::ui::agent::panel_state::AgentPanelState;
 use crate::ui::agent::transcript::AgentTranscript;
@@ -74,7 +74,7 @@ use crate::ui::app::FastMdApp;
 use crate::ui::strings;
 use crate::ui::{Dialogs, FileSelection, PanelLayout, PersistedUiState, Tabs, TextBuffer};
 use crate::ui_iced::about::{AboutViewModel, AboutWindowState};
-use crate::ui_iced::agent::panel_state::AgentPanelViewModel;
+use crate::ui_iced::agent::panel_state::{AgentPanelViewModel, AgentTranscriptCache};
 use crate::ui_iced::agent_debug::{AgentDebugViewModel, AgentDebugWindowState};
 use crate::ui_iced::attributions::AttributionsViewModel;
 use crate::ui_iced::batch_dialog::{BatchDialogState, BatchDialogViewModel, BatchRunStatus};
@@ -190,8 +190,73 @@ pub struct AppState {
     /// only when document text, front matter, path, wrap strategy, render
     /// width, or active find highlight state changes.
     pub document_cache: crate::ui_iced::render::DocumentRenderCache,
+    /// Cached folder and note skill directory listings, refreshed on config or
+    /// relevant filesystem events rather than on every `update`.
+    pub skill_cache: SkillListingCache,
+    /// Cached parsed turns for the right-pane agent transcript, refreshed only
+    /// when `agent_transcript.content` changes.
+    pub transcript_cache: AgentTranscriptCache,
     /// Reducer-owned floating-window state.
     pub overlay: OverlayState,
+}
+
+/// Cached read-only listings of the `Skills/Folder` and `Skills/Note`
+/// directories so unrelated UI updates do not call `std::fs::read_dir` on the
+/// UI thread.
+#[derive(Debug, Default)]
+pub struct SkillListingCache {
+    folder_dir: Option<PathBuf>,
+    note_dir: Option<PathBuf>,
+    folder_skills: Vec<SkillFile>,
+    note_skills: Vec<SkillFile>,
+    dirty: bool,
+    rebuilds: u64,
+}
+
+impl SkillListingCache {
+    /// Returns the cached `(folder_skills, note_skills)` listings, re-reading
+    /// disk only when invalidated or when either resolved directory path
+    /// changed.
+    pub fn resolve(&mut self, app: &FastMdApp) -> (&[SkillFile], &[SkillFile]) {
+        let folder_dir = crate::ui_iced::panels::left::folder_skill_dir(app);
+        let note_dir = crate::ui_iced::panels::left::note_skill_dir(app);
+        if !self.dirty
+            && self.folder_dir.as_ref() == Some(&folder_dir)
+            && self.note_dir.as_ref() == Some(&note_dir)
+        {
+            return (&self.folder_skills, &self.note_skills);
+        }
+
+        self.folder_skills = AppConfig::list_skill_files_in(&folder_dir);
+        self.note_skills = AppConfig::list_skill_files_in(&note_dir);
+        self.folder_dir = Some(folder_dir);
+        self.note_dir = Some(note_dir);
+        self.dirty = false;
+        self.rebuilds += 1;
+        (&self.folder_skills, &self.note_skills)
+    }
+
+    /// Marks the cached skill listings stale so the next rebuild re-reads disk.
+    pub fn invalidate(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Marks the cached listings stale when `path` overlaps either cached skill
+    /// directory (either inside it or an ancestor of it).
+    pub fn invalidate_if_affects(&mut self, path: &Path) {
+        let affects = |dir: &Path| path.starts_with(dir) || dir.starts_with(path);
+        if self.folder_dir.as_deref().is_some_and(affects)
+            || self.note_dir.as_deref().is_some_and(affects)
+        {
+            self.dirty = true;
+        }
+    }
+
+    /// Number of times this cache has read the skill directories from disk.
+    #[must_use]
+    pub fn rebuild_count(&self) -> u64 {
+        self.rebuilds
+    }
 }
 
 impl AppState {
@@ -232,7 +297,12 @@ impl AppState {
     /// the domain state has just finished mutating — lets `view` stay a pure
     /// borrow over `&AppState`.
     pub fn rebuild_view_models(&mut self) {
-        self.models = ViewModels::from_app(&self.app, &self.overlay);
+        self.models = ViewModels::from_app_cached(
+            &self.app,
+            &self.overlay,
+            &mut self.skill_cache,
+            &mut self.transcript_cache,
+        );
         self.overlay.find_open = self.models.find.open;
         self.refresh_document_cache();
         self.refresh_hamburger_rects();
@@ -1775,33 +1845,67 @@ impl ViewModels {
     /// * the debug window's expanded rows come from [`AgentDebugWindowState`],
     ///   because `AgentDebugViewModel::from_app` returns an empty set.
     ///
-    /// Side effects: the remaining filesystem reads are the tree flatten and
-    /// the skill listings. Everything a closed window would need is skipped so
-    /// a workspace scan cannot starve the UI thread:
+    /// Side effects: everything a closed window or unchanged buffer would need
+    /// is skipped so a workspace scan or pointer burst cannot starve the UI
+    /// thread:
     ///
     /// * the Typst PATH probe is memoised process-wide
     ///   (`fastmd_pdf::find_typst_binary`);
-    /// * the note-skill folder is read **once** here and handed to both the
-    ///   left panel and the tab strip ([`note_skill_files`]);
+    /// * the folder- and note-skill listings are read once per uncached rebuild
+    ///   (shared across the left panel and tab strip); [`Self::from_app_cached`]
+    ///   additionally memoises them in [`SkillListingCache`] until config or
+    ///   relevant filesystem events invalidate them;
     /// * the Tools registry deep clone is built only while that dialog is open;
     /// * the debug window's per-entry deep clone + JSON pretty-print is skipped
     ///   while it is closed ([`AgentDebugViewModel::closed`]);
     /// * the background-log ring buffer is not cloned while the viewer is
     ///   closed ([`BackgroundLogsViewModel::closed`]) — which also stops the
     ///   UI contending that mutex with the worker thread that fills it;
-    /// * the agent transcript is not re-parsed while the session is off screen.
+    /// * [`Self::from_app_cached`] reuses [`AgentTranscriptCache`] so the agent
+    ///   transcript is only re-parsed when its content changes.
     ///
-    /// [`note_skill_files`]: crate::ui_iced::panels::left::note_skill_files
     /// [`AgentDebugViewModel::closed`]: crate::ui_iced::agent_debug::AgentDebugViewModel::closed
     /// [`BackgroundLogsViewModel::closed`]: crate::ui_iced::logs::BackgroundLogsViewModel::closed
     #[must_use]
     pub fn from_app(app: &FastMdApp, overlay: &OverlayState) -> Self {
-        // The note-skill folder backs both the left panel's file menu and the
-        // tab strip's context menu. Read it once per rebuild and hand the same
-        // listing to both, instead of each panel hitting the directory itself.
+        let folder_skills = crate::ui_iced::panels::left::folder_skill_files(app);
         let note_skills = crate::ui_iced::panels::left::note_skill_files(app);
+        let turns = crate::ui_iced::agent::panel_state::turns_from_content(
+            &app.orchestrator.agent_transcript.content,
+        );
+        Self::build(app, overlay, folder_skills, note_skills, turns)
+    }
 
-        let mut left = LeftPanelViewModel::from_app(app);
+    /// Snapshots every view-model off `app`, reusing `skill_cache` and
+    /// `transcript_cache` to avoid filesystem scans and transcript re-parsing
+    /// on unrelated updates.
+    #[must_use]
+    pub fn from_app_cached(
+        app: &FastMdApp,
+        overlay: &OverlayState,
+        skill_cache: &mut SkillListingCache,
+        transcript_cache: &mut AgentTranscriptCache,
+    ) -> Self {
+        let (folder_skills, note_skills) = skill_cache.resolve(app);
+        let folder_skills = folder_skills.to_vec();
+        let note_skills = note_skills.to_vec();
+        let turns = transcript_cache
+            .get_or_parse(&app.orchestrator.agent_transcript.content)
+            .to_vec();
+        Self::build(app, overlay, folder_skills, note_skills, turns)
+    }
+
+    /// Shared view-model assembly given pre-resolved skill listings and parsed
+    /// transcript turns.
+    fn build(
+        app: &FastMdApp,
+        overlay: &OverlayState,
+        folder_skills: Vec<SkillFile>,
+        note_skills: Vec<SkillFile>,
+        turns: Vec<crate::ui_iced::agent::panel_state::TranscriptTurn>,
+    ) -> Self {
+        let mut left =
+            LeftPanelViewModel::from_app_with_skills(app, folder_skills, note_skills.clone());
         left.set_query(overlay.search.query());
         left.is_searching = overlay.search.is_filtering();
         left.results = overlay.search.results_arc();
@@ -1813,8 +1917,8 @@ impl ViewModels {
 
         let center = CenterPanelViewModel::from_app_with_note_skills(app, note_skills);
 
-        let agent =
-            AgentPanelViewModel::from_app(app).with_thinking_expanded(overlay.thinking_expanded);
+        let agent = AgentPanelViewModel::from_app_with_turns(app, turns)
+            .with_thinking_expanded(overlay.thinking_expanded);
 
         let mut debug = AgentDebugViewModel::from_app(app);
         debug.expanded = overlay.debug.expanded_ids().clone();
@@ -1894,6 +1998,8 @@ impl core::fmt::Debug for AppState {
             .field("panes", &self.panes)
             .field("band", &self.band)
             .field("models", &self.models)
+            .field("skill_cache", &self.skill_cache)
+            .field("transcript_cache", &self.transcript_cache)
             .field("overlay", &self.overlay)
             .finish()
     }
@@ -2188,7 +2294,10 @@ pub fn build_state(
     // very first frame; every later frame re-snapshots it at the end of
     // `update`.
     let overlay = OverlayState::default();
-    let models = ViewModels::from_app(&app, &overlay);
+    let mut skill_cache = SkillListingCache::default();
+    let mut transcript_cache = AgentTranscriptCache::default();
+    let models =
+        ViewModels::from_app_cached(&app, &overlay, &mut skill_cache, &mut transcript_cache);
 
     AppState {
         app,
@@ -2201,6 +2310,8 @@ pub fn build_state(
         band,
         models,
         document_cache: crate::ui_iced::render::DocumentRenderCache::default(),
+        skill_cache,
+        transcript_cache,
         overlay,
     }
 }

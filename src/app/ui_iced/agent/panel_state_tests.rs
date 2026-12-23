@@ -10,8 +10,8 @@
 use crate::ui::strings;
 
 use super::{
-    AgentPanelViewModel, TranscriptTurn, TurnRole, split_user_turn, thinking_section_visible,
-    transcript_is_empty, turns_from_content, waiting_for_first_response,
+    AgentPanelViewModel, AgentTranscriptCache, TranscriptTurn, TurnRole, split_user_turn,
+    thinking_section_visible, transcript_is_empty, turns_from_content, waiting_for_first_response,
 };
 use crate::ui_iced::agent::test_support::base_vm;
 
@@ -310,4 +310,45 @@ fn from_app_snapshots_command_input_into_the_prompt_model() {
     assert_eq!(vm.command_input.value, "draft prompt");
     assert_eq!(vm.command_input.placeholder, strings::COMMAND_INPUT_HINT);
     assert!(!vm.command_input.clearable);
+}
+
+#[test]
+fn transcript_cache_reuses_parsed_turns_until_content_changes() {
+    let mut cache = AgentTranscriptCache::default();
+    assert_eq!(cache.rebuild_count(), 0);
+
+    // First empty parse populates the cache once and then hits.
+    assert!(cache.get_or_parse("").is_empty());
+    assert_eq!(cache.rebuild_count(), 1);
+    assert!(cache.get_or_parse("").is_empty());
+    assert_eq!(cache.rebuild_count(), 1);
+
+    // Changing content triggers exactly one re-parse.
+    let turns = cache.get_or_parse("**User:** hi\n\nhello **world**");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(cache.rebuild_count(), 2);
+
+    // Repeated identical content is a cache hit.
+    let turns = cache.get_or_parse("**User:** hi\n\nhello **world**");
+    assert_eq!(turns.len(), 2);
+    assert_eq!(cache.rebuild_count(), 2);
+
+    // Returning to empty triggers a re-parse and clears cached turns.
+    assert!(cache.get_or_parse("").is_empty());
+    assert_eq!(cache.rebuild_count(), 3);
+}
+
+#[test]
+fn from_app_with_turns_uses_supplied_turns() {
+    let mut app = crate::ui::FastMdApp::empty_state(crate::config::AppConfig::default());
+    app.orchestrator.agent_transcript.content = "ignored raw content".to_string();
+
+    let supplied = vec![TranscriptTurn::User {
+        text: "supplied".to_string(),
+    }];
+    let vm = AgentPanelViewModel::from_app_with_turns(&app, supplied);
+
+    assert_eq!(vm.turns.len(), 1);
+    assert!(vm.turns[0].is_user());
+    assert_eq!(vm.turns[0].text(), "supplied");
 }

@@ -1393,6 +1393,42 @@ pub fn build_workspace_tree(app: &FastMdApp) -> TreeNode {
     root_node
 }
 
+/// Resolves the folder-skill directory path without touching the filesystem.
+///
+/// Purity: pure (reads `app.content_libraries()`).
+#[must_use]
+pub fn folder_skill_dir(app: &FastMdApp) -> PathBuf {
+    skill_dir(
+        app.content_libraries(),
+        FOLDER_SKILLS_SUBDIR,
+        AppConfig::get_skills_folder_dir,
+    )
+}
+
+/// Resolves the note-skill directory path without touching the filesystem.
+///
+/// Purity: pure (reads `app.content_libraries()`).
+#[must_use]
+pub fn note_skill_dir(app: &FastMdApp) -> PathBuf {
+    skill_dir(
+        app.content_libraries(),
+        NOTE_SKILLS_SUBDIR,
+        AppConfig::get_skills_note_dir,
+    )
+}
+
+/// The folder-skill listing the directory context menu draws from.
+///
+/// Read through the **read-only** path because
+/// `AppConfig::list_folder_skills()` `create_dir_all`s as a side effect, which
+/// a per-frame view must not do ([RUST-006]).
+///
+/// Purity: reads the filesystem; otherwise pure.
+#[must_use]
+pub fn folder_skill_files(app: &FastMdApp) -> Vec<SkillFile> {
+    AppConfig::list_skill_files_in(&folder_skill_dir(app))
+}
+
 /// The note-skill listing the file menu and the tab-strip context menu both draw
 /// from.
 ///
@@ -1406,11 +1442,7 @@ pub fn build_workspace_tree(app: &FastMdApp) -> TreeNode {
 /// Purity: reads the filesystem; otherwise pure.
 #[must_use]
 pub fn note_skill_files(app: &FastMdApp) -> Vec<SkillFile> {
-    AppConfig::list_skill_files_in(&skill_dir(
-        app.content_libraries(),
-        NOTE_SKILLS_SUBDIR,
-        AppConfig::get_skills_note_dir,
-    ))
+    AppConfig::list_skill_files_in(&note_skill_dir(app))
 }
 
 /// Everything the left panel needs to render, snapshotted off `FastMdApp`.
@@ -1500,6 +1532,21 @@ impl LeftPanelViewModel {
     /// The signature is deliberately unchanged — existing call sites and
     /// tests construct the snapshot from `&FastMdApp` alone.
     pub fn from_app(app: &FastMdApp) -> Self {
+        Self::from_app_with_skills(app, folder_skill_files(app), note_skill_files(app))
+    }
+
+    /// [`Self::from_app`] with pre-resolved folder and note skill listings
+    /// supplied by the caller.
+    ///
+    /// Avoids duplicate filesystem scans when
+    /// [`ViewModels`](crate::ui_iced::app::ViewModels) shares cached or
+    /// hoisted skill listings across the left and center panels.
+    #[must_use]
+    pub fn from_app_with_skills(
+        app: &FastMdApp,
+        folder_skills: Vec<SkillFile>,
+        note_skills: Vec<SkillFile>,
+    ) -> Self {
         let rows = tree_rows(app);
 
         let pdf_backed = rows
@@ -1520,16 +1567,8 @@ impl LeftPanelViewModel {
             selected_file: app.selection().selected_file().cloned(),
             selected_files,
             pdf_backed,
-            folder_skills: AppConfig::list_skill_files_in(&skill_dir(
-                app.content_libraries(),
-                FOLDER_SKILLS_SUBDIR,
-                AppConfig::get_skills_folder_dir,
-            )),
-            note_skills: AppConfig::list_skill_files_in(&skill_dir(
-                app.content_libraries(),
-                NOTE_SKILLS_SUBDIR,
-                AppConfig::get_skills_note_dir,
-            )),
+            folder_skills,
+            note_skills,
             typst_available: fastmd_pdf::is_typst_available(),
             multi_select: false,
             hovered_row: None,

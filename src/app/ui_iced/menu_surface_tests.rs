@@ -1094,3 +1094,23 @@ fn test_card_drop_reason_details_name_the_broken_anchor_link() {
         "three different broken links must read differently, got {details:?}"
     );
 }
+
+#[test]
+fn test_overlay_layers_is_empty_when_closed_and_emits_blocker_plus_cards_when_open() {
+    let closed_cascade = MenuCascade::new();
+    let closed_layers = overlay_layers(&closed_cascade, &[], Message::Menu(MenuMessage::Closed));
+    assert!(
+        closed_layers.is_empty(),
+        "a closed cascade must emit no overlay layers"
+    );
+
+    let menu = menu_with(&["alpha", "beta"]);
+    let cascade = opened(&menu);
+    let rect = Rectangle::new(Point::ORIGIN, card_size(&menu));
+    let layers = overlay_layers(&cascade, &[rect], Message::Menu(MenuMessage::Closed));
+    assert_eq!(
+        layers.len(),
+        2,
+        "one open card must emit the click-away blocker followed by the card"
+    );
+}

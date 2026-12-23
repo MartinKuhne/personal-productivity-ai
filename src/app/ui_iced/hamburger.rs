@@ -388,6 +388,16 @@ pub fn open_card_rects(cascade: &MenuCascade, viewport: Size) -> Vec<Rectangle> 
     menu_surface::open_card_rects(cascade, viewport, |menu| root_placement(menu, viewport))
 }
 
+/// Builds the click-away blocker and open hamburger card layers as siblings to
+/// append above `base_bands` without wrapping it in a nested `Stack`.
+///
+/// Delegates to [`menu_surface::overlay_layers`] with the hamburger's own
+/// dismiss message.
+#[must_use]
+pub fn overlay_layers<'a>(cascade: &MenuCascade, rects: &[Rectangle]) -> Vec<Element<'a, Message>> {
+    menu_surface::overlay_layers(cascade, rects, Message::Menu(MenuMessage::Closed))
+}
+
 /// Renders every open card of `cascade` above `base`, plus the click-away
 /// blocker that dismisses the whole tree.
 ///
