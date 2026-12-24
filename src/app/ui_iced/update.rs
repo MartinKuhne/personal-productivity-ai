@@ -79,6 +79,7 @@ use crate::ui_iced::agent::prompt_input::submit_commands;
 use crate::ui_iced::agent::transcript::AGENT_TRANSCRIPT_SCROLLABLE_ID;
 use crate::ui_iced::agent_debug::DEBUG_SCROLLABLE_ID;
 use crate::ui_iced::app::{AppState, ContextMenu, OverlayState, TooltipId, guard_editor_leave};
+use crate::ui_iced::ask_questions_dialog::AskQuestionsAction;
 use crate::ui_iced::batch_dialog::{BatchDialogViewModel, index_of_selected};
 use crate::ui_iced::context_menu::ContextTarget;
 use crate::ui_iced::dialogs::{DialogKind, MoveDestination, SubmitOutcome};
@@ -88,10 +89,11 @@ use crate::ui_iced::logs::{self, LOG_SCROLLABLE_ID, ScrollSnapshot};
 use crate::ui_iced::menu_aim;
 use crate::ui_iced::menu_surface::{refusal_label, refusal_row, safe_menu_id};
 use crate::ui_iced::message::{
-    AboutMessage, AgentDebugMessage, AgentMessage, BatchDialogMessage, BootMessage, BusSource,
-    DialogMessage, EditorMessage, InboundMessage, LayoutMessage, LogsMessage, MenuMessage, Message,
-    MovableCard, MovableMessage, OptionsDialogMessage, OverlayMessage, RenderMessage,
-    SearchMessage, TabMessage, ThemeMessage, ToolsDialogMessage, TreeMessage, WindowMessage,
+    AboutMessage, AgentDebugMessage, AgentMessage, AskQuestionsMessage, BatchDialogMessage,
+    BootMessage, BusSource, DialogMessage, EditorMessage, InboundMessage, LayoutMessage,
+    LogsMessage, MenuMessage, Message, MovableCard, MovableMessage, OptionsDialogMessage,
+    OverlayMessage, RenderMessage, SearchMessage, TabMessage, ThemeMessage, ToolsDialogMessage,
+    TreeMessage, WindowMessage,
 };
 use crate::ui_iced::options_dialog::OptionsOutcome;
 use crate::ui_iced::panels::left::ROW_TEXT_SIZE;
@@ -169,6 +171,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::Batch(message) => reduce_batch(state, message),
         Message::Tools(message) => reduce_tools(state, message),
         Message::Options(message) => reduce_options(state, message),
+        Message::AskQuestions(message) => reduce_ask_questions(state, message),
         Message::AgentDebug(message) => tasks.extend(reduce_agent_debug(state, message)),
         Message::Inbound(message) => reduce_inbound(state, message),
         Message::Menu(message) => tasks.extend(reduce_menu(state, message)),
@@ -831,6 +834,11 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
             state.overlay.batch.close();
             Vec::new()
         }
+        UserCommand::CancelAgent => {
+            state.overlay.ask_questions.cancel_if_open();
+            publish_and_drain(state, UserCommand::CancelAgent);
+            Vec::new()
+        }
         UserCommand::ClearDebugEntries => {
             publish_and_drain(state, UserCommand::ClearDebugEntries);
             // Row ids are positional; a stale expansion would open an
@@ -947,6 +955,9 @@ fn visible_directories(state: &AppState) -> Vec<MoveDestination> {
 fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> {
     match message {
         WindowMessage::CloseRequested(id) => {
+            // Unblock any waiting `ask_questions` tool call immediately before
+            // the window finishes shutting down.
+            state.overlay.ask_questions.cancel_if_open();
             // Phase 1: BEFORE closing, report minimized state and the current
             // window metrics through the chained runtime tasks so the next
             // message can persist + close in one reduction.
@@ -2663,6 +2674,28 @@ fn reduce_options(state: &mut AppState, message: OptionsDialogMessage) {
     }
 }
 
+/// Interactive `ask_questions` modal reductions: draft updates, Submit, and
+/// Cancel/queue advancement.
+fn reduce_ask_questions(state: &mut AppState, message: AskQuestionsMessage) {
+    match state.overlay.ask_questions.apply(message) {
+        AskQuestionsAction::Updated => {}
+        AskQuestionsAction::Submit(pending, answers) => {
+            let _ = pending.respond(answers);
+        }
+        AskQuestionsAction::Cancel(pending) => {
+            let _ = pending.cancel();
+        }
+    }
+}
+
+fn should_cancel_ask_questions(event: &crate::bus::events::AgentEvent) -> bool {
+    matches!(
+        event,
+        crate::bus::events::AgentEvent::SessionFinished { .. }
+            | crate::bus::events::AgentEvent::Failed { .. }
+    )
+}
+
 /// Agent debug window reductions (UI-048).
 fn reduce_agent_debug(state: &mut AppState, message: AgentDebugMessage) -> Vec<Task<Message>> {
     match message {
@@ -2737,13 +2770,22 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
             }
             state.app.orchestrator.process_file_events();
         }
-        InboundMessage::Agent(_) => {
+        InboundMessage::Agent(event) => {
             state.app.orchestrator.drain_agent_event_bus();
+            if should_cancel_ask_questions(event.as_ref()) {
+                state.overlay.ask_questions.cancel_if_open();
+            }
         }
-        InboundMessage::AgentBatch(_events) => {
+        InboundMessage::AgentBatch(events) => {
             // Same semantics as the single-event arm: the whole burst lands
             // in one drain call.
             state.app.orchestrator.drain_agent_event_bus();
+            if events
+                .iter()
+                .any(|e| should_cancel_ask_questions(e.as_ref()))
+            {
+                state.overlay.ask_questions.cancel_if_open();
+            }
         }
         InboundMessage::Background(event) => {
             apply_background_event(state, event.as_ref());
@@ -2755,6 +2797,9 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
         }
         InboundMessage::EventsDropped { source, count } => {
             handle_bus_lag(state, source, count);
+        }
+        InboundMessage::QuestionsRequested(pending) => {
+            state.overlay.ask_questions.open(pending);
         }
     }
 }

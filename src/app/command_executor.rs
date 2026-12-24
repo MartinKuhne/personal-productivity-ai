@@ -454,6 +454,9 @@ impl AppOrchestrator {
                         crate::agent::tools::registry::InternalToolGroup::Trello => {
                             new_config.tool_groups.trello = enabled
                         }
+                        crate::agent::tools::registry::InternalToolGroup::Interaction => {
+                            new_config.tool_groups.interaction = enabled
+                        }
                     },
                     crate::agent::tools::registry::ToolGroupId::Mcp(name) => {
                         if let Some(entry) = new_config.mcp_servers.get_mut(name) {

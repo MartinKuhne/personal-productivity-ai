@@ -140,6 +140,7 @@ pub mod about;
 pub mod agent;
 pub mod agent_debug;
 pub mod app;
+pub mod ask_questions_dialog;
 pub mod attributions;
 pub mod batch_dialog;
 /// The file-tree and document-tab context menus rendered by the `hoarfrost`

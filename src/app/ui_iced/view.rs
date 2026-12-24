@@ -463,6 +463,10 @@ fn overlay_element(layer: OverlayLayer, state: &AppState) -> iced::Element<'_, M
             Message::About(crate::ui_iced::message::AboutMessage::CloseRequested),
         ),
         OverlayLayer::Batch => batch_layer(&state.models.batch, state.viewport),
+        OverlayLayer::AskQuestions => crate::ui_iced::ask_questions_dialog::ask_questions_modal(
+            &state.models.ask_questions,
+            state.viewport,
+        ),
     }
 }
 

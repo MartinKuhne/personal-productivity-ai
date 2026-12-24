@@ -76,6 +76,9 @@ use crate::ui::{Dialogs, FileSelection, PanelLayout, PersistedUiState, Tabs, Tex
 use crate::ui_iced::about::{AboutViewModel, AboutWindowState};
 use crate::ui_iced::agent::panel_state::{AgentPanelViewModel, AgentTranscriptCache};
 use crate::ui_iced::agent_debug::{AgentDebugViewModel, AgentDebugWindowState};
+use crate::ui_iced::ask_questions_dialog::{
+    AskQuestionsDialogState, AskQuestionsViewModel, IcedQuestionGate,
+};
 use crate::ui_iced::attributions::AttributionsViewModel;
 use crate::ui_iced::batch_dialog::{BatchDialogState, BatchDialogViewModel, BatchRunStatus};
 use crate::ui_iced::context_menu::{self, ContextRow, ContextTarget};
@@ -790,6 +793,8 @@ pub struct OverlayState {
     pub about: AboutWindowState,
     /// The batch prompt dialog and its composed selection.
     pub batch: BatchDialogState,
+    /// The interactive `ask_questions` modal dialog and FIFO queue.
+    pub ask_questions: AskQuestionsDialogState,
     /// The workspace content-search state (the left panel's search box).
     pub search: SearchViewModel,
     /// Last reported pointer position, the anchor source for context menus.
@@ -973,6 +978,7 @@ impl Default for OverlayState {
             options: OptionsDialogState::new(),
             about: AboutWindowState::new(),
             batch: BatchDialogState::new(),
+            ask_questions: AskQuestionsDialogState::new(),
             debug_movable: None,
             logs_movable: None,
             logs_visible: false,
@@ -1237,6 +1243,12 @@ impl OverlayState {
             SurfaceKind::Modal,
             self.batch.is_open(),
         );
+        sync_surface(
+            &mut self.surfaces,
+            SURFACE_ID_ASK_QUESTIONS,
+            SurfaceKind::Modal,
+            self.ask_questions.is_open(),
+        );
 
         // ── Utility-overlay band (`ZBand::UtilityOverlay`, rank 1) ──────
         // Both cards are registered with their **live host rectangle**, not
@@ -1401,6 +1413,7 @@ impl OverlayState {
             options,
             about,
             batch,
+            ask_questions,
             debug,
             find_open,
             surfaces,
@@ -1422,6 +1435,7 @@ impl OverlayState {
             options,
             about,
             batch,
+            ask_questions,
             debug,
             find_open,
             closed: None,
@@ -1465,6 +1479,7 @@ struct ClosableSurfaces<'a> {
     options: &'a mut OptionsDialogState,
     about: &'a mut AboutWindowState,
     batch: &'a mut BatchDialogState,
+    ask_questions: &'a mut AskQuestionsDialogState,
     debug: &'a mut AgentDebugWindowState,
     find_open: &'a mut bool,
     /// The [`CLOSED_LAYER_*`](CLOSED_LAYER_BATCH) name of the surface that
@@ -1538,6 +1553,10 @@ impl ClosableSurfaces<'_> {
             }
             SURFACE_ID_ABOUT => (CLOSED_LAYER_ABOUT, self.about.close()),
             SURFACE_ID_BATCH => (CLOSED_LAYER_BATCH, self.batch.close()),
+            SURFACE_ID_ASK_QUESTIONS => (
+                CLOSED_LAYER_ASK_QUESTIONS,
+                self.ask_questions.cancel_if_open(),
+            ),
             SURFACE_ID_AGENT_DEBUG => (CLOSED_LAYER_AGENT_DEBUG, self.debug.close()),
             SURFACE_ID_FIND_DIALOG => (CLOSED_LAYER_FIND_DIALOG, std::mem::take(self.find_open)),
             // The Background Operations Log is registered for z-order and
@@ -1644,9 +1663,15 @@ pub enum OverlayLayer {
     Options,
     /// The About window, third-party credits list included.
     About,
-    /// The batch prompt-processing dialog (topmost).
+    /// The batch prompt-processing dialog.
     Batch,
+    /// The interactive `ask_questions` modal dialog (topmost).
+    AskQuestions,
 }
+
+/// Layer name [`OverlayState::close_topmost`] reports for the interactive
+/// `ask_questions` modal ([UI-056]).
+pub const CLOSED_LAYER_ASK_QUESTIONS: &str = "ask_questions";
 
 /// Layer name [`OverlayState::close_topmost`] reports for the batch
 /// prompt-processing dialog ([UI-056]).
@@ -1729,6 +1754,9 @@ pub const SURFACE_ID_ABOUT: &str = "overlay.about";
 /// Registry id for the batch prompt-processing dialog (`Modal`).
 pub const SURFACE_ID_BATCH: &str = "overlay.batch";
 
+/// Registry id for the interactive `ask_questions` modal (`Modal`).
+pub const SURFACE_ID_ASK_QUESTIONS: &str = "overlay.ask_questions";
+
 /// Registry id for the agent debug window (`MovableCard`).
 pub const SURFACE_ID_AGENT_DEBUG: &str = "overlay.agent_debug";
 
@@ -1785,6 +1813,9 @@ pub fn mounted_layers(overlay: &OverlayState, models: &ViewModels) -> Vec<Overla
     if overlay.batch.is_open() {
         layers.push(OverlayLayer::Batch);
     }
+    if overlay.ask_questions.is_open() {
+        layers.push(OverlayLayer::AskQuestions);
+    }
     layers
 }
 
@@ -1814,6 +1845,8 @@ pub struct ViewModels {
     pub options: OptionsDialogViewModel,
     /// Batch prompt dialog card.
     pub batch: BatchDialogViewModel,
+    /// Interactive `ask_questions` modal card.
+    pub ask_questions: AskQuestionsViewModel,
     /// About card.
     pub about: AboutViewModel,
     /// Third-party attributions card.
@@ -1946,6 +1979,12 @@ impl ViewModels {
             OptionsDialogViewModel::empty()
         };
 
+        let ask_questions = if overlay.ask_questions.is_open() {
+            AskQuestionsViewModel::from_state(&overlay.ask_questions)
+        } else {
+            AskQuestionsViewModel::empty()
+        };
+
         Self {
             top: TopBarViewModel::from_app(app),
             left,
@@ -1956,6 +1995,7 @@ impl ViewModels {
             tools,
             options,
             batch,
+            ask_questions,
             about: AboutViewModel::from_build(),
             attributions: AttributionsViewModel::from_catalog(),
             find: FindDialogViewModel::from_app(app, overlay.modifiers.shift()),
@@ -2118,6 +2158,9 @@ pub fn build_state(
             ))
         });
 
+    let (questions_tx, questions_rx) = futures::channel::mpsc::unbounded();
+    let question_gate = IcedQuestionGate::new(questions_tx, None);
+
     let agent_builder = AgentSession::builder()
         .with_observer_factory(observer_factory)
         .with_file_observer(std::sync::Arc::new(
@@ -2129,6 +2172,9 @@ pub fn build_state(
         .with_extension(Arc::new(crate::agent::tools::browser::BrowserExt(
             browser_session.clone(),
         )))
+        .with_extension(Arc::new(
+            fastmd_agent::tools::question::UserQuestionGateExt(Arc::new(question_gate)),
+        ))
         .with_extension(Arc::new(pdf_backing_tracker.clone()))
         .with_tool_call_policy(Arc::new(pdf_backing_tracker.clone()))
         .with_tool_context(tool_context.clone());
@@ -2205,7 +2251,8 @@ pub fn build_state(
         &dir_event_bus,
         &agent_event_bus,
         background_task.rx_futures,
-    );
+    )
+    .with_questions(questions_rx);
 
     // Startup `ConfigArrived` publish, performed **synchronously**: the
     // subscribers it must reach — the background worker thread

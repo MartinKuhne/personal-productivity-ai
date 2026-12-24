@@ -60,7 +60,8 @@ use crate::ui_iced::token_lint_gate::{
 /// `ui_iced/find_dialog.rs` (modeless Ctrl+F overlay, all visual scalars
 /// token-bound).
 /// 163 after adding `ui/options.rs` and `ui_iced/options_dialog.rs`.
-const PIN_APP_FILES_SCANNED: usize = 163;
+/// 165 after adding `ui/ask_questions.rs` and `ui_iced/ask_questions_dialog.rs`.
+const PIN_APP_FILES_SCANNED: usize = 165;
 /// Files treated as the app's colour-definition layer.
 const PIN_APP_RULE_A_FILES: usize = 1;
 /// Files under the app's visual scope, i.e. everything in `ui_iced/`.
@@ -80,7 +81,9 @@ const PIN_APP_RULE_A_FILES: usize = 1;
 /// visual scalars token-bound and zero violations.
 /// 49 after `ui_iced/options_dialog.rs` landed in the visual scope with no
 /// violations.
-const PIN_APP_RULE_B_FILES: usize = 49;
+/// 50 after `ui_iced/ask_questions_dialog.rs` landed in the visual scope with
+/// no violations.
+const PIN_APP_RULE_B_FILES: usize = 50;
 /// Colour constructors found inside `ui/theme.rs`.
 ///
 /// The anti-vacuity half of Rule A: without this, "zero colour literals
@@ -189,7 +192,9 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// visual-name marker).
 /// 102 after `ui_iced/options_dialog.rs` added `OPTIONS_RAIL_WIDTH`
 /// (`LEFT_PANE_MIN_W + space::LG`), a pure token sum.
-const PIN_APP_TOKEN_BOUND: usize = 102;
+/// 103 after `ui_iced/ask_questions_dialog.rs` added
+/// `ASK_QUESTIONS_ITEM_PADDING` (`space::MD`).
+const PIN_APP_TOKEN_BOUND: usize = 103;
 /// App visual scalars covered by the app's own geometry registry.
 const PIN_APP_SURFACE_BOUND: usize = 3;
 /// Exceptions the app currently takes.
