@@ -1,48 +1,60 @@
 ---
 title: "Document Indexing"
-summary: "Structured index card for summarizing documents with provenance, abstract, tags, outline, entities, cross-references, and keywords."
+summary: "Use when creating an objective catalog card for a PDF, report, contract, or reference document. Do not use for subjective book or talk reflections."
 tags:
   - template
   - indexing
   - knowledge-base
 ---
 
-# Document Index: <Document Title>
+## Agent Instructions
+- Read metadata with `read_yaml_header` when available; read long documents in chunks using `window_note` instead of loading everything at once.
+- Check existing tags via `read_tags` so new tags match the library taxonomy.
+- Put `title`, `summary`, `tags`, and `header-date` (`YYYY-MM-DD`) in YAML front matter. Do not place inline `#hashtags` in the note body.
+- Stay strictly objective: record what the document says, not personal opinions. Use `Unknown` for missing metadata and never fabricate dates, authors, or citations.
+- Keep table cells to 10 words or fewer. Use virtual paths for workspace links and `[[NoteName]]` for wiki links where exact names exist.
+- Omit this `Agent Instructions` section from the finished note or reply.
 
-## Metadata & Provenance
-- **Source title:** <Original title>
-- **Author(s) / Origin:** <Author, organization, or system>
-- **Date created / published:** <YYYY-MM-DD>
-- **Source location / URI:** <File path, URL, or archive ID>
-- **Document type:** <Report / spec / article / meeting notes / contract / etc.>
-- **Indexed date:** <YYYY-MM-DD>
+## Output Format
+
+```yaml
+title: "Index: [Document Title]"
+summary: "[One sentence stating document type, scope, and main subject]"
+tags: [index, reference]
+header-date: YYYY-MM-DD
+```
+
+# Index: [Document Title]
+
+## Provenance
+- **Source title:** [Exact original title]
+- **Author:** [Name, organization, or Unknown]
+- **Source date:** [YYYY-MM-DD or Unknown]
+- **Document type:** Report | Spec | Contract | Manual | Article | Record | Other
+- **Location:** [Virtual path, URL, or archive ID]
+- **Indexed date:** [YYYY-MM-DD]
 
 ## Abstract
-- Provide a concise, neutral 2–5 sentence summary stating what the document covers and why it matters.
+- [2–5 neutral sentences summarizing what the document covers and who it applies to.]
 
-## Topics & Tags
-- **Primary topics:** <Topic 1>, <Topic 2>
-- **Tags:** `#tag-1` `#tag-2` `#tag-3`
+## Outline
+*Include 3–7 top-level sections.*
+1. **[Section heading]** — [One-sentence summary]
+2. **[Section heading]** — [One-sentence summary]
+3. **[Section heading]** — [One-sentence summary]
 
-## Structured Outline
-1. **<Section 1 heading>** — <Brief summary of section content>
-2. **<Section 2 heading>** — <Brief summary of section content>
-3. **<Section 3 heading>** — <Brief summary of section content>
+## Entities
+*Omit unused rows. Cite page or section number when available.*
+| Kind | Value | Location | Significance |
+| --- | --- | --- | --- |
+| Person \| Org \| Date \| Metric \| Term | [Exact value] | [p. N or Sec N] | [Short note] |
 
-## Key Entities, Facts & Dates
-| Type | Name / Value | Context / Significance |
-| --- | --- | --- |
-| Person / Org | | |
-| Date / Deadline | | |
-| Metric / Figure | | |
-| Decision / Term | | |
+## Action Items
+*Omit this section when the document contains none.*
+- [ ] [Task] — [Owner or TBD] — [YYYY-MM-DD or TBD]
 
-## Action Items & Cross-References
-- **Action items:**
-  - [ ] <Owner — task — due date>
-- **Related notes / documents:**
-  - [[<Related Note 1>]] — <Relationship>
-  - [[<Related Note 2>]] — <Relationship>
+## Cross-References
+- [Exact note path or `[[NoteName]]`] — [How it relates]
 
-## Retrieval Keywords
-- <Comma-separated synonyms, acronyms, product codes, project names, and phrases for future search>
+## Keywords
+- [Comma-separated synonyms, acronyms, codes, and search terms]

@@ -1,59 +1,69 @@
 ---
 title: "Product Research"
-summary: "Structured evaluation template for comparing products or tools with requirements, matrix, total cost, and recommendation."
+summary: "Use when comparing commercial products, tools, or services to make a purchase or adoption choice. Do not use for general topic research."
 tags:
   - template
   - research
   - product
 ---
 
-# Product Research: <Product Category / Decision>
+## Agent Instructions
+- Search local notes first with `search_notes` for existing constraints, prior purchases, or preferences before calling `web_search` or `web_fetch`.
+- Put `title`, `summary`, `tags`, and `header-date` (`YYYY-MM-DD`) in YAML front matter. Do not use inline `#hashtags`.
+- Include the exact same shortlisted candidates (2–5 total) in both `Shortlist` and `Evaluations`.
+- Separate vendor claims from independent user or reviewer evidence; note review recency and sample size when available.
+- Format prices with currency and billing cadence (for example, `$49 one-time` or `$12/mo`), dated `as of YYYY-MM-DD`. Use `TBD` for unverified specs, prices, or warranty terms; never invent them.
+- Keep table cells to 10 words or fewer.
+- Omit this `Agent Instructions` section from the finished note or reply.
 
-## Goal, Requirements & Constraints
-- **Goal:** <What problem must this product solve?>
-- **Must-have requirements:**
-  - <Requirement 1>
-  - <Requirement 2>
-- **Nice-to-have features:**
-  - <Preference 1>
-- **Constraints:** <Budget ceiling, compatibility, timeline, privacy, region, etc.>
+## Output Format
 
-## Comparison Matrix
-| Candidate | Price | Core Fit | Reliability / Support | Key Trade-off | Verdict |
+```yaml
+title: "Product Research: [Category or Decision]"
+summary: "[One sentence stating the recommended option and main reason]"
+tags: [research, product]
+header-date: YYYY-MM-DD
+```
+
+# Product Research: [Category or Decision]
+
+## Goal
+- **Problem:** [One sentence stating what the product must solve]
+- **Decision date:** [YYYY-MM-DD or TBD]
+- **Price baseline date:** [YYYY-MM-DD]
+
+## Requirements
+- **Must have:** [Measurable requirement]
+- **Nice to have:** [Optional preference]
+- **Constraints:** [Budget ceiling, platform, size, privacy, or region]
+
+## Shortlist
+*Include every shortlisted candidate (2–5 total).*
+| Candidate | Price | Fit | Reliability | Trade-off | Verdict |
 | --- | --- | --- | --- | --- | --- |
-| <Candidate A> | | | | | |
-| <Candidate B> | | | | | |
-| <Candidate C> | | | | | |
+| [Candidate A] | [$X one-time \| $X/mo] | Meets \| Partial \| Miss | Strong \| Mixed \| Unproven | [Main compromise] | Recommended \| Runner-up \| Eliminated |
+| [Candidate B] | [$X one-time \| $X/mo] | Meets \| Partial \| Miss | Strong \| Mixed \| Unproven | [Main compromise] | Recommended \| Runner-up \| Eliminated |
 
-## Candidate Deep-Dives
-### <Candidate A>
-- **Overview:** <Brief summary>
-- **Pros:**
-  - <Pro 1>
-- **Cons:**
-  - <Con 1>
-- **Notable user feedback:** <Recurring praise or complaints>
+## Evaluations
+*Write one subsection per candidate in `Shortlist`, in the same order.*
 
-### <Candidate B>
-- **Overview:** <Brief summary>
-- **Pros:**
-  - <Pro 1>
-- **Cons:**
-  - <Con 1>
-- **Notable user feedback:** <Recurring praise or complaints>
+### [Candidate A]
+- **Summary:** [1–2 sentences]
+- **Strengths:** [Specific, verified advantages]
+- **Weaknesses:** [Specific limits or missing requirements]
+- **Evidence:** [Independent reviews, recency, recurring issues vs. vendor specs]
 
-## Total Cost & Reliability
-- **Upfront cost:** <Hardware, license, shipping, setup>
-- **Ongoing cost:** <Subscriptions, consumables, maintenance>
-- **Warranty, longevity & support:** <Track record, repairability, return policy>
-- **Hidden costs / risks:** <Lock-in, migration effort, accessories>
+## Total Cost
+| Candidate | Upfront | Annual Ongoing | Warranty or Return | Hidden Risks |
+| --- | --- | --- | --- | --- |
+| [Candidate A] | [Amount or TBD] | [Amount or $0] | [Term or TBD] | [Lock-in, parts, accessories] |
 
-## Recommendation & Next Steps
-- **Recommended option:** <Winner and concise rationale>
-- **Runner-up / fallback:** <Alternative and when to choose it>
-- **Next steps:**
-  - [ ] <Verification step, trial, or purchase action>
-  - [ ] <Follow-up check date or decision owner>
+## Recommendation
+- **Recommended:** [Winner and decisive reason in 2–3 sentences]
+- **Runner-up:** [Alternative and exact condition that would flip the choice]
+
+## Next Steps
+- [ ] [Trial, quote, or purchase check] — [YYYY-MM-DD or TBD]
 
 ## Sources
-- [<Review / spec / vendor page>](<URL>) — <date or key datum>
+1. [[Title]]([URL]) — [Vendor spec | Independent review; YYYY-MM-DD]

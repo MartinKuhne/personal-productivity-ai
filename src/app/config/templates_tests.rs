@@ -5,19 +5,137 @@ use crate::markdown::parse_front_matter;
 use tempfile::tempdir;
 
 #[test]
-fn test_default_templates_contains_all_four_expected_files() {
+fn test_default_templates_contains_all_expected_files() {
     let templates = default_templates();
-    assert_eq!(templates.len(), 4);
+    assert_eq!(templates.len(), 19);
 
     let names: Vec<&str> = templates.iter().map(|(name, _)| *name).collect();
     assert_eq!(
         names,
         vec![
-            "KnowledgeResearch.md",
-            "ProductResearch.md",
-            "TripPlanning.md",
+            "AppointmentPrep.md",
+            "AssetRecord.md",
+            "Budgeting.md",
+            "DecisionLog.md",
             "DocumentIndexing.md",
+            "HowToRunbook.md",
+            "KnowledgeResearch.md",
+            "MealPlanning.md",
+            "MeetingNotes.md",
+            "PersonalHealthHistory.md",
+            "PersonNote.md",
+            "ProductResearch.md",
+            "ProjectPlan.md",
+            "ReadingNotes.md",
+            "Recipe.md",
+            "RetirementPlanning.md",
+            "TripPlanning.md",
+            "TroubleshootingLog.md",
+            "WeeklyReview.md",
         ]
+    );
+}
+
+#[test]
+fn test_all_default_templates_meet_skill_and_format_quality_invariants() {
+    for (filename, content) in default_templates() {
+        let fm = parse_front_matter(content)
+            .unwrap_or_else(|| panic!("{filename} must have valid YAML front matter"));
+        let mapping = fm
+            .yaml
+            .as_mapping()
+            .unwrap_or_else(|| panic!("{filename} front matter must be a YAML mapping"));
+        let summary = mapping
+            .get(serde_norway::Value::String("summary".to_string()))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        assert!(
+            summary.starts_with("Use when "),
+            "{filename} summary must start with 'Use when ': {summary}"
+        );
+        assert!(
+            summary.chars().count() <= 180,
+            "{filename} summary must be <= 180 chars (got {}): {summary}",
+            summary.chars().count()
+        );
+
+        let body = &fm.body;
+        let instructions_pos = body
+            .find("## Agent Instructions")
+            .unwrap_or_else(|| panic!("{filename} must contain '## Agent Instructions'"));
+        let output_pos = body
+            .find("## Output Format")
+            .unwrap_or_else(|| panic!("{filename} must contain '## Output Format'"));
+        assert!(
+            instructions_pos < output_pos,
+            "{filename} must place '## Agent Instructions' before '## Output Format'"
+        );
+
+        let instructions_section = &body[instructions_pos..output_pos];
+        assert!(
+            instructions_section.contains("Omit this `Agent Instructions` section"),
+            "{filename} must instruct omitting Agent Instructions from finished output"
+        );
+
+        assert!(
+            !has_angle_bracket_placeholder(content),
+            "{filename} must not contain angle-bracket placeholders like <Topic>"
+        );
+    }
+}
+
+fn has_angle_bracket_placeholder(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'<'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_alphabetic()
+            && let Some(end_offset) = text[i + 1..].find('>')
+        {
+            let inner = &text[i + 1..i + 1 + end_offset];
+            if !inner.contains('\n') && !inner.contains('<') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn test_templates_source_dir_has_no_unregistered_markdown_files() {
+    let source_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("app")
+        .join("config")
+        .join("templates");
+    let mut on_disk: Vec<String> = std::fs::read_dir(&source_dir)
+        .expect("read templates source dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
+        .filter_map(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(ToOwned::to_owned)
+        })
+        .collect();
+    on_disk.sort();
+
+    let mut registered: Vec<String> = default_templates()
+        .iter()
+        .map(|(name, _)| (*name).to_string())
+        .collect();
+    registered.sort();
+
+    assert_eq!(
+        on_disk, registered,
+        "every .md file in src/app/config/templates must be registered in default_templates()"
     );
 }
 

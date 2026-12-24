@@ -1076,6 +1076,9 @@ fn test_build_templates_system_prompt_formats_fallbacks_and_tool_instruction() {
         .expect("non-empty template list must produce a prompt block");
     assert!(block.contains("Vault/Templates"));
     assert!(block.contains("get_template"));
+    assert!(block.contains("Agent Instructions"));
+    assert!(block.contains("Output Format"));
+    assert!(block.contains("omit the `Agent Instructions` section"));
     assert!(block.contains("`KnowledgeResearch`: Deep-dive topic synthesis."));
     assert!(block.contains("`TitleOnly`: Only Title"));
     assert!(block.contains("`Bare`: (no summary)"));
@@ -1104,21 +1107,33 @@ fn test_build_system_prompts_injects_seeded_system_templates() {
     let templates_block = &prompts[2];
     assert!(templates_block.contains("System/Templates"));
     assert!(templates_block.contains("get_template"));
-    for stem in [
-        "DocumentIndexing",
-        "KnowledgeResearch",
-        "ProductResearch",
-        "TripPlanning",
-    ] {
+    assert!(templates_block.contains("Agent Instructions"));
+    assert!(templates_block.contains("Output Format"));
+    assert!(templates_block.contains("omit the `Agent Instructions` section"));
+    let defaults = crate::config::templates::default_templates();
+    assert_eq!(defaults.len(), 19);
+    for (filename, raw_template) in defaults {
+        let stem = std::path::Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("template stem");
         assert!(
-            templates_block.contains(stem),
-            "templates block must mention {stem}: {templates_block}"
+            templates_block.contains(&format!("`{stem}`:")),
+            "templates block must mention `{stem}`: {templates_block}"
+        );
+        let fm = crate::markdown::parse_front_matter(raw_template)
+            .unwrap_or_else(|| panic!("{filename} must have valid YAML front matter"));
+        let summary = fm
+            .yaml
+            .as_mapping()
+            .and_then(|m| m.get(serde_norway::Value::String("summary".to_string())))
+            .and_then(|v| v.as_str())
+            .expect("template summary");
+        assert!(
+            templates_block.contains(summary),
+            "templates block must contain summary for {filename}: {summary}"
         );
     }
-    assert!(templates_block.contains("Structured synthesis for deep-dive topic research"));
-    assert!(templates_block.contains("Structured evaluation template for comparing products"));
-    assert!(templates_block.contains("End-to-end travel plan covering goals"));
-    assert!(templates_block.contains("Structured index card for summarizing documents"));
 }
 
 #[test]

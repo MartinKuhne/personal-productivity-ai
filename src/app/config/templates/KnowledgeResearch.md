@@ -1,53 +1,59 @@
 ---
 title: "Knowledge Research"
-summary: "Structured synthesis for deep-dive topic research, key concepts, evidence comparisons, caveats, and open questions."
+summary: "Use when researching a concept, domain, or question to produce a cited synthesis. Do not use for commercial product comparisons or formal decisions."
 tags:
   - template
   - research
   - knowledge
 ---
 
-# Knowledge Research: <Topic>
+## Agent Instructions
+- Consult local notes first with `search_notes` or `vector_search` before calling `web_search` or `web_fetch`.
+- Put `title`, `summary`, `tags`, and `header-date` (`YYYY-MM-DD`) in YAML front matter. Do not use inline `#hashtags`.
+- Cite claims inline using `[1]`, `[2]` mapped to the `Sources` section. Label unverified points `Unverified` or `TBD`. Never invent URLs or citations.
+- Do not repeat the same bullet list in both `Summary` and `Findings`; keep `Summary` to the thesis and verdict only.
+- Include the `Comparison` table only when weighing competing theories, methods, or perspectives. Keep table cells to 10 words or fewer.
+- Omit this `Agent Instructions` section from the finished note or reply.
 
-## Executive Summary / Thesis
-- State the core conclusion or thesis in 2–4 concise sentences.
-- Highlight the most important takeaway for quick recall.
+## Output Format
 
-## Scope & Guiding Questions
-- **In scope:** <Define boundaries, timeframe, or domain>
-- **Out of scope:** <Note excluded topics>
-- **Guiding questions:**
-  1. <Question 1>
-  2. <Question 2>
-  3. <Question 3>
+```yaml
+title: "Research: [Topic]"
+summary: "[One sentence stating the question answered and main conclusion]"
+tags: [research, knowledge]
+header-date: YYYY-MM-DD
+```
 
-## Key Concepts & Findings
-### <Concept or Theme 1>
-- Core definition or mechanism.
-- Key findings and supporting context.
+# Research: [Topic]
 
-### <Concept or Theme 2>
-- Core definition or mechanism.
-- Key findings and supporting context.
+## Summary
+- **As of:** [YYYY-MM-DD]
+- **Confidence:** High | Medium | Low
+- [2–4 sentences stating the thesis and direct answer.]
 
-## Evidence & Comparisons
-| Dimension | <Option / Perspective A> | <Option / Perspective B> | Notes |
+## Scope
+- **Question:** [Primary question]
+- **Included:** [Boundaries, domain, timeframe]
+- **Excluded:** [Out-of-scope areas]
+
+## Findings
+*Use 2–5 concept subsections.*
+
+### [Concept or Theme]
+- [Core definition or mechanism with inline citations]
+- [Supporting evidence, data, or examples]
+
+## Comparison
+*Include only when comparing competing approaches or claims.*
+| Dimension | [Perspective A] | [Perspective B] | Evidence |
 | --- | --- | --- | --- |
-| Strength of evidence | | | |
-| Key advantages | | | |
-| Limitations | | | |
+| [Criterion] | [Short fact] | [Short fact] | Strong \| Mixed \| Weak |
 
-## Caveats & Counterarguments
-- Note conflicting findings, edge cases, methodological limits, or assumptions that could invalidate the thesis.
-
-## Takeaways
-- <Actionable insight or synthesis point 1>
-- <Actionable insight or synthesis point 2>
-- <Actionable insight or synthesis point 3>
+## Caveats
+- [Conflicting evidence, edge cases, methodological limits, or assumptions that could break the thesis]
 
 ## Open Questions
-- [ ] <Unresolved question or follow-up investigation 1>
-- [ ] <Unresolved question or follow-up investigation 2>
+- [ ] [Unresolved question or follow-up check]
 
 ## Sources
-- [<Source title>](<URL or citation>) — <brief note on relevance/credibility>
+1. [[Title]]([URL or local path]) — [Author/date; primary or secondary; reliability note]

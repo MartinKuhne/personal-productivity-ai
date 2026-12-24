@@ -1,70 +1,82 @@
 ---
 title: "Trip Planning"
-summary: "End-to-end travel plan covering goals, bookings, day-by-day itinerary, dining and backups, budget, packing, and emergencies."
+summary: "Use when planning travel dates, bookings, day-by-day itineraries, trip budgets, packing, and emergency contacts."
 tags:
   - template
   - travel
   - planning
 ---
 
-# Trip Plan: <Destination>
+## Agent Instructions
+- Check `search_notes`, `get_calendar`, and `search_email` first for dates, flight/hotel confirmations, and traveler preferences.
+- Call `get_weather` when trip dates are close enough for a forecast; otherwise note seasonal averages only if verified via `web_search`.
+- Write one `### Day N` subsection per travel day, dated `YYYY-MM-DD`. Put all budget numbers inside `Budget` only—do not duplicate them in `Overview`.
+- Never fabricate confirmation numbers, addresses, phone numbers, visa rules, or embassy details. Use `TBD` for any unconfirmed item.
+- Tailor `Packing` to the destination, season, and planned activities; omit generic filler items.
+- Put `title`, `summary`, `tags`, and `header-date` (`YYYY-MM-DD`) in YAML front matter. Do not use inline `#hashtags`.
+- Keep table cells to 10 words or fewer. Omit this `Agent Instructions` section from the finished note or reply.
 
-## Overview, Goals & Budget
-- **Destination(s):** <City / Region / Country>
-- **Dates:** <Start Date> – <End Date> (<N> nights)
-- **Travelers:** <Names / headcount>
-- **Trip goals & pace:** <Relaxed / balanced / packed; key experiences>
-- **Target budget:** <Total amount & currency>
+## Output Format
 
-## Bookings & Logistics
-| Category | Provider / Location | Confirmation # | Dates / Times | Status |
+```yaml
+title: "Trip: [Destination] — [YYYY-MM-DD]"
+summary: "[One sentence stating destination, dates, travelers, and trip purpose]"
+tags: [travel, planning]
+header-date: YYYY-MM-DD
+```
+
+# Trip: [Destination]
+
+## Overview
+- **Destinations:** [City, region, country]
+- **Dates:** [YYYY-MM-DD to YYYY-MM-DD] ([N] nights)
+- **Travelers:** [Names or count]
+- **Pace:** Relaxed | Balanced | Packed
+- **Goals:** [Top 2–3 experiences]
+- **Documents:** [Passport, visa, insurance, driver's license status]
+- **Connectivity:** [Transit pass, eSIM/roaming, local apps]
+
+## Bookings
+| Category | Provider | Confirmation | Dates | Status |
 | --- | --- | --- | --- | --- |
-| Flights / Transit | | | | |
-| Lodging | | | | |
-| Ground transport / Rental | | | | |
-| Key tickets / Tours | | | | |
+| Flights | [Carrier or TBD] | [# or TBD] | [YYYY-MM-DD] | Booked \| Reserved \| To book \| N/A |
+| Lodging | [Property or TBD] | [# or TBD] | [YYYY-MM-DD] | Booked \| Reserved \| To book \| N/A |
+| Ground | [Rental/rail or TBD] | [# or TBD] | [YYYY-MM-DD] | Booked \| Reserved \| To book \| N/A |
+| Tickets | [Tour/event or TBD] | [# or TBD] | [YYYY-MM-DD] | Booked \| Reserved \| To book \| N/A |
 
-- **Entry & documentation:** <Passport validity, visas, travel insurance, driver's license>
-- **Local transit & connectivity:** <Transit pass, eSIM/roaming, rideshare apps>
+## Itinerary
+*Create one subsection per trip day, dated `YYYY-MM-DD`.*
 
-## Day-by-Day Itinerary
-### Day 1 — <Date> (<Area / Theme>)
-- **Morning:** <Activity / travel>
-- **Afternoon:** <Activity>
-- **Evening:** <Activity / dinner>
-- **Notes / Transit:** <Buffers, booking windows, travel time>
+### Day 1 — [YYYY-MM-DD] — [Area]
+- **Morning:** [Activity or transit]
+- **Afternoon:** [Activity]
+- **Evening:** [Activity or dinner]
+- **Logistics:** [Reservation window, buffer, or transit duration]
 
-### Day 2 — <Date> (<Area / Theme>)
-- **Morning:** <Activity>
-- **Afternoon:** <Activity>
-- **Evening:** <Activity>
-- **Notes / Transit:** <Buffers, booking windows, travel time>
+## Dining
+- **[Restaurant]** — [Neighborhood] — [Reservation: Required | Recommended | Walk-in]
 
-## Dining, Activities & Backups
-- **Must-try dining:** <Restaurant — neighborhood — reservation needed?>
-- **Optional activities:** <Ideas to swap in if ahead of schedule>
-- **Weather / closure backups:** <Indoor alternatives or alternate days>
+## Backups
+- **[Weather or closure trigger]:** [Indoor or alternate option]
 
-## Budget Breakdown
-| Category | Planned | Actual | Notes |
+## Budget
+*Target total: [Amount and currency]. Use `—` in `Actual` until spent.*
+| Category | Planned | Actual | Note |
 | --- | --- | --- | --- |
-| Transport | | | |
-| Lodging | | | |
-| Food & drink | | | |
-| Activities | | | |
-| Local transit & misc | | | |
-| **Total** | | | |
+| Transport | [Amount] | [Amount or —] | [Short note] |
+| Lodging | [Amount] | [Amount or —] | [Short note] |
+| Food | [Amount] | [Amount or —] | [Short note] |
+| Activities | [Amount] | [Amount or —] | [Short note] |
+| Misc | [Amount] | [Amount or —] | [Short note] |
+| **Total** | [Sum] | [Sum or —] | — |
 
-## Packing & Pre-Trip Checklist
-- [ ] Passports, IDs, printed/offline confirmations
-- [ ] Medications and small first-aid kit
-- [ ] Chargers, power adapters, battery pack
-- [ ] Weather-appropriate clothing and footwear
-- [ ] Notify bank / set card travel alerts and pause mail/deliveries
+## Packing
+*Tailor items to destination, season, and activities.*
+- [ ] [Specific item or pre-trip task]
 
-## Emergency Info
-- **Local emergency number:** <Number>
-- **Nearest embassy / consulate:** <Address & phone>
-- **Travel insurance policy & hotline:** <Policy # & phone>
-- **Lodging address & phone:** <Full address & phone>
-- **Emergency contact at home:** <Name & phone>
+## Emergency Contacts
+- **Local emergency:** [Verified number or TBD]
+- **Embassy:** [Address and phone or TBD]
+- **Insurance hotline:** [Policy # and phone or TBD]
+- **Lodging:** [Address and phone or TBD]
+- **Home contact:** [Name and phone or TBD]

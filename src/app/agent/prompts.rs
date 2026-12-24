@@ -139,7 +139,7 @@ pub fn build_templates_system_prompt(
 
     let mut prompt = format!(
         "Available note templates (in `{sys_name}/{TEMPLATES_DIR_NAME}`):\n\
-         When a user request matches one of these templates, call the `{GET_TEMPLATE_TOOL_NAME}` tool with the template name to load the full template."
+         When a user request matches a template below, call `{GET_TEMPLATE_TOOL_NAME}` with its name. Follow the returned template's `Agent Instructions` and `Output Format`, replace all bracketed `[placeholders]`, and omit the `Agent Instructions` section from the final note or reply."
     );
 
     for template in templates {
