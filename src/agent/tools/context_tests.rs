@@ -131,3 +131,66 @@ fn test_file_observer_ext_used_when_injected() {
     ctx.publish_file_event(Path::new("/x"));
     let _ = ctx.file_observer();
 }
+
+#[test]
+fn test_cancel_flag_defaults_false_and_honors_injection() {
+    let default = default_ctx();
+    assert!(
+        !default
+            .cancel_flag()
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+
+    let flag = Arc::new(AtomicBool::new(true));
+    let ctx = ToolContextBuilder::new(
+        Arc::new(AgentConfig::default()),
+        Arc::new(DefaultFileObserver),
+    )
+    .with_extension(Arc::new(CancelFlagExt(flag.clone())))
+    .build();
+    assert!(Arc::ptr_eq(&ctx.cancel_flag(), &flag));
+    assert!(ctx.cancel_flag().load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn test_user_question_gate_defaults_unavailable_and_honors_injection() {
+    let default = default_ctx();
+    let req = crate::tools::question::AskQuestionsRequest {
+        title: None,
+        context: None,
+        questions: vec![crate::tools::question::QuestionSpec {
+            id: "q1".to_string(),
+            question: "Proceed?".to_string(),
+            options: Vec::new(),
+            allow_multiple: false,
+            allow_free_text: true,
+            free_text_placeholder: None,
+        }],
+    };
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        default
+            .user_question_gate()
+            .ask(req.clone(), &cancel)
+            .unwrap_err(),
+        crate::strings::ERR_ASK_QUESTIONS_UNAVAILABLE
+    );
+
+    let (gate, rx) =
+        crate::tools::question::ChannelQuestionGate::new(Some(std::time::Duration::from_secs(5)));
+    let ctx = ToolContextBuilder::new(
+        Arc::new(AgentConfig::default()),
+        Arc::new(DefaultFileObserver),
+    )
+    .with_extension(Arc::new(crate::tools::question::UserQuestionGateExt(
+        Arc::new(gate),
+    )))
+    .build();
+    let g = ctx.user_question_gate();
+    let handle = std::thread::spawn(move || g.ask(req, &AtomicBool::new(false)));
+    let pending = rx.recv().unwrap();
+    assert!(pending.cancel());
+    let resp = handle.join().unwrap().unwrap();
+    assert!(resp.cancelled);
+    assert!(resp.answers.is_empty());
+}

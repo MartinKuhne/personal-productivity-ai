@@ -209,7 +209,7 @@ impl GroupMatcher {
     /// - `"*"` — any group
     /// - `"internal"` — any internal group
     /// - `"filesystem"`, `"web"`, `"browser"`, `"email"`, `"contacts"`,
-    ///   `"calendar"`, `"csv_db"`, `"weather"`, `"trello"`
+    ///   `"calendar"`, `"csv_db"`, `"weather"`, `"trello"`, `"interaction"`
     /// - `"mcp"` — any MCP server group
     /// - `"mcp:<pattern>"` — MCP server name matching glob `<pattern>`
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -230,6 +230,7 @@ impl GroupMatcher {
             }
             "weather" => Ok(Self::Internal(InternalToolGroup::Weather)),
             "trello" => Ok(Self::Internal(InternalToolGroup::Trello)),
+            "interaction" => Ok(Self::Internal(InternalToolGroup::Interaction)),
             _ if lower.starts_with(MCP_GROUP_PREFIX) => {
                 let server_pattern = trimmed[MCP_GROUP_PREFIX.len()..].trim();
                 if server_pattern.is_empty() {

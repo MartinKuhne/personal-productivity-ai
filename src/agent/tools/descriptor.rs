@@ -347,6 +347,7 @@ fn internal_group_enabled(config: &AgentConfig, g: InternalToolGroup) -> bool {
         CsvDb => config.tool_groups.csv_db,
         Weather => config.tool_groups.weather,
         Trello => config.tool_groups.trello,
+        Interaction => config.tool_groups.interaction,
     }
 }
 

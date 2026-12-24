@@ -272,6 +272,11 @@ fn group_matcher_parses_internal_mcp_and_wildcards() {
             .matches(Some(&ToolGroupId::Internal(InternalToolGroup::CsvDb)))
     );
     assert!(
+        GroupMatcher::parse("interaction")
+            .unwrap()
+            .matches(Some(&ToolGroupId::Internal(InternalToolGroup::Interaction)))
+    );
+    assert!(
         GroupMatcher::parse("mcp")
             .unwrap()
             .matches(Some(&ToolGroupId::Mcp("any".into())))

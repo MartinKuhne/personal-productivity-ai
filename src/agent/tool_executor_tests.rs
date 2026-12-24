@@ -310,8 +310,9 @@ fn test_build_tool_ctx_is_pure_and_returns_context() {
     let cache = Arc::new(crate::tools::registry::cache::ToolCache::new());
     let uuid_gen = Arc::new(crate::utils::uuid::SystemUuidGenerator);
     let policy = Arc::new(crate::tools::policy::DefaultToolCallPolicy);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     let ext = crate::tools::extensions::Extensions::default();
-    let ctx = super::build_tool_ctx(cfg, bus, cache, uuid_gen, policy, ext);
+    let ctx = super::build_tool_ctx(cfg, bus, cache, uuid_gen, policy, cancel_flag, ext);
     // Context should be usable and contain a registry with expected groups.
     assert!(
         !ctx.config.content_libraries().is_empty() || ctx.config.content_libraries().is_empty()
@@ -467,4 +468,93 @@ fn test_execute_all_pre_cancelled_returns_cancelled_for_all_calls() {
             crate::strings::ERR_TOOL_APPROVAL_CANCELLED
         );
     }
+}
+
+#[test]
+fn test_execute_all_ask_questions_mutating_cancelled_is_success_and_no_group_error() {
+    let (gate, rx) =
+        crate::tools::question::ChannelQuestionGate::new(Some(std::time::Duration::from_secs(5)));
+    let mut extensions = crate::tools::extensions::Extensions::default();
+    extensions.insert(Arc::new(crate::tools::question::UserQuestionGateExt(
+        Arc::new(gate),
+    )));
+
+    let ctx = make_test_context();
+    let config = Arc::new(AgentConfig::default());
+    let bus = Arc::new(crate::tools::observer::DefaultFileObserver);
+    let cache = Arc::new(crate::tools::registry::cache::ToolCache::new());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let executor = ToolExecutorBuilder::new(config.clone(), bus, cache, ctx.clone())
+        .with_cancel_flag(cancel.clone())
+        .with_extensions(extensions)
+        .build();
+
+    assert_eq!(executor.classify("ask_questions"), Safety::Mutating);
+
+    let exec = Arc::new(executor);
+    let exec_thread = exec.clone();
+    let handle = std::thread::spawn(move || {
+        exec_thread.execute_all(&[serde_json::json!({
+            "id": "aq1",
+            "function": {
+                "name": "ask_questions",
+                "arguments": r#"{"questions":[{"question":"Which way?","options":["Left","Right"]}]}"#
+            }
+        })])
+    });
+
+    let pending = rx.recv().expect("expected pending ask_questions prompt");
+    assert!(pending.cancel());
+
+    let (records, effects) = handle.join().unwrap();
+    assert!(effects.is_empty());
+    assert_eq!(records.len(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(&records[0].result).unwrap();
+    assert_eq!(parsed["status"], "success");
+    assert_eq!(parsed["data"]["cancelled"], true);
+    assert_eq!(parsed["data"]["answers"], serde_json::json!([]));
+
+    let interaction = ToolGroupId::Internal(InternalToolGroup::Interaction);
+    let groups = ctx.load().registry.groups(&config);
+    let grp = groups.iter().find(|g| g.id == interaction).unwrap();
+    assert!(grp.last_error.is_none());
+}
+
+#[test]
+fn test_execute_all_ask_questions_wires_cancel_flag_into_tool_context() {
+    let (gate, rx) =
+        crate::tools::question::ChannelQuestionGate::new(Some(std::time::Duration::from_secs(5)));
+    let mut extensions = crate::tools::extensions::Extensions::default();
+    extensions.insert(Arc::new(crate::tools::question::UserQuestionGateExt(
+        Arc::new(gate),
+    )));
+
+    let ctx = make_test_context();
+    let config = Arc::new(AgentConfig::default());
+    let bus = Arc::new(crate::tools::observer::DefaultFileObserver);
+    let cache = Arc::new(crate::tools::registry::cache::ToolCache::new());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let executor = ToolExecutorBuilder::new(config.clone(), bus, cache, ctx.clone())
+        .with_cancel_flag(cancel.clone())
+        .with_extensions(extensions)
+        .build();
+
+    let handle = std::thread::spawn(move || {
+        executor.execute_all(&[serde_json::json!({
+            "id": "aq2",
+            "function": {
+                "name": "ask_questions",
+                "arguments": r#"{"questions":[{"question":"Continue?"}]}"#
+            }
+        })])
+    });
+
+    let _pending = rx.recv().expect("expected pending ask_questions prompt");
+    cancel.store(true, Ordering::SeqCst);
+
+    let (records, _) = handle.join().unwrap();
+    assert_eq!(records.len(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(&records[0].result).unwrap();
+    assert_eq!(parsed["status"], "success");
+    assert_eq!(parsed["data"]["cancelled"], true);
 }

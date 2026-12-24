@@ -520,6 +520,7 @@ fn set_internal_group_enabled(config: &mut AgentConfig, g: InternalToolGroup, on
         CsvDb => config.tool_groups.csv_db = on,
         Weather => config.tool_groups.weather = on,
         Trello => config.tool_groups.trello = on,
+        Interaction => config.tool_groups.interaction = on,
     }
 }
 

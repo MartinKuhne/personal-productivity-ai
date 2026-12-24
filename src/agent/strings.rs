@@ -90,6 +90,20 @@ pub const ERR_TOOL_APPROVAL_TIMEOUT: &str = "Approval request timed out";
 /// Returned when the approval gate channel is closed or unanswered (fail-closed).
 pub const ERR_TOOL_APPROVAL_CHANNEL_CLOSED: &str = "Approval channel closed before decision";
 
+/// Returned when the user cancels an `ask_questions` prompt.
+pub const ERR_ASK_QUESTIONS_CANCELLED: &str = "User cancelled the question prompt";
+
+/// Returned when waiting for the user to answer `ask_questions` times out.
+pub const ERR_ASK_QUESTIONS_TIMEOUT: &str = "Timed out waiting for user answers";
+
+/// Returned when the `ask_questions` delivery or response channel closes unexpectedly.
+pub const ERR_ASK_QUESTIONS_CHANNEL_CLOSED: &str =
+    "Question prompt channel closed before the user responded";
+
+/// Returned when `ask_questions` is invoked without a connected interactive question gate.
+pub const ERR_ASK_QUESTIONS_UNAVAILABLE: &str =
+    "Interactive user questions are not available in this session";
+
 #[cfg(test)]
 #[path = "strings_tests.rs"]
 mod strings_tests;
