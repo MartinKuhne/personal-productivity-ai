@@ -147,6 +147,30 @@ fn test_create_templates_dir_keep_file_is_idempotent() {
 }
 
 #[test]
+fn test_default_templates_use_lf_and_match_markdown_source_files() {
+    let source_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("app")
+        .join("config")
+        .join("templates");
+    for (filename, content) in default_templates() {
+        assert!(
+            !content.contains('\r'),
+            "{filename} must use LF line endings (no CR)"
+        );
+        let source_path = source_dir.join(filename);
+        let on_disk = std::fs::read_to_string(&source_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", source_path.display()));
+        assert_eq!(
+            *content,
+            on_disk,
+            "{filename} embedded content must match {}",
+            source_path.display()
+        );
+    }
+}
+
+#[test]
 fn test_create_templates_dir_fails_when_target_is_a_regular_file() {
     let dir = tempdir().unwrap();
     let blocker = dir.path().join(TEMPLATES_DIR_NAME);
