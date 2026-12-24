@@ -931,13 +931,26 @@ fn a_crowded_tabs_label_does_not_paint_over_its_neighbour() {
     let mut ui = laid_out(iced::Size::new(400.0, STRIP_HEIGHT), tab_strip(&vm));
 
     let band = bounds_of(&mut ui, TAB_STRIP_BAND_ID.into());
-    let label = text_bounds(&mut ui, "document-2.md")
-        .expect("the third tab's title must be rendered in the strip");
+    // With `hoarfrost 0.14.2` permanently reserving the 12px leading status
+    // slot on every tab, three tabs scroll inside 400px. Check the clipped
+    // `visible_bounds` (what actually paints) rather than unclipped layout
+    // bounds.
+    let visible = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content,
+                visible_bounds,
+                ..
+            } if content == "document-2.md" => Some(visible_bounds),
+            _ => None,
+        })
+        .expect("the third tab's title must be rendered in the strip")
+        .expect("the third tab's title must be partially visible in the strip");
 
     assert!(
-        label.x >= band.x - LAYOUT_TOLERANCE
-            && label.x + label.width <= band.x + band.width + LAYOUT_TOLERANCE,
-        "the third tab's label ({label:?}) must stay within the strip band ({band:?})"
+        visible.x >= band.x - LAYOUT_TOLERANCE
+            && visible.x + visible.width <= band.x + band.width + LAYOUT_TOLERANCE,
+        "the third tab's visible label ({visible:?}) must stay within the strip band ({band:?})"
     );
 }
 
@@ -985,9 +998,8 @@ fn close_target_bounds_of(ui: &mut Sim<'_>) -> iced::Rectangle {
 fn the_tab_close_button_is_a_compact_square_target_and_no_dirty_bullet_renders() {
     let vm = strip_with_tabs(1, Some(0));
     let mut ui = laid_out(iced::Size::new(1200.0, STRIP_HEIGHT), tab_strip(&vm));
+    let band = bounds_of(&mut ui, TAB_STRIP_BAND_ID.into());
     let close = close_target_bounds_of(&mut ui);
-    let glyph = text_bounds(&mut ui, crate::ui::strings::ICON_CLOSE)
-        .expect("close button must render the × glyph");
 
     assert_eq!(
         (close.width, close.height),
@@ -1000,11 +1012,15 @@ fn the_tab_close_button_is_a_compact_square_target_and_no_dirty_bullet_renders()
         close.height
     );
     assert!(
-        glyph.x >= close.x - LAYOUT_TOLERANCE
-            && glyph.x + glyph.width <= close.x + close.width + LAYOUT_TOLERANCE
-            && glyph.y >= close.y - LAYOUT_TOLERANCE
-            && glyph.y + glyph.height <= close.y + close.height + LAYOUT_TOLERANCE,
-        "close glyph ({glyph:?}) must sit inside the 24x24 target ({close:?})"
+        close.x >= band.x - LAYOUT_TOLERANCE
+            && close.x + close.width <= band.x + band.width + LAYOUT_TOLERANCE
+            && close.y >= band.y - LAYOUT_TOLERANCE
+            && close.y + close.height <= band.y + band.height + LAYOUT_TOLERANCE,
+        "close target ({close:?}) must sit inside the strip band ({band:?})"
+    );
+    assert!(
+        text_bounds(&mut ui, crate::ui::strings::ICON_CLOSE).is_none(),
+        "hoarfrost 0.14.2 renders the tab close cross via VectorIcon::Close rather than font text"
     );
     assert!(
         text_bounds(&mut ui, "•").is_none(),

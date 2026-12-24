@@ -564,8 +564,8 @@ fn test_pane_gutter_fill_differs_from_the_canvas_it_divides() {
 /// Backing the grid with `color.border.subtle` only reads as a seam if every
 /// pane is opaque. iced gives a pane no background of its own, so while
 /// [`fill_pane`] was an unstyled container the divider colour showed through the
-/// whole middle band and the canvas went from `surface.base` `RGB(9, 9, 11)` to
-/// `border.subtle` `RGB(40, 40, 40)`.
+/// whole middle band and the canvas went from `surface.base` `RGB(11, 12, 16)` to
+/// `border.subtle` `RGB(46, 48, 54)`.
 ///
 /// The pair invariant is what this pins: the gutter may differ from the canvas,
 /// but the pane must paint that canvas opaquely, so the gutter colour can only

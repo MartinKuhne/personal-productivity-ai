@@ -68,7 +68,7 @@ C4Container
   }
 
   Container(agent_crate, "fastmd-agent", "Separate crate: agent turn loop, unified LLMClient (Chat Completions + ChatGPT OAuth / Responses API), shared OAuth 2.1, tool registry + tools")
-  Container_Ext(hoarfrost, "hoarfrost (external crate)", "External crates.io dependency v0.14.1, NOT a workspace member: UIF-* design tokens, contrast solver, focus model, menu engine, surface hosts. Since INT-3..INT-8 fastmd renders through its widgets and surfaces, not only its tokens")
+  Container_Ext(hoarfrost, "hoarfrost (external crate)", "External crates.io dependency v0.14.2, NOT a workspace member: UIF-* design tokens, contrast solver, focus model, menu engine, surface hosts. Since INT-3..INT-8 fastmd renders through its widgets and surfaces, not only its tokens")
   Container(iced_rt, "iced runtime", "winit + wgpu/tiny-skia + cosmic-text under the Elm loop")
 
   Rel(ui_iced, ui_free, "borrows view-models, strings, palette tokens")
@@ -103,8 +103,9 @@ distinction is the one thing a reader should carry away from this section.
 
 - `src/app/ui/theme.rs` derives every overlapping semantic palette token
   from `hoarfrost::token::color::Palette::dark()` (`UIF-TOK-005`) instead
-  of a literal, and delegates the inverted editor set to
-  `hoarfrost::token::color::EditorPalette::inverted()` (decision **D-4**);
+  of a literal, and delegates the inverted editor set (`bg`, `fg`, `err`,
+  `placeholder`) to `hoarfrost::token::color::EditorPalette::inverted()`
+  (decision **D-4**, `placeholder` added in `0.14.2`);
 - `src/app/ui_iced/theme.rs` maps the framework palette onto the iced
   theme roles and takes the modal scrim from
   `hoarfrost::surface::zorder::scrim_for`;
@@ -568,7 +569,7 @@ to crates.io from <https://github.com/MartinKuhne/hoarfrost> and declared in the
 root `Cargo.toml` as
 
 ```toml
-hoarfrost = { version = "0.14.1", features = [ "badge", "button", "combo-box", … ] }
+hoarfrost = { version = "0.14.2", features = [ "badge", "button", "combo-box", … ] }
 ```
 
 Versions track iced's, so `0.14.0` is the same framework the in-tree crate called
