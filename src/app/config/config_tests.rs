@@ -1082,6 +1082,26 @@ fn test_ensure_all_system_folders_creation() {
         sys_path.join("Skills").join("Batch").exists(),
         "Skills/Batch folder must be created"
     );
+    assert!(
+        sys_path.join(templates::TEMPLATES_DIR_NAME).exists(),
+        "Templates folder must be created"
+    );
+    assert!(
+        sys_path
+            .join(templates::TEMPLATES_DIR_NAME)
+            .join(templates::KEEP_FILE_NAME)
+            .exists(),
+        "Templates/.keep must be seeded"
+    );
+    for (filename, _) in templates::default_templates() {
+        assert!(
+            sys_path
+                .join(templates::TEMPLATES_DIR_NAME)
+                .join(filename)
+                .is_file(),
+            "Templates/{filename} must be seeded"
+        );
+    }
 }
 
 #[test]
@@ -2978,5 +2998,41 @@ tool_approval:
     assert_eq!(
         projected.tool_approval().rules[0].action,
         ApprovalAction::Allow
+    );
+}
+
+#[test]
+fn test_get_and_ensure_templates_dir_at_match_skills_convention() {
+    let dir = tempdir().unwrap();
+    let expected = dir
+        .path()
+        .join("system")
+        .join(templates::TEMPLATES_DIR_NAME);
+
+    assert_eq!(AppConfig::get_templates_dir_at(dir.path()), expected);
+    assert!(!expected.exists());
+
+    let created = AppConfig::ensure_templates_dir_at(dir.path()).unwrap();
+    assert_eq!(created, expected);
+    assert!(created.is_dir());
+    assert!(created.join(templates::KEEP_FILE_NAME).is_file());
+    for (filename, _) in templates::default_templates() {
+        assert!(
+            created.join(filename).is_file(),
+            "expected default template {filename} under {created:?}"
+        );
+    }
+}
+
+#[test]
+fn test_ensure_templates_dir_at_fails_when_root_is_a_file() {
+    let dir = tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "i am a file").unwrap();
+
+    let result = AppConfig::ensure_templates_dir_at(&blocker);
+    assert!(
+        result.is_err(),
+        "a Templates directory under a regular file must report an error, got {result:?}"
     );
 }

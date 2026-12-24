@@ -961,3 +961,261 @@ fn test_e2e_openai_wiremock_format_document_context_and_prompt_sent_to_llm() {
         "User message must contain the format prompt instruction"
     );
 }
+
+#[test]
+fn test_discover_template_summaries_filters_and_sorts_deterministically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let templates_dir = tmp.path().join(TEMPLATES_DIR_NAME);
+    std::fs::create_dir_all(&templates_dir).unwrap();
+
+    // Dotfile and non-markdown files must be ignored.
+    std::fs::write(templates_dir.join(".keep"), "").unwrap();
+    std::fs::write(
+        templates_dir.join(".Hidden.md"),
+        "---\nsummary: hidden\n---\n",
+    )
+    .unwrap();
+    std::fs::write(templates_dir.join("notes.txt"), "not markdown").unwrap();
+    std::fs::create_dir_all(templates_dir.join("Nested.md")).unwrap();
+
+    // Invalid UTF-8 markdown file must be skipped without panicking.
+    std::fs::write(
+        templates_dir.join("BadEncoding.md"),
+        [0xFF, 0xFE, 0x00, 0x80],
+    )
+    .unwrap();
+
+    // Mixed case names, `.MARKDOWN` extension, and missing summary/title.
+    std::fs::write(
+        templates_dir.join("zeta.md"),
+        "---\ntitle: \"Zeta Title\"\nsummary: \"  Zeta summary  \"\n---\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        templates_dir.join("Alpha.MARKDOWN"),
+        "---\ntitle: \"Alpha Title\"\nsummary: \"Alpha summary\"\n---\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        templates_dir.join("beta.md"),
+        "---\ntitle: \"Beta Title\"\n---\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(templates_dir.join("Gamma.md"), "# No front matter\nBody\n").unwrap();
+    std::fs::write(
+        templates_dir.join("mid.md"),
+        "---\ntitle: \"   \"\nsummary: \"\"\n---\nBody\n",
+    )
+    .unwrap();
+
+    let summaries = discover_template_summaries(&templates_dir);
+    let names: Vec<&str> = summaries.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["Alpha", "beta", "Gamma", "mid", "zeta"]);
+
+    assert_eq!(summaries[0].title.as_deref(), Some("Alpha Title"));
+    assert_eq!(summaries[0].summary.as_deref(), Some("Alpha summary"));
+    assert_eq!(summaries[1].title.as_deref(), Some("Beta Title"));
+    assert_eq!(summaries[1].summary, None);
+    assert_eq!(summaries[2].title, None);
+    assert_eq!(summaries[2].summary, None);
+    assert_eq!(summaries[3].title, None);
+    assert_eq!(summaries[3].summary, None);
+    assert_eq!(summaries[4].summary.as_deref(), Some("Zeta summary"));
+}
+
+#[test]
+fn test_discover_template_summaries_tie_breaks_on_exact_name() {
+    let mut items = [
+        TemplateSummary {
+            name: "alpha".to_string(),
+            title: None,
+            summary: None,
+        },
+        TemplateSummary {
+            name: "Alpha".to_string(),
+            title: None,
+            summary: None,
+        },
+    ];
+    items.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    assert_eq!(items[0].name, "Alpha");
+    assert_eq!(items[1].name, "alpha");
+}
+
+#[test]
+fn test_build_templates_system_prompt_none_when_empty() {
+    assert!(build_templates_system_prompt("System", &[]).is_none());
+}
+
+#[test]
+fn test_build_templates_system_prompt_formats_fallbacks_and_tool_instruction() {
+    let templates = vec![
+        TemplateSummary {
+            name: "KnowledgeResearch".to_string(),
+            title: Some("Knowledge Research".to_string()),
+            summary: Some("Deep-dive topic synthesis.".to_string()),
+        },
+        TemplateSummary {
+            name: "TitleOnly".to_string(),
+            title: Some("Only Title".to_string()),
+            summary: None,
+        },
+        TemplateSummary {
+            name: "Bare".to_string(),
+            title: None,
+            summary: None,
+        },
+    ];
+
+    let block = build_templates_system_prompt("Vault", &templates)
+        .expect("non-empty template list must produce a prompt block");
+    assert!(block.contains("Vault/Templates"));
+    assert!(block.contains("get_template"));
+    assert!(block.contains("`KnowledgeResearch`: Deep-dive topic synthesis."));
+    assert!(block.contains("`TitleOnly`: Only Title"));
+    assert!(block.contains("`Bare`: (no summary)"));
+}
+
+#[test]
+fn test_build_system_prompts_injects_seeded_system_templates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_path = tmp.path().join("system");
+    crate::config::AppConfig::ensure_all_system_folders_at(&sys_path).unwrap();
+
+    let config = AppConfig {
+        content_libraries: vec![ContentLibrary {
+            root_folder: sys_path.to_string_lossy().to_string(),
+            name: "System".to_string(),
+            kind: "text".to_string(),
+            readonly: false,
+            priority: 0,
+        }],
+        ..Default::default()
+    };
+
+    let prompts = build_system_prompts(&config, None, None, &HashSet::new());
+    assert_eq!(prompts.len(), 3, "static + dynamic + templates block");
+
+    let templates_block = &prompts[2];
+    assert!(templates_block.contains("System/Templates"));
+    assert!(templates_block.contains("get_template"));
+    for stem in [
+        "DocumentIndexing",
+        "KnowledgeResearch",
+        "ProductResearch",
+        "TripPlanning",
+    ] {
+        assert!(
+            templates_block.contains(stem),
+            "templates block must mention {stem}: {templates_block}"
+        );
+    }
+    assert!(templates_block.contains("Structured synthesis for deep-dive topic research"));
+    assert!(templates_block.contains("Structured evaluation template for comparing products"));
+    assert!(templates_block.contains("End-to-end travel plan covering goals"));
+    assert!(templates_block.contains("Structured index card for summarizing documents"));
+}
+
+#[test]
+fn test_build_system_prompts_respects_custom_system_library_name_and_dedups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_path = tmp.path().join("custom_sys");
+    crate::config::AppConfig::ensure_all_system_folders_at(&sys_path).unwrap();
+
+    let sys_lib = ContentLibrary {
+        root_folder: sys_path.to_string_lossy().to_string(),
+        name: "MyVault".to_string(),
+        kind: "text".to_string(),
+        readonly: false,
+        priority: 0,
+    };
+    let config = AppConfig {
+        system_library_name: Some("MyVault".to_string()),
+        content_libraries: vec![sys_lib.clone(), sys_lib],
+        ..Default::default()
+    };
+
+    let prompts = build_system_prompts(&config, None, None, &HashSet::new());
+    let matching: Vec<_> = prompts
+        .iter()
+        .filter(|p| p.contains("MyVault/Templates"))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "duplicate system library entries pointing to the same root must emit one templates block"
+    );
+}
+
+#[test]
+fn test_build_system_prompts_skips_missing_or_empty_templates_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_missing = tmp.path().join("sys_missing");
+    std::fs::create_dir_all(&sys_missing).unwrap();
+
+    let missing_config = AppConfig {
+        content_libraries: vec![ContentLibrary {
+            root_folder: sys_missing.to_string_lossy().to_string(),
+            name: "System".to_string(),
+            kind: "text".to_string(),
+            readonly: false,
+            priority: 0,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        build_system_prompts(&missing_config, None, None, &HashSet::new()).len(),
+        2
+    );
+
+    let templates_dir = sys_missing.join(TEMPLATES_DIR_NAME);
+    std::fs::create_dir_all(&templates_dir).unwrap();
+    std::fs::write(templates_dir.join(".keep"), "").unwrap();
+    std::fs::write(templates_dir.join("readme.txt"), "ignored").unwrap();
+
+    assert_eq!(
+        build_system_prompts(&missing_config, None, None, &HashSet::new()).len(),
+        2,
+        "empty or non-markdown-only Templates dir must emit no block"
+    );
+}
+
+#[test]
+fn test_build_system_prompts_ignores_non_system_library_templates_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let user_lib = tmp.path().join("notes");
+    let user_templates = user_lib.join(TEMPLATES_DIR_NAME);
+    std::fs::create_dir_all(&user_templates).unwrap();
+    std::fs::write(
+        user_templates.join("CustomNote.md"),
+        "---\nsummary: Should not be injected\n---\nBody\n",
+    )
+    .unwrap();
+
+    let config = AppConfig {
+        content_libraries: vec![ContentLibrary {
+            root_folder: user_lib.to_string_lossy().to_string(),
+            name: "PersonalNotes".to_string(),
+            kind: "text".to_string(),
+            readonly: false,
+            priority: 0,
+        }],
+        ..Default::default()
+    };
+
+    let prompts = build_system_prompts(&config, None, None, &HashSet::new());
+    assert_eq!(
+        prompts.len(),
+        2,
+        "non-system library Templates/ dir must not be injected into system prompts"
+    );
+    assert!(
+        !prompts.iter().any(|p| p.contains("CustomNote")),
+        "non-system template must not appear in system prompts"
+    );
+}
