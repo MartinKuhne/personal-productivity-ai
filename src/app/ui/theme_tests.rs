@@ -19,7 +19,7 @@ use hoarfrost::token::color::Palette as ProPalette;
 /// framework values — a content token that quietly became equal to a
 /// framework token would mean the D-2 boundary had moved without anyone
 /// deciding it.
-fn pro_token_values() -> [iced::Color; 23] {
+fn pro_token_values() -> [iced::Color; 29] {
     let pro = ProPalette::dark();
     [
         pro.surface_base,
@@ -31,6 +31,7 @@ fn pro_token_values() -> [iced::Color; 23] {
         pro.surface_active,
         pro.surface_scrim,
         pro.border_subtle,
+        pro.border_muted,
         pro.border_strong,
         pro.accent_fill,
         pro.accent_fill_active,
@@ -45,6 +46,11 @@ fn pro_token_values() -> [iced::Color; 23] {
         pro.status_danger_text,
         pro.status_danger_fill,
         pro.status_danger_fill_active,
+        pro.tint_accent,
+        pro.tint_success,
+        pro.tint_warning,
+        pro.tint_danger,
+        pro.shadow,
     ]
 }
 
@@ -134,7 +140,7 @@ fn test_content_tokens_are_app_owned_and_not_framework_values() {
 #[test]
 fn test_fastmd_dark_brand_tokens() {
     let palette = Palette::fastmd_dark();
-    assert_eq!(palette.surface, Color::from_rgb8(9, 9, 11));
+    assert_eq!(palette.surface, Color::from_rgb8(11, 12, 16));
     // UIF-TOK-005 `color.accent.fill`. Changed from RGB(99, 102, 241)
     // by INT-1; see `test_legacy_pre_int1_colours_are_gone`.
     assert_eq!(palette.accent, Color::from_rgb8(93, 96, 238));
@@ -198,14 +204,14 @@ fn test_fastmd_dark_tokens_are_opaque() {
 fn test_brand_values_round_trip_through_rgba8() {
     let palette = Palette::fastmd_dark();
     let checks: [(Color, u8, u8, u8); 6] = [
-        (palette.surface, 9, 9, 11),
-        (palette.text, 210, 210, 210),
+        (palette.surface, 11, 12, 16),
+        (palette.text, 214, 216, 222),
         // UIF-TOK-005 accent.fill (was 99, 102, 241 pre-INT-1).
         (palette.accent, 93, 96, 238),
-        (palette.warning, 220, 130, 0),
+        (palette.warning, 238, 178, 32),
         // UIF-TOK-005 status.danger.text (was 244, 15, 2 pre-INT-1).
-        (palette.error, 255, 92, 92),
-        (palette.accent_text, 100, 200, 255),
+        (palette.error, 255, 98, 98),
+        (palette.accent_text, 147, 168, 255),
     ];
     for (token, r, g, b) in checks {
         assert_eq!(token, Color::from_rgb8(r, g, b));
@@ -261,9 +267,10 @@ fn test_editor_colors_inverted_satisfies_ui046() {
     assert_eq!(bg.b + fg.b, 1.0);
 }
 
-/// The editor palette is a *mapping*, not a copy: the three framework-
+/// The editor palette is a *mapping*, not a copy: the four framework-
 /// modelled fields must be the framework's own values, read from
-/// `EditorPalette::inverted()` (decision **D-4**).
+/// `EditorPalette::inverted()` (decision **D-4**, `placeholder` added in
+/// `hoarfrost 0.14.2`).
 #[test]
 fn test_editor_colors_delegate_to_the_framework_editor_palette() {
     let app = EditorColors::inverted();
@@ -272,24 +279,24 @@ fn test_editor_colors_delegate_to_the_framework_editor_palette() {
     assert_eq!(app.background, pro.background);
     assert_eq!(app.text, pro.text);
     assert_eq!(app.error, pro.error);
+    assert_eq!(app.placeholder, pro.placeholder);
 }
 
-/// The app's four-field public shape is unchanged by INT-1 — the
-/// framework `EditorPalette` has three fields, so `border` is the one
-/// field with no framework source. Pinned so nobody "fixes" the shape by
+/// `border` is the one editor colour with no framework source — `hoarfrost
+/// 0.14.2`'s `EditorPalette` carries 5 fields (`bg`/`fg`/`err`/`placeholder`/
+/// `selection`), still no `border`. Pinned so nobody "fixes" the shape by
 /// dropping it or by silently borrowing the text token.
 #[test]
 fn test_editor_colors_keep_four_field_shape() {
     let app = EditorColors::inverted();
     let pro = hoarfrost::token::color::EditorPalette::inverted();
 
-    // Three mapped + one app-side constant = four distinct assignments.
     assert_eq!(app.border, Color::BLACK);
     assert_eq!(
         app.border, app.text,
         "the editor border and text are both black today, but `border` is \
          NOT delegated: hoarfrost's EditorPalette carries no border token \
-         (UIF-TOK-005 models bg/fg/err only)"
+         (UIF-TOK-005 models bg/fg/err/placeholder/selection only)"
     );
     assert_ne!(
         app.error, pro.text,

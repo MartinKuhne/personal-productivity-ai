@@ -19,13 +19,13 @@ use hoarfrost::token::color::Palette as ProPalette;
 /// values the `UIF-TOK-005` palette declares.
 fn palette_spot_checks(palette: &Palette) -> [(iced::Color, u8, u8, u8); 5] {
     [
-        (palette.surface, 9, 9, 11),
-        (palette.text, 210, 210, 210),
+        (palette.surface, 11, 12, 16),
+        (palette.text, 214, 216, 222),
         // UIF-TOK-005 accent.fill (was 99, 102, 241 pre-INT-1).
         (palette.accent, 93, 96, 238),
-        (palette.warning, 220, 130, 0),
+        (palette.warning, 238, 178, 32),
         // UIF-TOK-005 status.danger.text (was 244, 15, 2 pre-INT-1).
-        (palette.error, 255, 92, 92),
+        (palette.error, 255, 98, 98),
     ]
 }
 
@@ -172,9 +172,9 @@ fn test_fastmd_dark_theme_is_registered_custom_theme() {
         matches!(theme, iced::Theme::Custom(_)),
         "the FastMD theme must be a Theme::Custom instance"
     );
-    assert_eq!(theme.palette().background.r, f32::from(9u8) / 255.0);
-    assert_eq!(theme.palette().background.g, f32::from(9u8) / 255.0);
-    assert_eq!(theme.palette().background.b, f32::from(11u8) / 255.0);
+    assert_eq!(theme.palette().background.r, f32::from(11u8) / 255.0);
+    assert_eq!(theme.palette().background.g, f32::from(12u8) / 255.0);
+    assert_eq!(theme.palette().background.b, f32::from(16u8) / 255.0);
     assert_eq!(theme.palette().primary, Palette::fastmd_dark().accent);
     assert_eq!(theme.palette().primary, ProPalette::dark().accent_fill);
 }

@@ -624,8 +624,8 @@ pub fn middle_band<'a, Message: 'a>(
 /// gutter is ever visible". That was false: iced hands a pane no background of
 /// its own, and [`fill_pane`] was an unstyled container. Backing the grid with
 /// `color.border.subtle` therefore painted the divider colour across the entire
-/// middle band — the canvas went from `surface.base` `RGB(9, 9, 11)` to
-/// `border.subtle` `RGB(40, 40, 40)` everywhere the panes sit. The claim is only
+/// middle band — the canvas went from `surface.base` `RGB(11, 12, 16)` to
+/// `border.subtle` `RGB(46, 48, 54)` everywhere the panes sit. The claim is only
 /// true once every pane is opaque, which is what [`pane_canvas_style`] does.
 fn gutter_style(_theme: &iced::Theme) -> ContainerStyle {
     ContainerStyle {

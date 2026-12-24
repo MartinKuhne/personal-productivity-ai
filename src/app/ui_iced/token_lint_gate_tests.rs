@@ -86,7 +86,10 @@ const PIN_APP_RULE_B_FILES: usize = 49;
 /// The anti-vacuity half of Rule A: without this, "zero colour literals
 /// outside the theme layer" is indistinguishable from "the pattern is
 /// broken and found nothing".
-const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
+///
+/// 8 -> 7 after adopting `hoarfrost 0.14.2`, which supplies
+/// `EditorPalette::placeholder` directly.
+const PIN_APP_COLOUR_DEFINITIONS: usize = 7;
 /// App visual scalars reading a token path.
 ///
 /// 73 before INT-8 landed the gate, 89 after: the sixteen constants that

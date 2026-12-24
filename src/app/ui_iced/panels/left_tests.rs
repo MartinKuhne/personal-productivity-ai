@@ -1528,11 +1528,11 @@ fn every_chip_posture_is_measured_from_raw_srgb() {
     assert!((fg_bg - 5.126966).abs() < 1e-5, "FG/BG = {fg_bg:.6}");
     // Visible at rest and on hover — both clear the 3.0 coincident floor.
     assert!(
-        (rest_band - 3.880532).abs() < 1e-5,
+        (rest_band - 3.812704).abs() < 1e-5,
         "fill vs base = {rest_band:.6}"
     );
     assert!(
-        (hover_band - 3.166606).abs() < 1e-5,
+        (hover_band - 3.063341).abs() < 1e-5,
         "fill vs hover = {hover_band:.6}"
     );
     assert!(rest_band >= contrast::MIN_COINCIDENT_FILL_CONTRAST);
@@ -1909,7 +1909,7 @@ fn the_chip_is_the_sole_pdf_carrier_and_is_unchanged() {
         chip.foreground, pro.text_strong,
         "the mandated foreground, constant in every posture"
     );
-    assert_eq!(chip.height, badge::COUNT_HEIGHT, "18px count-pill rung");
+    assert_eq!(chip.height, badge::COUNT_HEIGHT, "20px count-pill rung");
     assert_eq!(chip.radius, shape::RADIUS_PILL, "pill radius");
     assert_eq!(chip.h_padding, badge::CHIP_H_PADDING, "space.sm h-padding");
 
@@ -2226,8 +2226,8 @@ fn a_hovered_row_paints_the_hover_token_itself_not_merely_a_state() {
     );
     assert_eq!(
         hovered.background,
-        iced::Color::from_rgb8(32, 32, 36),
-        "§2.5 prices color.surface.hover at RGB(32,32,36)"
+        iced::Color::from_rgb8(33, 35, 41),
+        "§2.5 prices color.surface.hover at RGB(33,35,41)"
     );
 
     // Non-vacuity: the hovered and resting paints are genuinely
@@ -2279,7 +2279,7 @@ fn a_hovered_label_clears_the_text_contrast_floor_computed_from_raw_srgb() {
     // new number has to be re-derived.
     let body_on_hover = contrast_ratio(app_palette.text, pro.surface_hover);
     assert!(
-        (body_on_hover - 10.738_035).abs() < 1e-4,
+        (body_on_hover - 11.021_149).abs() < 1e-4,
         "body label on the hover band was measured at {body_on_hover}:1 and \
          is pinned there"
     );
@@ -2292,7 +2292,7 @@ fn a_hovered_label_clears_the_text_contrast_floor_computed_from_raw_srgb() {
     // which the lock deliberately does NOT promote.
     let danger_on_hover = contrast_ratio(app_palette.error, pro.surface_hover);
     assert!(
-        (danger_on_hover - 5.363_298).abs() < 1e-4,
+        (danger_on_hover - 5.366_427).abs() < 1e-4,
         "error-tinted label on the hover band was measured at \
          {danger_on_hover}:1 and is pinned there"
     );

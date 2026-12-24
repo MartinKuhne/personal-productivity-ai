@@ -95,8 +95,7 @@ use crate::ui_iced::view::view;
 use hoarfrost::surface::menu::model::{ActivationEffect, Menu, MenuId, RadioGroupId, submenu_id};
 use iced::Element;
 use iced::mouse;
-use iced_test::Selector;
-use iced_test::selector::{Candidate, Target};
+use iced_test::selector::Candidate;
 use std::path::PathBuf;
 
 /// Library name the tree fixtures install (arbitrary but stable).
@@ -137,24 +136,6 @@ fn click_at(ui: &mut Sim<'_>, position: iced::Point) {
     ui.point_at(position);
     let _ = ui.simulate([cursor_moved(position)]);
     let _ = ui.simulate(left_click());
-}
-
-/// Selects the `nth` `Candidate::Text` whose content equals `label`.
-///
-/// `Simulator::find` stops at the first match, so reaching the second of
-/// two identical labels needs a selector that counts the ones it skipped.
-fn nth_text(label: &str, nth: usize) -> impl Selector<Output = Target> {
-    let mut skipped = 0usize;
-    move |candidate: Candidate<'_>| {
-        let is_match = matches!(candidate, Candidate::Text { content, .. } if content == label);
-        if is_match {
-            if skipped == nth {
-                return Some(Target::from(candidate));
-            }
-            skipped += 1;
-        }
-        None
-    }
 }
 
 /// Focuses the first `Candidate::TextInput` by clicking its centre.
@@ -735,6 +716,39 @@ fn test_the_shipped_context_menu_is_flat_and_a_row_pick_dismisses_it() {
 // Center panel — tab strip
 // ---------------------------------------------------------------------------
 
+/// Locates the `index`-th distinct `24×24px` (`CLOSE_BUTTON_SIZE`) tab close
+/// button container inside `hoarfrost::TabStrip` and left-clicks its center.
+///
+/// Since `hoarfrost 0.14.2` renders the close cross as a pure-quad
+/// `VectorIcon::Close` rather than a `Candidate::Text("×")`, tests target the
+/// hit-target container geometry instead of the glyph text. Both the outer
+/// `button` and its inner `container` emit a `24×24px` `Candidate::Container`
+/// at the same origin, so duplicate `bounds.x` positions are collapsed.
+fn click_nth_tab_close(ui: &mut Sim<'_>, index: usize) {
+    let close_size = hoarfrost::composite::tab_strip::CLOSE_BUTTON_SIZE;
+    let mut seen = 0usize;
+    let mut last_x: Option<f32> = None;
+    let bounds = ui
+        .find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Container { bounds, .. }
+                if (bounds.width - close_size).abs() <= 0.1
+                    && (bounds.height - close_size).abs() <= 0.1 =>
+            {
+                if last_x.is_some_and(|x| (bounds.x - x).abs() <= 0.1) {
+                    return None;
+                }
+                last_x = Some(bounds.x);
+                let hit = seen == index;
+                seen += 1;
+                hit.then_some(bounds)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|err| panic!("tab close target #{index} should be reachable: {err:?}"));
+    ui.point_at(bounds.center());
+    let _ = ui.simulate(left_click());
+}
+
 /// The `×` on a tab publishes `CloseTab(index)` (UI-049).
 #[test]
 fn test_tab_strip_close_button_emits_close_tab() {
@@ -751,7 +765,7 @@ fn test_tab_strip_close_button_emits_close_tab() {
     assert_eq!(state.models.center.tabs.len(), 2);
 
     let mut ui = sim(center_panel(&state.models.center));
-    let _ = ui.click(strings::ICON_CLOSE);
+    click_nth_tab_close(&mut ui, 0);
 
     assert_eq!(
         messages(ui),
@@ -778,7 +792,7 @@ fn test_second_tab_close_button_emits_close_tab_one() {
     state.rebuild_view_models();
 
     let mut ui = sim(center_panel(&state.models.center));
-    let _ = ui.click(nth_text(strings::ICON_CLOSE, 1));
+    click_nth_tab_close(&mut ui, 1);
 
     assert_eq!(
         messages(ui),
