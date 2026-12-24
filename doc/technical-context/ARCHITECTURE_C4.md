@@ -304,7 +304,7 @@ C4Component
   Component(llmoauth, "lib/llm_oauth", "ChatGptOAuthClient: interactive sign-in, cached token lookup, proactive & 401 refresh, sign-out")
   Component(oauth, "lib/oauth", "Shared OAuth 2.1 primitives: PKCE S256, loopback redirect, atomic TokenStore, RFC 7591 client, types")
   Component(mcpoauth, "lib/mcp/oauth", "MCP OAuth 2.1 discovery, step-up auth flow, and re-exports over lib/oauth")
-  Component(pb, "SystemPromptBuilder", "with_active_file/dir/selected_files; USER.md injection per library")
+  Component(pb, "SystemPromptBuilder", "with_active_file/dir/selected_files; USER.md injection per library; /System/Templates YAML summary injection (app/agent/prompts.rs + app/config/templates.rs)")
   Component(te, "ToolExecutor", "returns (results, Vec<ToolSideEffect>); safe tools parallel / unsafe tools sequential")
 
   Rel(mgr, impl, "submit_prompt -> run_agent")
@@ -350,6 +350,7 @@ C4Component
   Component(mcp, "McpToolAdapter", "wraps agent::lib::mcp::McpClientManager into a Tool impl; LLM-tool-loop glue in agent/tools/mcp/adapter.rs")
   Component(fs, "filesystem tools", "grep, read_file, read_lines, create_file, insert_lines, replace_text, list_files")
   Component(yaml, "yaml_header", "read_yaml_header, write_yaml_header")
+  Component(templates, "templates", "get_template (read-only lookup of /System/Templates via VFS with front-matter stripping; TMPL-4001 on read failure)")
   Component(web, "web", "{mod, security, classify, http_tier, browser_tier, fetch, telemetry, data_uri, search, delegate}; web_fetch (SSRF guard, HTTP/2 Tier 1 -> headless Chrome CDP Tier 2, wall/shell classifier, structured redacted telemetry, pagination/headers/30-min cache), web_search (SearXNG), web_delegate sub-agent")
   Component(csv, "csv_db", "{mod, operations, query (evalexpr), schema}; add_rows, delete_rows, create_csv, list_csv, query; gated by prompt keywords")
   Component(jmap, "jmap", "{client, calendar, contacts, email, tests}; search/get/add/update/delete calendar/email/contact")
@@ -361,6 +362,7 @@ C4Component
   Rel(reg, tctx, "passes to each Tool::execute")
   Rel(reg, fs, "registers")
   Rel(reg, yaml, "registers")
+  Rel(reg, templates, "registers")
   Rel(reg, web, "registers")
   Rel(reg, csv, "registers (conditional)")
   Rel(reg, jmap, "registers")
@@ -388,10 +390,10 @@ C4Component
 ```
 
 Tool inventory (matches `Tools.md` + conditional tools):
-- **Core Workspace (11):** `grep`, `read_tags`, `list_files_by_tag`,
+- **Core Workspace (12):** `grep`, `read_tags`, `list_files_by_tag`,
   `list_files`, `read_file`, `read_lines`, `create_file`,
   `insert_lines`, `replace_text`, `read_yaml_header`,
-  `write_yaml_header`.
+  `write_yaml_header`, `get_template`.
 - **Web Integration (3):** `web_fetch`, `web_search`, `web_delegate`.
 - **JMAP Productivity (11):** `search_calendar`, `get_calendar`,
   `get_calendar_item`, `add_calendar_item`, `update_calendar_item`,

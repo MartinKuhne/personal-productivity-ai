@@ -60,7 +60,8 @@ use crate::ui_iced::token_lint_gate::{
 /// `ui_iced/find_dialog.rs` (modeless Ctrl+F overlay, all visual scalars
 /// token-bound).
 /// 163 after adding `ui/options.rs` and `ui_iced/options_dialog.rs`.
-const PIN_APP_FILES_SCANNED: usize = 163;
+/// 164 after adding `config/templates.rs`.
+const PIN_APP_FILES_SCANNED: usize = 164;
 /// Files treated as the app's colour-definition layer.
 const PIN_APP_RULE_A_FILES: usize = 1;
 /// Files under the app's visual scope, i.e. everything in `ui_iced/`.
