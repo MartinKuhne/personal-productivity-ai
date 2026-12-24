@@ -825,6 +825,7 @@ fn test_default_providers_register_every_family() {
     for expected in [
         "read_note",
         "write_yaml_header",
+        "get_template",
         "web_fetch",
         "web_search",
         "search_email",

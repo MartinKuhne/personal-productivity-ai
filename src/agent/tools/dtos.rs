@@ -258,6 +258,36 @@ pub struct WriteYamlHeaderResponse {
     pub result: String,
 }
 
+/// Input payload for the `get_template` tool.
+#[derive(Deserialize, Debug, JsonSchema)]
+pub struct GetTemplateInput {
+    /// Template name listed in the system context.
+    #[schemars(description = strings::FIELD_GET_TEMPLATE_INPUT_NAME)]
+    pub name: String,
+}
+
+/// Response payload for the `get_template` tool.
+#[derive(Serialize, Debug, JsonSchema)]
+pub struct GetTemplateResponse {
+    /// Matched template file stem.
+    #[schemars(description = strings::FIELD_GET_TEMPLATE_RESPONSE_NAME)]
+    pub name: String,
+    /// Virtual path to the template note (`<system_library>/Templates/<filename>`).
+    #[schemars(description = strings::FIELD_GET_TEMPLATE_RESPONSE_PATH)]
+    pub path: String,
+    /// Optional trimmed YAML `title` from front-matter.
+    #[schemars(description = strings::FIELD_GET_TEMPLATE_RESPONSE_TITLE)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional trimmed YAML `summary` from front-matter.
+    #[schemars(description = strings::FIELD_GET_TEMPLATE_RESPONSE_SUMMARY)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Full template instructions with YAML front-matter stripped when present.
+    #[schemars(description = strings::FIELD_GET_TEMPLATE_RESPONSE_CONTENT)]
+    pub content: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CalDavEventDetails {
     pub client: String,
