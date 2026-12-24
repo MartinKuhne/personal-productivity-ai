@@ -193,7 +193,7 @@ const PIN_APP_COLOUR_DEFINITIONS: usize = 8;
 /// 102 after `ui_iced/options_dialog.rs` added `OPTIONS_RAIL_WIDTH`
 /// (`LEFT_PANE_MIN_W + space::LG`), a pure token sum.
 /// 103 after `ui_iced/ask_questions_dialog.rs` added
-/// `ASK_QUESTIONS_ITEM_PADDING` (`space::MD`).
+/// `ASK_QUESTIONS_ITEM_PADDING` (`space::SM`).
 const PIN_APP_TOKEN_BOUND: usize = 103;
 /// App visual scalars covered by the app's own geometry registry.
 const PIN_APP_SURFACE_BOUND: usize = 3;
