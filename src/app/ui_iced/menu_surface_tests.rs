@@ -190,7 +190,7 @@ const INK_THRESHOLD: u32 = 90;
 /// in logical pixels, or `None` when that region carries none.
 ///
 /// Bounded in **both** axes on purpose. A y-only scan is satisfied by the
-/// card's own bright perimeter stroke (`border_strong` is (120,120,120),
+/// card's own bright perimeter stroke (`border_strong` is (124,126,132),
 /// well over the ink threshold), which runs down the left and right edges
 /// through every row band — so a y-only check reports "painted" for a
 /// card whose labels are entirely missing.

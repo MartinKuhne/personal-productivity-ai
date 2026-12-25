@@ -1237,15 +1237,14 @@ fn dismiss_and_recovery_messages_never_mutate_the_buffer() {
 // UI-046 - the inverted editor palette's contrast bounds
 // =========================================================================
 
-/// The two colours the framework does NOT carry are still held to the
+/// The selection colour that diverges from the framework is held to the
 /// framework's own contrast rules, measured from raw sRGB rather than
-/// eyeballed.
+/// eyeballed, alongside the delegated `bg` / `fg` / `err` / `placeholder`.
 ///
-/// `hoarfrost::token::color::EditorPalette` models `bg` / `fg` / `err`
-/// only (`UIF-TOK-005`), so the placeholder and selection colours the
-/// app had to add are pinned here against
-/// [`hoarfrost::token::contrast`] - the same bar that moved the error
-/// colour off pure red.
+/// Since `hoarfrost 0.14.2`, `EditorPalette::inverted()` supplies
+/// `placeholder` too; `selection` stays app-pinned because iced 0.14's
+/// `text_editor::Style` paints black foreground text on top of it, where
+/// `accent.fill` would measure `4.37:1 < 4.5:1`.
 #[test]
 fn inverted_editor_palette_meets_its_contrast_bounds() {
     use hoarfrost::token::contrast::{meets_chrome_contrast, meets_text_contrast};
@@ -1289,6 +1288,7 @@ fn inverted_editor_palette_delegates_to_the_framework_token() {
     assert_eq!(app.background, pro.background);
     assert_eq!(app.text, pro.text);
     assert_eq!(app.error, pro.error);
+    assert_eq!(app.placeholder, pro.placeholder);
 }
 
 /// A focus recovery that cannot name a line still has to offer an action: the

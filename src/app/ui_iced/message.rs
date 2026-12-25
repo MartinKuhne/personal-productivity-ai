@@ -50,6 +50,7 @@ use crate::markdown::table_width::DeficitStrategy;
 use crate::ui::options::OptionsSection;
 use crate::ui::tree_search::SearchResultEntry;
 use crate::ui_iced::app::TooltipId;
+use fastmd_agent::tools::question::PendingQuestions;
 use hoarfrost::surface::menu::cascade::MenuKey;
 use hoarfrost::surface::menu::model::MenuId;
 use iced::widget::pane_grid;
@@ -109,6 +110,8 @@ pub enum Message {
     Tools(ToolsDialogMessage),
     /// The Options dialog's draft editing and list CRUD channel.
     Options(OptionsDialogMessage),
+    /// The interactive `ask_questions` modal dialog channel.
+    AskQuestions(AskQuestionsMessage),
     /// The agent debug window's own disclosure state (UI-048).
     AgentDebug(AgentDebugMessage),
     /// Inbound *background → UI* notification channel — the only channel
@@ -1110,6 +1113,38 @@ impl std::fmt::Debug for OptionsDialogMessage {
     }
 }
 
+/// Interactive `ask_questions` modal channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskQuestionsMessage {
+    /// Select a single-choice option index for `question`.
+    SelectSingle {
+        /// Zero-based question index.
+        question: usize,
+        /// Zero-based option index.
+        option: usize,
+    },
+    /// Toggle a multi-choice option index for `question`.
+    ToggleMulti {
+        /// Zero-based question index.
+        question: usize,
+        /// Zero-based option index.
+        option: usize,
+    },
+    /// Update the free-text answer for `question`.
+    FreeTextChanged {
+        /// Zero-based question index.
+        question: usize,
+        /// Current text field contents.
+        value: String,
+    },
+    /// Submit the current draft answers to the waiting tool call.
+    Submit,
+    /// Cancel and dismiss the active question prompt.
+    Cancel,
+    /// A press landed on the card boundary and was absorbed (`UIF-VER-003`).
+    Absorbed,
+}
+
 /// Agent debug window channel (UI-048).
 ///
 /// The window renders the debug-entry stream
@@ -1460,6 +1495,8 @@ pub enum InboundMessage {
         /// How many events were discarded.
         count: u64,
     },
+    /// An interactive `ask_questions` request arrived from the agent thread.
+    QuestionsRequested(PendingQuestions),
 }
 
 /// Field-wise equality for [`InboundMessage`] — see the type-level docs for
@@ -1490,6 +1527,7 @@ impl PartialEq for InboundMessage {
                     count: count_b,
                 },
             ) => source_a == source_b && count_a == count_b,
+            (Self::QuestionsRequested(a), Self::QuestionsRequested(b)) => a == b,
             _ => false,
         }
     }

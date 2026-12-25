@@ -98,8 +98,9 @@ use iced::{Alignment, Background, Element, Length, Padding, Point, Rectangle, Si
 use hoarfrost::geometry::anchor::{self, Anchor};
 use hoarfrost::surface::input_dialog::{
     self as input_dialog, BUTTON_MIN_WIDTH, ButtonIntent, CARD_WIDTH, CONTEXT_ROW_HEIGHT,
-    DeleteTargets, FOOTER_HEIGHT, InputControl, InputLayout, ROW_GAP, Selection, TITLE_ROW_HEIGHT,
-    VALIDATION_SLOT_HEIGHT, folder_list_height,
+    DeleteTargets, FOOTER_HEIGHT, GAP_BODY_TO_FOOTER, GAP_HEADER_TO_BODY, GAP_INTRA_FIELD,
+    InputControl, InputLayout, ROW_GAP, Selection, TITLE_ROW_HEIGHT, VALIDATION_SLOT_HEIGHT,
+    folder_list_height,
 };
 use hoarfrost::token::typography;
 use hoarfrost::validation::disallowed::DisallowedClass;
@@ -149,6 +150,17 @@ pub use input_dialog::FOOTER_HEIGHT as DIALOG_BUTTONS_HEIGHT;
 
 /// Vertical gap between adjacent card rows (§4.5.1, `ROW_GAP`).
 pub use input_dialog::ROW_GAP as DIALOG_SECTION_SPACING;
+
+/// Gap between the header title and body context (§4.5.1, `GAP_HEADER_TO_BODY`).
+pub use input_dialog::GAP_HEADER_TO_BODY as DIALOG_GAP_HEADER_TO_BODY;
+
+/// Intra-field gap between context, input control, and validation slot (§4.5.1,
+/// `GAP_INTRA_FIELD`).
+pub use input_dialog::GAP_INTRA_FIELD as DIALOG_GAP_INTRA_FIELD;
+
+/// Structural gap between the validation slot and footer actions (§4.5.1,
+/// `GAP_BODY_TO_FOOTER`).
+pub use input_dialog::GAP_BODY_TO_FOOTER as DIALOG_GAP_BODY_TO_FOOTER;
 
 /// Maximum height of the move dialog's destination list (§4.5.1,
 /// `FOLDER_LIST_MAX_HEIGHT`).
@@ -960,12 +972,23 @@ fn card_body<'a>(
 ) -> Element<'a, Message> {
     Column::with_children(vec![
         pinned(title, TITLE_ROW_HEIGHT),
+        space::Space::new()
+            .height(Length::Fixed(GAP_HEADER_TO_BODY))
+            .into(),
         pinned(prompt, CONTEXT_ROW_HEIGHT),
+        space::Space::new()
+            .height(Length::Fixed(GAP_INTRA_FIELD))
+            .into(),
         control,
+        space::Space::new()
+            .height(Length::Fixed(GAP_INTRA_FIELD))
+            .into(),
         pinned(error, VALIDATION_SLOT_HEIGHT),
+        space::Space::new()
+            .height(Length::Fixed(GAP_BODY_TO_FOOTER))
+            .into(),
         pinned(footer, FOOTER_HEIGHT),
     ])
-    .spacing(ROW_GAP)
     .width(Length::Fixed(CARD_WIDTH))
     .into()
 }

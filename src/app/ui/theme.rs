@@ -58,7 +58,7 @@
 //! visible on screen:
 //!
 //! - `accent` `RGB(99, 102, 241)` → `RGB(93, 96, 238)`
-//! - `error` `RGB(244, 15, 2)` → `RGB(255, 92, 92)`
+//! - `error` `RGB(244, 15, 2)` → `RGB(255, 92, 92)` (0.14.1), then `RGB(255, 98, 98)` (0.14.2)
 //! - the inverted editor's `error` `RGB(255, 0, 0)` → `RGB(180, 0, 0)`
 //!   (decision **D-4**; the darker red clears the 4.5:1 normal-text rule
 //!   where pure red failed it — gap **G-6**)
@@ -85,29 +85,28 @@ use iced::Color;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     /// Base surface fill for panels and windows — `color.surface.base`,
-    /// `RGB(9, 9, 11)`.
+    /// `RGB(11, 12, 16)`.
     pub surface: Color,
     /// Slightly raised surface used for selected list rows —
-    /// `color.surface.raised`, `RGB(18, 18, 20)`.
+    /// `color.surface.raised`, `RGB(20, 21, 26)`.
     pub surface_variant: Color,
     /// Surface behind fenced code blocks — `color.surface.code`,
-    /// `RGB(20, 20, 22)`.
+    /// `RGB(15, 16, 21)`.
     pub code_surface: Color,
     /// Surface behind YAML front-matter / data tables —
-    /// `color.surface.overlay`, `RGB(24, 24, 27)`.
+    /// `color.surface.overlay`, `RGB(25, 26, 32)`.
     pub table_surface: Color,
     /// Warm sepia surface marking PDF-backed documents — **app-owned**
     /// content colour (`RGB(35, 30, 20)`), not a framework UI token
     /// under decision **D-2**.
     pub pdf_surface: Color,
     /// Subtle border around code blocks, tables and inline code —
-    /// `color.border.subtle` (gray 40).
+    /// `color.border.subtle`, `RGB(46, 48, 54)`.
     pub border: Color,
     /// Stronger border around a whole markdown table perimeter —
-    /// `color.border.strong` (gray 120).
+    /// `color.border.strong`, `RGB(124, 126, 132)`.
     pub border_strong: Color,
-    /// Default body text — `color.text.primary` (bright off-white,
-    /// gray 210).
+    /// Default body text — `color.text.primary`, `RGB(214, 216, 222)`.
     pub text: Color,
     /// Emphasised / active text — `color.text.strong` (pure white).
     pub text_strong: Color,
@@ -115,11 +114,11 @@ pub struct Palette {
     /// colour (gray 220); the framework has no document-value text role
     /// under decision **D-2**.
     pub text_value: Color,
-    /// Muted text for hints and thinking traces — `color.text.muted`
-    /// (gray 160).
+    /// Muted text for hints and thinking traces — `color.text.muted`,
+    /// `RGB(164, 166, 174)`.
     pub text_muted: Color,
-    /// Faint text for search-result metadata — `color.text.disabled`
-    /// (gray 140).
+    /// Faint text for search-result metadata — `color.text.disabled`,
+    /// `RGB(138, 140, 146)`.
     pub text_faint: Color,
     /// Primary brand / selection colour — `color.accent.fill`,
     /// `RGB(93, 96, 238)`.
@@ -130,7 +129,7 @@ pub struct Palette {
     /// `color.accent.border` (`ProPalette::accent_border`), which the
     /// app does not currently use.
     pub accent: Color,
-    /// Headings and titles — `color.accent.text`, `RGB(100, 200, 255)`.
+    /// Headings and titles — `color.accent.text`, `RGB(147, 168, 255)`.
     pub accent_text: Color,
     /// Soft accent text such as YAML keys — **app-owned** content colour
     /// (`RGB(150, 200, 255)`); the framework has no second accent text
@@ -141,12 +140,12 @@ pub struct Palette {
     /// **D-2**.
     pub accent_text_subtle: Color,
     /// Success / completion text — `color.status.success`,
-    /// `RGB(100, 255, 100)`.
+    /// `RGB(82, 224, 138)`.
     pub success: Color,
-    /// Warning indicators — `color.status.warning`, `RGB(220, 130, 0)`.
+    /// Warning indicators — `color.status.warning`, `RGB(238, 178, 32)`.
     pub warning: Color,
     /// Error text and error-marked rows — `color.status.danger.text`,
-    /// `RGB(255, 92, 92)`.
+    /// `RGB(255, 98, 98)`.
     ///
     /// Moved from `RGB(244, 15, 2)` when the app was aligned to
     /// `UIF-TOK-005`. Per decision **D-5** this is the *text/icon* red;
@@ -219,10 +218,12 @@ impl Palette {
 /// dark-themed application: black text on a white background, with a
 /// black border to make the inverted surface visually obvious.
 ///
-/// The three colours the framework models are delegated to
+/// The four colours the framework models (`bg` / `fg` / `err` /
+/// `placeholder`) are delegated to
 /// [`hoarfrost::token::color::EditorPalette::inverted`] (`UIF-TOK-005`,
-/// `color.editor.inverted.*`); the app's four-field public shape is kept
-/// unchanged and mapped from it.
+/// `color.editor.inverted.*`); `border` has no framework token, and
+/// `selection` intentionally diverges so black buffer text stays ≥ 4.5:1
+/// in iced's single-foreground `text_editor`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EditorColors {
     /// Window / frame fill colour (the editor's surface) —
@@ -234,9 +235,9 @@ pub struct EditorColors {
     /// Border stroke colour around the window — `RGB(0, 0, 0)`.
     ///
     /// **Not a framework delegation:** `hoarfrost::token::color::EditorPalette`
-    /// carries no border token (`UIF-TOK-005` models bg/fg/err only), so
-    /// there is nothing to map this from. It stays the named iced
-    /// constant `Color::BLACK`, which [`EditorColors::text`] also
+    /// carries no border token (`UIF-TOK-005` models bg/fg/err/placeholder/
+    /// selection only), so there is nothing to map this from. It stays the
+    /// named iced constant `Color::BLACK`, which [`EditorColors::text`] also
     /// resolves to today. Reported as a framework token gap rather than
     /// filled by borrowing the text token, which would claim the border
     /// *is* the text colour.
@@ -248,32 +249,30 @@ pub struct EditorColors {
     /// red measured `3.9985:1` on white and failed the `UIF-TOK-006`
     /// 4.5:1 normal-text rule (gap **G-6**); `RGB(180, 0, 0)` clears it.
     pub error: Color,
-    /// Placeholder text on the inverted canvas — `RGB(115, 115, 115)`.
+    /// Placeholder text on the inverted canvas —
+    /// `color.editor.inverted.placeholder`, `RGB(110, 110, 110)`.
     ///
-    /// **Framework token gap, reported not filled blindly:**
-    /// `hoarfrost::token::color::EditorPalette` models `bg` / `fg` / `err`
-    /// only (`UIF-TOK-005`), and a real iced `text_editor` also needs a
-    /// placeholder colour. It is pinned here rather than in the editor
-    /// module so [AGENTS §4a] holds, and the sidecar asserts it clears the
-    /// `MIN_TEXT_CONTRAST` 4.5:1 rule against [`background`] — the same
-    /// bar the error colour was moved to meet.
+    /// Delegated to [`hoarfrost::token::color::EditorPalette::placeholder`]
+    /// since `hoarfrost 0.14.2` (`5.10:1` on white, clearing the
+    /// `MIN_TEXT_CONTRAST` 4.5:1 rule against [`background`]).
     ///
     /// [`background`]: Self::background
     pub placeholder: Color,
     /// Selection highlight on the inverted canvas — `RGB(90, 140, 210)`.
     ///
-    /// Same token gap as [`placeholder`](Self::placeholder): the framework
-    /// carries no selection colour. Chosen against two measured bounds,
-    /// both asserted in the sidecar via
-    /// [`hoarfrost::token::contrast`] rather than eyeballed:
-    /// * `meets_chrome_contrast` against the white canvas (≥ 3.0) — it
-    ///   measured `3.43:1`, so the highlight is actually visible;
+    /// **Intentional divergence from `EditorPalette::selection`:**
+    /// `hoarfrost 0.14.2` sets `color.editor.inverted.selection` to
+    /// `accent.fill` (`RGB(93, 96, 238)`), which clears 4.80:1 under
+    /// `text.strong` (white) foreground. iced 0.14's `text_editor::Style`
+    /// paints a single `value` foreground (`Color::BLACK`) on top of
+    /// `selection`, and black-on-`RGB(93, 96, 238)` measures `4.37:1`
+    /// (< 4.5:1). This app-pinned blue clears both bounds asserted in the
+    /// sidecar via [`hoarfrost::token::contrast`]:
+    /// * `meets_chrome_contrast` against the white canvas (≥ 3.0) —
+    ///   `3.43:1`, so the highlight is actually visible;
     /// * `meets_text_contrast` for the **black buffer text sitting on it**
-    ///   (≥ 4.5) — it measured `6.12:1`, so a selection never turns the
-    ///   text unreadable.
-    ///
-    /// A lighter blue clears the first bound and fails the second, which is
-    /// why this one is darker than it looks.
+    ///   (≥ 4.5) — `6.12:1`, so a selection never turns the text
+    ///   unreadable.
     pub selection: Color,
 }
 
@@ -289,7 +288,7 @@ impl EditorColors {
             text: pro.text,
             border: Color::BLACK,
             error: pro.error,
-            placeholder: Color::from_rgb8(115, 115, 115),
+            placeholder: pro.placeholder,
             selection: Color::from_rgb8(90, 140, 210),
         }
     }

@@ -340,6 +340,7 @@ fn test_tool_groups_config_defaults() {
     assert!(cfg.calendar);
     assert!(cfg.csv_db);
     assert!(cfg.weather);
+    assert!(cfg.interaction);
     // Browser defaults to OFF (opt-in, BRWS-CONF-001).
     assert!(!cfg.browser);
 

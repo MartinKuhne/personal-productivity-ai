@@ -880,3 +880,86 @@ pub struct BrowserScreenshotResponse {
     #[schemars(description = strings::FIELD_BROWSER_SCREENSHOT_RESPONSE_BYTES)]
     pub bytes: usize,
 }
+
+// ---------------------------------------------------------------------------
+// Interactive user-question tools
+// ---------------------------------------------------------------------------
+
+fn default_true() -> bool {
+    true
+}
+
+/// One structured question presented to the user by `ask_questions`.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+pub struct QuestionInput {
+    /// Optional caller-supplied identifier for matching answers.
+    #[schemars(description = strings::FIELD_QUESTION_INPUT_ID)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Question prompt displayed to the user.
+    #[schemars(description = strings::FIELD_QUESTION_INPUT_QUESTION)]
+    pub question: String,
+    /// Optional predefined choices (empty means free-text-only).
+    #[schemars(description = strings::FIELD_QUESTION_INPUT_OPTIONS)]
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Allow selecting multiple choices (checkboxes) instead of one (radios).
+    #[schemars(description = strings::FIELD_QUESTION_INPUT_ALLOW_MULTIPLE)]
+    #[serde(default)]
+    pub allow_multiple: bool,
+    /// Show a free-text input alongside or instead of options.
+    #[schemars(description = strings::FIELD_QUESTION_INPUT_ALLOW_FREE_TEXT)]
+    #[serde(default = "default_true")]
+    pub allow_free_text: bool,
+    /// Optional placeholder hint inside the free-text field.
+    #[schemars(description = strings::FIELD_QUESTION_INPUT_FREE_TEXT_PLACEHOLDER)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_text_placeholder: Option<String>,
+}
+
+/// Input payload for the `ask_questions` tool.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+pub struct AskQuestionsInput {
+    /// Optional dialog title.
+    #[schemars(description = strings::FIELD_ASK_QUESTIONS_INPUT_TITLE)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional context explaining why the questions are being asked.
+    #[schemars(description = strings::FIELD_ASK_QUESTIONS_INPUT_CONTEXT)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Ordered list of questions to present.
+    #[schemars(description = strings::FIELD_ASK_QUESTIONS_INPUT_QUESTIONS)]
+    pub questions: Vec<QuestionInput>,
+}
+
+/// User's answer for a single question from `ask_questions`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+pub struct QuestionAnswer {
+    /// Identifier matching the requested question.
+    #[schemars(description = strings::FIELD_QUESTION_ANSWER_ID)]
+    pub id: String,
+    /// Original text of the question.
+    #[schemars(description = strings::FIELD_QUESTION_ANSWER_QUESTION)]
+    pub question: String,
+    /// Selected predefined options in display order.
+    #[schemars(description = strings::FIELD_QUESTION_ANSWER_SELECTED_OPTIONS)]
+    #[serde(default)]
+    pub selected_options: Vec<String>,
+    /// Trimmed free-text response, if any.
+    #[schemars(description = strings::FIELD_QUESTION_ANSWER_FREE_TEXT)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_text: Option<String>,
+}
+
+/// Output payload returned by the `ask_questions` tool.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+pub struct AskQuestionsResponse {
+    /// Whether the user cancelled or dismissed the prompt.
+    #[schemars(description = strings::FIELD_ASK_QUESTIONS_RESPONSE_CANCELLED)]
+    pub cancelled: bool,
+    /// Submitted answers (empty when `cancelled` is `true`).
+    #[schemars(description = strings::FIELD_ASK_QUESTIONS_RESPONSE_ANSWERS)]
+    #[serde(default)]
+    pub answers: Vec<QuestionAnswer>,
+}

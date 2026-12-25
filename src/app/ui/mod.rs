@@ -8,6 +8,7 @@
 
 pub mod agent;
 pub mod app;
+pub mod ask_questions;
 pub mod attributions;
 pub(crate) mod dialogs;
 pub mod find_dialog;

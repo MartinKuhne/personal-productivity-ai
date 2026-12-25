@@ -342,10 +342,19 @@ impl ToolExecutor {
                 let tc_arc = self.tool_context.clone();
                 let uuid_gen = self.uuid_gen.clone();
                 let extensions = extensions.clone();
+                let cancel_flag = self.cancel_flag.clone();
                 join_set.spawn_blocking(move || {
                     let snapshot = tc_arc.load();
                     let dispatcher = &snapshot.registry;
-                    let ctx = build_tool_ctx(cfg, bus, cache, uuid_gen, pdf, extensions.clone());
+                    let ctx = build_tool_ctx(
+                        cfg,
+                        bus,
+                        cache,
+                        uuid_gen,
+                        pdf,
+                        cancel_flag,
+                        extensions.clone(),
+                    );
                     let result = execute_tool(dispatcher, &ctx, &func_name, &func_args);
                     ToolCallRecord {
                         call_id,
@@ -378,6 +387,7 @@ impl ToolExecutor {
             self.cache.clone(),
             self.uuid_gen.clone(),
             pdf,
+            self.cancel_flag.clone(),
             self.extensions.clone(),
         );
         let result = execute_tool(dispatcher, &ctx, &func_name, &func_args);
@@ -445,6 +455,7 @@ fn build_tool_ctx(
     cache: SharedCache,
     uuid_gen: std::sync::Arc<dyn crate::utils::uuid::UuidGenerator>,
     policy: std::sync::Arc<dyn crate::tools::policy::ToolCallPolicy>,
+    cancel_flag: Arc<AtomicBool>,
     extensions: crate::tools::extensions::Extensions,
 ) -> crate::tools::context::ToolContext {
     crate::tools::context::ToolContextBuilder::new(cfg, bus)
@@ -454,6 +465,9 @@ fn build_tool_ctx(
         .with_extension(std::sync::Arc::new(
             crate::tools::context::UuidGeneratorExt(uuid_gen),
         ))
+        .with_extension(std::sync::Arc::new(crate::tools::context::CancelFlagExt(
+            cancel_flag,
+        )))
         .with_tool_call_policy(policy)
         .with_extensions(extensions)
         .build()

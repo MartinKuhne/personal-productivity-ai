@@ -577,7 +577,9 @@ fn fixed_rows() -> f32 {
         + DIALOG_PROMPT_HEIGHT
         + DIALOG_ERROR_HEIGHT
         + DIALOG_BUTTONS_HEIGHT
-        + DIALOG_SECTION_SPACING * 4.0
+        + DIALOG_GAP_HEADER_TO_BODY
+        + 2.0 * DIALOG_GAP_INTRA_FIELD
+        + DIALOG_GAP_BODY_TO_FOOTER
         + 2.0 * 16.0
 }
 

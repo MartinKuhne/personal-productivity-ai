@@ -50,7 +50,7 @@
 //!   `1px` `border.subtle` border;
 //! * the `surface.overlay` active tab fill, `accent.border` `2px` top accent
 //!   indicator, `SemiBold` active title label, and `border.strong` perimeter;
-//! * `[TAB_MIN_WIDTH, TAB_MAX_WIDTH]` (`96..=220px`) width clamping inside a
+//! * `[TAB_MIN_WIDTH, TAB_MAX_WIDTH]` (`120..=220px`) width clamping inside a
 //!   horizontal scrollable container;
 //! * the `24×24px` (`size.hit_target.min`) close button target with `14px`
 //!   close glyph and independent hover styling;
@@ -68,7 +68,7 @@
 //!   scrim, and when the modal closes the buffer is saved or explicitly
 //!   discarded. `UIF-TAB-003`'s dirty-close guard is satisfied by substitution
 //!   through `UIF-MOD-002`.
-//! * **Inactive-tab hover chrome (§4.4.1 / §4.4.2).** `hoarfrost 0.14.1`'s
+//! * **Inactive-tab hover chrome (§4.4.1 / §4.4.2).** `hoarfrost 0.14.2`'s
 //!   `TabStrip` passes `is_hovered: false` to `resolve_tab_style` internally,
 //!   so inactive-tab hover chrome is deferred upstream rather than tracked in
 //!   app overlay state.

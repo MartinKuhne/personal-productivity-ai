@@ -834,6 +834,7 @@ fn test_default_providers_register_every_family() {
         "create_csv",
         "get_weather",
         "trello_get_boards",
+        "ask_questions",
     ] {
         assert!(
             mgr.descriptor(expected).is_some(),

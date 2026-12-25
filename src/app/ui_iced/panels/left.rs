@@ -389,7 +389,7 @@ pub const PDF_BADGE_RUNG: typography::TypeRung = badge::TYPE_RUNG;
 /// room the mark needs is a stated budget and the chip is built around it.
 pub const PDF_BADGE_TEXT_ALLOWANCE: f32 = space::LG + space::XS;
 
-/// The `[PDF]` chip's height — `size.badge.count.height` (`18px`), read
+/// The `[PDF]` chip's height — `size.badge.count.height` (`20px`), read
 /// off the badge atom's own pill height.
 ///
 /// **Why not the status chip's `24px`.** `badge::CHIP_HEIGHT` is the
@@ -397,8 +397,9 @@ pub const PDF_BADGE_TEXT_ALLOWANCE: f32 = space::LG + space::XS;
 /// `24 − 2 × ROW_PADDING_Y(2) = 20px`, so a 24px chip cannot be placed
 /// without either overflowing into the neighbouring rows or shrinking
 /// away from its own token. The count pill's height is the framework's
-/// other pill rung, it is a real token, and it sits inside the 20px
-/// interior with `2px` to spare.
+/// other pill rung, it is a real token, and it fits the 20px interior
+/// flush (`hoarfrost 0.14.2` moved `badge::COUNT_HEIGHT` from `18px` to
+/// `20px`).
 pub const PDF_BADGE_CHIP_HEIGHT: f32 = badge::COUNT_HEIGHT;
 
 /// The `[PDF]` chip's corner radius — `shape.radius.pill`, the same

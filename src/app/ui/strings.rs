@@ -1321,6 +1321,70 @@ pub const OPTIONS_LIBRARY_READONLY_LABEL: &str = "Read-only library";
 /// Status badge label shown on read-only content library rows.
 pub const OPTIONS_LIBRARY_READONLY_BADGE: &str = "Read-only";
 
+// ── Ask Questions Dialog ──────────────────────────────────────────────────
+/// Default title of the Ask Questions modal when the request omits one.
+pub const ASK_QUESTIONS_DIALOG_TITLE: &str = "Questions";
+
+/// Subtitle hint shown beneath the title when no extra context is provided.
+pub const ASK_QUESTIONS_SUBTITLE: &str = "Please answer the following to help the agent continue.";
+
+/// Tooltip on the Ask Questions header close (`×`) button.
+pub const ASK_QUESTIONS_CLOSE_TOOLTIP: &str = "Cancel and close questions";
+
+/// Label on the primary submit button in the Ask Questions modal.
+pub const ASK_QUESTIONS_SUBMIT_BUTTON: &str = "Submit";
+
+/// Tooltip on the primary submit button in the Ask Questions modal.
+pub const ASK_QUESTIONS_SUBMIT_TOOLTIP: &str = "Submit your answers";
+
+/// Tooltip on the Cancel button in the Ask Questions modal.
+pub const ASK_QUESTIONS_CANCEL_TOOLTIP: &str = "Cancel and dismiss questions";
+
+/// Label above the free-text input when a question has no preset options.
+pub const ASK_QUESTIONS_FREE_TEXT_LABEL: &str = "Your answer";
+
+/// Label above the free-text input when a question also offers preset options.
+pub const ASK_QUESTIONS_FREE_TEXT_OTHER_LABEL: &str = "Other / additional details";
+
+/// Placeholder inside the free-text input for a free-text-only question.
+pub const ASK_QUESTIONS_FREE_TEXT_PLACEHOLDER: &str = "Type your answer…";
+
+/// Placeholder inside the free-text input when preset options are also shown.
+pub const ASK_QUESTIONS_FREE_TEXT_OTHER_PLACEHOLDER: &str = "Optional custom answer or note…";
+
+/// Helper hint shown beside a multi-select question header.
+pub const ASK_QUESTIONS_MULTI_HINT: &str = "Select one or more";
+
+/// Helper hint shown beside a single-select question header.
+pub const ASK_QUESTIONS_SINGLE_HINT: &str = "Select one";
+
+/// Optional badge hint shown beside the secondary free-text input.
+pub const ASK_QUESTIONS_OPTIONAL_HINT: &str = "Optional";
+
+/// Formats the footer answered-count summary, e.g. `1 of 3 answered`.
+#[must_use]
+pub fn format_ask_questions_progress(answered: usize, total: usize) -> String {
+    format!("{answered} of {total} answered")
+}
+
+/// Formats the queued-request indicator shown when additional requests wait,
+/// e.g. `(2 more waiting)`.
+#[must_use]
+pub fn format_ask_questions_queued(queued: usize) -> String {
+    format!("{queued} more waiting")
+}
+
+/// Formats a question prompt, prefixing its 1-based ordinal when the request
+/// contains more than one question.
+#[must_use]
+pub fn format_ask_questions_prompt(index: usize, total: usize, question: &str) -> String {
+    if total > 1 {
+        format!("{}. {question}", index + 1)
+    } else {
+        question.to_string()
+    }
+}
+
 #[cfg(test)]
 #[path = "strings_tests.rs"]
 mod tests;

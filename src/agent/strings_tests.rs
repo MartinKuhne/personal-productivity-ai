@@ -166,3 +166,26 @@ fn oauth_and_chatgpt_error_messages_are_non_empty_and_trimmed() {
         ERR_OAUTH_NOT_SIGNED_IN
     );
 }
+
+#[test]
+fn ask_questions_error_messages_are_non_empty_and_trimmed() {
+    for (name, message) in [
+        ("ERR_ASK_QUESTIONS_CANCELLED", ERR_ASK_QUESTIONS_CANCELLED),
+        ("ERR_ASK_QUESTIONS_TIMEOUT", ERR_ASK_QUESTIONS_TIMEOUT),
+        (
+            "ERR_ASK_QUESTIONS_CHANNEL_CLOSED",
+            ERR_ASK_QUESTIONS_CHANNEL_CLOSED,
+        ),
+        (
+            "ERR_ASK_QUESTIONS_UNAVAILABLE",
+            ERR_ASK_QUESTIONS_UNAVAILABLE,
+        ),
+    ] {
+        assert!(!message.is_empty(), "{name} must not be empty");
+        assert_eq!(
+            message,
+            message.trim_end(),
+            "{name} must not carry trailing whitespace: {message:?}"
+        );
+    }
+}

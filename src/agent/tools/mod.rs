@@ -34,6 +34,7 @@ pub mod policy;
 pub(crate) mod provider;
 #[cfg(test)]
 mod provider_tests;
+pub mod question;
 pub mod registry;
 pub mod search;
 pub mod specs;

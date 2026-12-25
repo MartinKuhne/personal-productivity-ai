@@ -68,7 +68,7 @@ C4Container
   }
 
   Container(agent_crate, "fastmd-agent", "Separate crate: agent turn loop, unified LLMClient (Chat Completions + ChatGPT OAuth / Responses API), shared OAuth 2.1, tool registry + tools")
-  Container_Ext(hoarfrost, "hoarfrost (external crate)", "External crates.io dependency v0.14.1, NOT a workspace member: UIF-* design tokens, contrast solver, focus model, menu engine, surface hosts. Since INT-3..INT-8 fastmd renders through its widgets and surfaces, not only its tokens")
+  Container_Ext(hoarfrost, "hoarfrost (external crate)", "External crates.io dependency v0.14.2, NOT a workspace member: UIF-* design tokens, contrast solver, focus model, menu engine, surface hosts. Since INT-3..INT-8 fastmd renders through its widgets and surfaces, not only its tokens")
   Container(iced_rt, "iced runtime", "winit + wgpu/tiny-skia + cosmic-text under the Elm loop")
 
   Rel(ui_iced, ui_free, "borrows view-models, strings, palette tokens")
@@ -103,8 +103,9 @@ distinction is the one thing a reader should carry away from this section.
 
 - `src/app/ui/theme.rs` derives every overlapping semantic palette token
   from `hoarfrost::token::color::Palette::dark()` (`UIF-TOK-005`) instead
-  of a literal, and delegates the inverted editor set to
-  `hoarfrost::token::color::EditorPalette::inverted()` (decision **D-4**);
+  of a literal, and delegates the inverted editor set (`bg`, `fg`, `err`,
+  `placeholder`) to `hoarfrost::token::color::EditorPalette::inverted()`
+  (decision **D-4**, `placeholder` added in `0.14.2`);
 - `src/app/ui_iced/theme.rs` maps the framework palette onto the iced
   theme roles and takes the modal scrim from
   `hoarfrost::surface::zorder::scrim_for`;
@@ -124,7 +125,7 @@ modules under `src/app/ui_iced/` — not from an intention list.
 | `about.rs`, `batch_dialog.rs`, `editor.rs`, `tools_dialog.rs` | `surface::modal` — `ModalSizing` + `ModalFrame` for card geometry, `ResizeFloors` to bound a size the user dragged a card to, `ModalError` / `ErrorLocation` / `Recovery` for error placement and focus restoration |
 | `movable_shell.rs`, `agent_debug.rs`, `logs.rs`, `persisted.rs` | `surface::movable` — `MovableHost` / `MovableSpec` drive the title bar, resize handles, follow-scroll geometry and `GeometryStorage` persistence |
 | `panels/top.rs`, `panels/left.rs`, `agent/mod.rs`, `agent/prompt_input.rs`, `logs.rs`, `agent_debug.rs`, `batch_dialog.rs` | atoms — `widget::button_widget::Button` (+ `ButtonVariant`), `widget::text_input` (controlled `TextInputModel` / `TextInputEmission` on the agent prompt and left-panel search; callback `TextInput::new` on log/debug search and the Batch wildcard-pattern field, omitted in Directory mode per SPEC `BATCH-007`); Batch prompt candidates are discovered on the iced task executor when the dialog opens, and `StartBatch` carries the selected prompt body snapshot; prompt discovery errors use error code `BATCH-4001` |
-| `tools_dialog.rs`, `batch_dialog.rs` | composites and status atoms — `composite::list_tile`, `composite::form_field`, `widget::badge`, `widget::toggle`, `widget::progress` |
+| `tools_dialog.rs`, `batch_dialog.rs`, `ask_questions_dialog.rs` | composites, toggles, and status atoms — `composite::list_tile`, `composite::form_field`, `widget::badge`, `widget::toggle`, `widget::toggle_widget::{RadioGroup, Checkbox}`, `widget::progress`; `ask_questions_dialog.rs` pairs with framework-free `ui/ask_questions.rs` and bridges `UserQuestionGate` via `IcedQuestionGate` |
 | `attributions.rs` | `widget::hyperlink` (the credits list is a **region of the About card**, not a card of its own: it takes its frame from `about::modal_frame()` and its height from the host) |
 | `panels/left.rs` | `composite::tree_row` — row geometry, selection band and the role-based label fill-lock **only** (see *Known integration gaps*) |
 | `panels/center.rs` | `composite::tab_strip` — `TabStrip`, `TabStripModel`, `TabItem` for the document tab strip (recessed `surface.sunken` track, `surface.overlay` active tab fill, `2px` top accent bar, `[TAB_MIN_WIDTH, TAB_MAX_WIDTH]` width clamping, `24×24px` close targets, full-path tooltips, and horizontal scrolling) |
@@ -221,8 +222,8 @@ C4Component
   Component(app, "app", "AppState (thin wrapper over FastMdApp) + ViewModels + OverlayState (hoarfrost SurfaceRegistry + FocusState, derived index only); boot/boot_with_persisted (build_state performs the synchronous DEC-009 ConfigArrived publish), window_settings, launch() builder chain")
   Component(update, "update", "Top-level reducer: window close/save, pane resize, Message::Command publish-and-execute, Inbound bus reductions, finish_frame tail + view-model rebuild")
   Component(view, "view", "Two-band / three-pane layout (top toolbar + middle pane_grid: left tree, center tabbed markdown, right agent dialog) under the overlay host; preserved toc_body stays unmounted")
-  Component(sub, "subscription", "Inbound Subscription<Message> lanes: ConfigArrived, FileChanged, DirectoryChanged, AgentEvent, BackgroundEvent (pure bus_event_to_message mapper, Lagged(n) surfaced) + the winit window lane (close_requests, resize_events)")
-  Component(msg, "message", "Top-level Message enum: one variant per logical interaction channel (Window, Layout, Command, Tree, Tab, Editor, Agent, Search, Logs, Theme, Render, Dialog, About, Batch, Tools, AgentDebug, Inbound, Boot)")
+  Component(sub, "subscription", "Inbound Subscription<Message> lanes: ConfigArrived, FileChanged, DirectoryChanged, AgentEvent, BackgroundEvent, optional PendingQuestions (pure bus_event_to_message mapper, Lagged(n) surfaced) + the winit window lane (close_requests, resize_events)")
+  Component(msg, "message", "Top-level Message enum: one variant per logical interaction channel (Window, Layout, Command, Tree, Tab, Editor, Agent, Search, Logs, Theme, Render, Dialog, About, Batch, Tools, Options, AskQuestions, AgentDebug, Inbound, Boot)")
   Component(layout, "layout", "Two-band / three-pane pane-grid geometry: Configuration tree, MiddleBandPanes id discovery, resize -> PanelLayout clamping")
   Component(panels, "panels", "Pure pane view functions: top toolbar, left tree/search, center tabs/document, right ToC rules (unmounted in live view); paints through hoarfrost button_widget / text_input / combo_box + tokens")
   Component(render, "render", "Markdown viewing path: RenderEvent -> RenderBlock descriptors -> iced widgets (heading, inline, code, table, yaml)")
@@ -231,7 +232,7 @@ C4Component
   Component(movui, "movable_shell", "Movable card chrome driven by hoarfrost movable::MovableHost: title bar, resize handles, filter/footer bands, follow-scroll")
   Component(editor, "editor", "Inline Markdown editor modal: text_editor host, DEC-007 undo/redo history stack, pre-save GFM validation, front-matter-preserving save")
   Component(agentui, "agent", "Always-visible right-pane agent dialog (mod.rs, panel_state.rs, transcript.rs, prompt_input.rs): header/status, streaming transcript, thinking-delimiter gate, context line + full-width controlled prompt input + Send/Queue/Stop controls")
-  Component(windows, "logs / agent_debug / dialogs / about / batch_dialog / tools_dialog / search", "The floating-window view-models and pure rules behind each overlay card; logs and agent_debug ride MovableHost. attributions.rs sits beside them but is not a window — it renders the credits region the About card hosts")
+  Component(windows, "logs / agent_debug / dialogs / about / batch_dialog / tools_dialog / options_dialog / ask_questions_dialog / search", "The floating-window view-models and pure rules behind each overlay card; logs and agent_debug ride MovableHost; ask_questions_dialog hosts the topmost OverlayLayer::AskQuestions modal and IcedQuestionGate. attributions.rs sits beside them but is not a window — it renders the credits region the About card hosts")
   Component(persist, "persisted", "PersistedUiState save/restore through the injected UI-state storage handler")
   Component(tablew, "table_width (iced adapter)", "Available width -> FTWA solver inputs -> pinned iced column widths; heuristic text measurer")
   Component(gate, "token_lint_gate", "App-side token gate: hoarfrost's own scanner run over ui_iced under an app Scope (colour owner ui/theme.rs, visual scope ui_iced/, app geometry registry + enumerated allow-list)")
@@ -346,7 +347,7 @@ C4Component
   title FastMD — Tool System
 
   Component(reg, "ToolManager", "catalog + per-group state + error tracking + parallel-safety; register_builtin, register_mcp_tool, execute, get_schema, safety_of, parallel_safe_tools, set_group_enabled, record_error, clear_error, refresh_state, refresh_mcp_tools")
-  Component(tctx, "ToolContext", "{config, file_event_bus}; thin shim over app::vfs::resolve::resolve(vpath, allow_write, libraries) -> Option<(PathBuf,bool)>")
+  Component(tctx, "ToolContext", "{config, file_event_bus, extensions}; VFS shim over app::vfs::resolve::resolve plus CancelFlagExt and UserQuestionGateExt (defaults to UnavailableQuestionGate)")
   Component(mcp, "McpToolAdapter", "wraps agent::lib::mcp::McpClientManager into a Tool impl; LLM-tool-loop glue in agent/tools/mcp/adapter.rs")
   Component(fs, "filesystem tools", "grep, read_file, read_lines, create_file, insert_lines, replace_text, list_files")
   Component(yaml, "yaml_header", "read_yaml_header, write_yaml_header")
@@ -357,6 +358,7 @@ C4Component
   Component(caldav, "caldav", "CalDAV calendar tools")
   Component(carddav, "carddav", "CardDAV contact tools")
   Component(weather, "weather", "Nominatim geocode + Open-Meteo forecast")
+  Component(interaction, "interaction", "ask_questions (Safety::Mutating) via UserQuestionGate seam (ChannelQuestionGate / UnavailableQuestionGate / IcedQuestionGate)")
   Component(dtos, "dtos", "Shared tool data-transfer objects")
 
   Rel(reg, tctx, "passes to each Tool::execute")
@@ -369,8 +371,10 @@ C4Component
   Rel(reg, caldav, "registers")
   Rel(reg, carddav, "registers")
   Rel(reg, weather, "registers (extra)")
+  Rel(reg, interaction, "registers (Interaction group)")
   Rel(reg, mcp, "registers each MCP-discovered tool")
   Rel(tctx, fs, "app::vfs::resolve::resolve for read/write")
+  Rel(tctx, interaction, "user_question_gate / cancel_flag")
 ```
 
 ```mermaid
@@ -399,6 +403,7 @@ Tool inventory (matches `Tools.md` + conditional tools):
   `get_calendar_item`, `add_calendar_item`, `update_calendar_item`,
   `delete_calendar_item`, `search_email`, `get_email_by_id`, `send_email`,
   `search_contact`, `get_contact`, `add_contact`.
+- **Interaction (1):** `ask_questions` (`InternalToolGroup::Interaction`, `Safety::Mutating`, executed sequentially via the `UserQuestionGate` seam and `CancelFlagExt`; `IcedQuestionGate` bridges onto `OverlayLayer::AskQuestions`).
 - **Conditional / extra (6):** `add_rows`, `delete_rows`, `create_csv`,
   `list_csv`, `query` (CSV DB, prompt-keyword gated),
   `weather` (not in SPEC tool table).
@@ -529,6 +534,7 @@ C4Component
 | `Bus<ConfigArrived>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `ConfigArrived` | `ui_iced::app::build_state` (synchronous, DEC-009) | background `Task` thread, MCP config subscriber, subscription bridge → UI reducer |
 | `Bus<AgentEvent>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `AgentEvent` (11 variants) | Agent driver thread (`run_agent`) | `FastMdApp` (UI frame drain → `AgentTranscript` + `AgentSessionManager`) |
 | `AgentPrompt` | `std::sync::mpsc::channel` | `AgentPrompt { session_id, text, cancel_flag, ... }` | `AgentSessionManager::submit_prompt` (UI → agent) | Agent driver thread (`recv()` loop) |
+| `PendingQuestions` / `AskQuestionsOutcome` | `futures::channel::mpsc::unbounded` + one-shot `std::sync::mpsc::sync_channel(1)` | `PendingQuestions` / `AskQuestionsOutcome` | `IcedQuestionGate` (agent tool thread) ↔ `AskQuestionsDialogState` (UI reducer) | `ui_iced::subscription` `questions` lane → `OverlayLayer::AskQuestions` modal |
 | PDF Worker Queue | `std::sync::mpsc::channel` | `PathBuf` | `BusRouter` (for `.pdf` files) | `PdfConverterWorker` |
 | Image Vision Queue | `std::sync::mpsc::channel` | `PathBuf` | `BusRouter` (for image files) | `ImageVisionWorker` |
 | Agent Cancel | `std::sync::atomic::AtomicBool` | `bool` | `AgentSessionManager` (UI Stop button) | `run_agent_inner` turn loop |
@@ -570,7 +576,7 @@ to crates.io from <https://github.com/MartinKuhne/hoarfrost> and declared in the
 root `Cargo.toml` as
 
 ```toml
-hoarfrost = { version = "0.14.1", features = [ "badge", "button", "combo-box", … ] }
+hoarfrost = { version = "0.14.2", features = [ "badge", "button", "combo-box", … ] }
 ```
 
 Versions track iced's, so `0.14.0` is the same framework the in-tree crate called

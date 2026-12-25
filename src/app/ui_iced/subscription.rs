@@ -98,6 +98,7 @@ use crate::bus::events::{AgentEvent, BackgroundEvent, ConfigArrived};
 use crate::ui_iced::message::{
     AgentMessage, BusSource, InboundMessage, MenuMessage, Message, OverlayMessage, WindowMessage,
 };
+use fastmd_agent::tools::question::PendingQuestions;
 use hoarfrost::surface::menu::cascade::MenuKey;
 
 /// A bus event handed to the pure mapper [`bus_event_to_message`].
@@ -143,6 +144,8 @@ pub enum InboundBusEvent {
         /// How many were discarded.
         count: u64,
     },
+    /// An interactive `ask_questions` prompt requested by the agent.
+    Questions(PendingQuestions),
 }
 
 /// Pure event → message mapping: the whole notification vocabulary of the
@@ -189,6 +192,9 @@ pub fn bus_event_to_message(event: InboundBusEvent) -> Option<Message> {
                 count,
             }))
         }
+        InboundBusEvent::Questions(pending) => Some(Message::Inbound(
+            InboundMessage::QuestionsRequested(pending),
+        )),
     }
 }
 
@@ -278,10 +284,42 @@ impl Hash for BackgroundReceiver {
     }
 }
 
+/// Handle to the futures-compatible interactive question-request channel.
+///
+/// Uses `Arc<FuturesMutex<...>>` and hashes by `Arc::as_ptr` so clones share
+/// the same underlying receiver and keep subscription identity stable across
+/// frames.
+pub struct QuestionReceiver {
+    inner: Arc<FuturesMutex<UnboundedReceiver<PendingQuestions>>>,
+}
+
+impl QuestionReceiver {
+    /// Wraps a futures-compatible `PendingQuestions` receiver.
+    pub fn from_futures(receiver: UnboundedReceiver<PendingQuestions>) -> Self {
+        Self {
+            inner: Arc::new(FuturesMutex::new(receiver)),
+        }
+    }
+}
+
+impl Clone for QuestionReceiver {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl Hash for QuestionReceiver {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.inner).hash(state);
+    }
+}
+
 /// Every live receiver the bridge reads, built once at startup.
 ///
 /// Clone it into the app state and pass a reference to [`subscription`];
-/// cloning is four `Arc` bumps and keeps every subscription identity
+/// cloning is cheap `Arc` bumps and keeps every subscription identity
 /// stable across frames.
 #[derive(Clone)]
 pub struct BusReceivers {
@@ -295,6 +333,8 @@ pub struct BusReceivers {
     pub agent: SharedReceiver<AgentEvent>,
     /// The `futures::channel::mpsc<BackgroundEvent>` channel.
     pub background: BackgroundReceiver,
+    /// Optional `futures::channel::mpsc<PendingQuestions>` channel.
+    pub questions: Option<QuestionReceiver>,
 }
 
 impl BusReceivers {
@@ -312,7 +352,15 @@ impl BusReceivers {
             dir: SharedReceiver::from_bus(dir_bus),
             agent: SharedReceiver::from_bus(agent_bus),
             background: BackgroundReceiver::from_futures(background_rx),
+            questions: None,
         }
+    }
+
+    /// Attaches the interactive `ask_questions` request channel.
+    #[must_use]
+    pub fn with_questions(mut self, receiver: UnboundedReceiver<PendingQuestions>) -> Self {
+        self.questions = Some(QuestionReceiver::from_futures(receiver));
+        self
     }
 }
 
@@ -338,7 +386,7 @@ impl BusReceivers {
 /// the two sources that are iced event streams rather than producer
 /// channels.
 pub fn subscription(receivers: &BusReceivers) -> iced::Subscription<Message> {
-    iced::Subscription::batch([
+    let mut lanes = vec![
         iced::Subscription::run_with(receivers.config.clone(), config_stream),
         iced::Subscription::run_with(receivers.file.clone(), file_stream),
         iced::Subscription::run_with(receivers.dir.clone(), dir_stream),
@@ -358,7 +406,14 @@ pub fn subscription(receivers: &BusReceivers) -> iced::Subscription<Message> {
         // The keyboard lane — `Esc` dismissal (UI-056) and Shift tracking
         // (UI-022), the two facts no widget callback can hand us.
         keyboard_events(),
-    ])
+    ];
+    if let Some(questions) = receivers.questions.as_ref() {
+        lanes.push(iced::Subscription::run_with(
+            questions.clone(),
+            questions_stream,
+        ));
+    }
+    iced::Subscription::batch(lanes)
 }
 
 /// The winit window-event lane: close requests and
@@ -838,6 +893,25 @@ fn background_stream(
             InboundBusEvent::BackgroundBatch(batch)
         };
         Some((bus_event_to_message(event), inner))
+    })
+    .filter_map(iced::futures::future::ready)
+    .boxed()
+}
+
+/// The interactive `ask_questions` request lane.
+fn questions_stream(
+    handle: &QuestionReceiver,
+) -> iced::futures::stream::BoxStream<'static, Message> {
+    let inner = Arc::clone(&handle.inner);
+    iced::futures::stream::unfold(inner, |inner| async move {
+        let pending = {
+            let mut receiver = inner.lock().await;
+            receiver.next().await?
+        };
+        Some((
+            bus_event_to_message(InboundBusEvent::Questions(pending)),
+            inner,
+        ))
     })
     .filter_map(iced::futures::future::ready)
     .boxed()
