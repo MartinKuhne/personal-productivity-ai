@@ -23,6 +23,136 @@ use std::path::{Path, PathBuf};
 
 use crate::agent::datamark::{SECURITY_HEADER, wrap_user_md};
 use crate::config::AppConfig;
+use crate::config::templates::TEMPLATES_DIR_NAME;
+
+/// Tool name referenced in the templates system-prompt block.
+const GET_TEMPLATE_TOOL_NAME: &str = "get_template";
+
+/// Fallback description emitted when a template has neither a YAML `summary` nor `title`.
+const NO_TEMPLATE_SUMMARY: &str = "(no summary)";
+
+/// File extensions treated as Markdown template files (matched case-insensitively).
+const TEMPLATE_EXTENSIONS: &[&str] = &["md", "markdown"];
+
+/// Lightweight metadata summary extracted from a template's YAML front matter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateSummary {
+    /// Template identifier (file stem without extension).
+    pub name: String,
+    /// Optional human-readable title from YAML front matter.
+    pub title: Option<String>,
+    /// Optional concise summary from YAML front matter.
+    pub summary: Option<String>,
+}
+
+/// Extracts a trimmed, non-empty string value for `key` from a YAML mapping value.
+fn extract_yaml_string(yaml: &serde_norway::Value, key: &str) -> Option<String> {
+    yaml.as_mapping()
+        .and_then(|map| map.get(serde_norway::Value::String(key.to_string())))
+        .and_then(|val| val.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Scans `templates_dir` (non-recursively) for `.md` / `.markdown` template files,
+/// extracts optional YAML `title` and `summary` fields, and sorts deterministically by name.
+///
+/// Dotfiles (such as `.keep`), subdirectories, non-Markdown files, and unreadable or
+/// non-UTF-8 files are ignored.
+pub fn discover_template_summaries(templates_dir: &Path) -> Vec<TemplateSummary> {
+    if !templates_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let Ok(entries) = std::fs::read_dir(templates_dir) else {
+        return Vec::new();
+    };
+
+    let mut summaries = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let is_markdown = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|ext| {
+                TEMPLATE_EXTENSIONS
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            })
+            .unwrap_or(false);
+        if !is_markdown {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+
+        let (title, summary) = crate::markdown::parse_front_matter(&raw)
+            .map(|fm| {
+                (
+                    extract_yaml_string(&fm.yaml, "title"),
+                    extract_yaml_string(&fm.yaml, "summary"),
+                )
+            })
+            .unwrap_or((None, None));
+
+        summaries.push(TemplateSummary {
+            name: stem.to_string(),
+            title,
+            summary,
+        });
+    }
+
+    summaries.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    summaries
+}
+
+/// Formats a system-prompt block listing available templates and instructing the agent
+/// to invoke `get_template` when a user request matches one.
+///
+/// Returns `None` when `templates` is empty so no prompt block is emitted unnecessarily.
+pub fn build_templates_system_prompt(
+    sys_name: &str,
+    templates: &[TemplateSummary],
+) -> Option<String> {
+    if templates.is_empty() {
+        return None;
+    }
+
+    let mut prompt = format!(
+        "Available note templates (in `{sys_name}/{TEMPLATES_DIR_NAME}`):\n\
+         When a user request matches a template below, call `{GET_TEMPLATE_TOOL_NAME}` with its name. Follow the returned template's `Agent Instructions` and `Output Format`, replace all bracketed `[placeholders]`, and omit the `Agent Instructions` section from the final note or reply."
+    );
+
+    for template in templates {
+        let description = template
+            .summary
+            .as_deref()
+            .or(template.title.as_deref())
+            .unwrap_or(NO_TEMPLATE_SUMMARY);
+        prompt.push_str(&format!("\n- `{}`: {}", template.name, description));
+    }
+
+    Some(prompt)
+}
 
 /// Finds a `User.md` (or `USER.md` / `user.md`) file at the root of the specified directory (VFS-130, AGENT-020).
 pub fn find_user_md_file(dir: &Path) -> Option<PathBuf> {
@@ -61,6 +191,7 @@ pub fn find_user_md_file(dir: &Path) -> Option<PathBuf> {
 /// 1. Static prompt (security header + role + critical rules).
 /// 2. Dynamic prompt (date, user info, extension, active context).
 /// 3. One block per `USER.md` / `User.md` found in the content libraries and system library (VFS-130).
+/// 4. An optional templates summary block when `<system_root>/Templates` contains templates.
 pub fn build_system_prompts(
     config: &AppConfig,
     active_file: Option<&Path>,
@@ -102,6 +233,21 @@ pub fn build_system_prompts(
                     lib.name,
                     wrap_user_md(&lib.name, &content)
                 ));
+            }
+        }
+
+        if lib.name == sys_name {
+            let templates_dir = root.join(TEMPLATES_DIR_NAME);
+            if templates_dir.is_dir() {
+                let dedup_key = templates_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| templates_dir.clone());
+                if visited_paths.insert(dedup_key) {
+                    let summaries = discover_template_summaries(&templates_dir);
+                    if let Some(block) = build_templates_system_prompt(sys_name, &summaries) {
+                        out.push(block);
+                    }
+                }
             }
         }
     }

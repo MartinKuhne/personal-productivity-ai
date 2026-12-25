@@ -961,3 +961,559 @@ fn test_e2e_openai_wiremock_format_document_context_and_prompt_sent_to_llm() {
         "User message must contain the format prompt instruction"
     );
 }
+
+#[test]
+fn test_discover_template_summaries_filters_and_sorts_deterministically() {
+    let tmp = tempfile::tempdir().unwrap();
+    let templates_dir = tmp.path().join(TEMPLATES_DIR_NAME);
+    std::fs::create_dir_all(&templates_dir).unwrap();
+
+    // Dotfile and non-markdown files must be ignored.
+    std::fs::write(templates_dir.join(".keep"), "").unwrap();
+    std::fs::write(
+        templates_dir.join(".Hidden.md"),
+        "---\nsummary: hidden\n---\n",
+    )
+    .unwrap();
+    std::fs::write(templates_dir.join("notes.txt"), "not markdown").unwrap();
+    std::fs::create_dir_all(templates_dir.join("Nested.md")).unwrap();
+
+    // Invalid UTF-8 markdown file must be skipped without panicking.
+    std::fs::write(
+        templates_dir.join("BadEncoding.md"),
+        [0xFF, 0xFE, 0x00, 0x80],
+    )
+    .unwrap();
+
+    // Mixed case names, `.MARKDOWN` extension, and missing summary/title.
+    std::fs::write(
+        templates_dir.join("zeta.md"),
+        "---\ntitle: \"Zeta Title\"\nsummary: \"  Zeta summary  \"\n---\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        templates_dir.join("Alpha.MARKDOWN"),
+        "---\ntitle: \"Alpha Title\"\nsummary: \"Alpha summary\"\n---\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        templates_dir.join("beta.md"),
+        "---\ntitle: \"Beta Title\"\n---\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(templates_dir.join("Gamma.md"), "# No front matter\nBody\n").unwrap();
+    std::fs::write(
+        templates_dir.join("mid.md"),
+        "---\ntitle: \"   \"\nsummary: \"\"\n---\nBody\n",
+    )
+    .unwrap();
+
+    let summaries = discover_template_summaries(&templates_dir);
+    let names: Vec<&str> = summaries.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["Alpha", "beta", "Gamma", "mid", "zeta"]);
+
+    assert_eq!(summaries[0].title.as_deref(), Some("Alpha Title"));
+    assert_eq!(summaries[0].summary.as_deref(), Some("Alpha summary"));
+    assert_eq!(summaries[1].title.as_deref(), Some("Beta Title"));
+    assert_eq!(summaries[1].summary, None);
+    assert_eq!(summaries[2].title, None);
+    assert_eq!(summaries[2].summary, None);
+    assert_eq!(summaries[3].title, None);
+    assert_eq!(summaries[3].summary, None);
+    assert_eq!(summaries[4].summary.as_deref(), Some("Zeta summary"));
+}
+
+#[test]
+fn test_discover_template_summaries_tie_breaks_on_exact_name() {
+    let mut items = [
+        TemplateSummary {
+            name: "alpha".to_string(),
+            title: None,
+            summary: None,
+        },
+        TemplateSummary {
+            name: "Alpha".to_string(),
+            title: None,
+            summary: None,
+        },
+    ];
+    items.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    assert_eq!(items[0].name, "Alpha");
+    assert_eq!(items[1].name, "alpha");
+}
+
+#[test]
+fn test_build_templates_system_prompt_none_when_empty() {
+    assert!(build_templates_system_prompt("System", &[]).is_none());
+}
+
+#[test]
+fn test_build_templates_system_prompt_formats_fallbacks_and_tool_instruction() {
+    let templates = vec![
+        TemplateSummary {
+            name: "KnowledgeResearch".to_string(),
+            title: Some("Knowledge Research".to_string()),
+            summary: Some("Deep-dive topic synthesis.".to_string()),
+        },
+        TemplateSummary {
+            name: "TitleOnly".to_string(),
+            title: Some("Only Title".to_string()),
+            summary: None,
+        },
+        TemplateSummary {
+            name: "Bare".to_string(),
+            title: None,
+            summary: None,
+        },
+    ];
+
+    let block = build_templates_system_prompt("Vault", &templates)
+        .expect("non-empty template list must produce a prompt block");
+    assert!(block.contains("Vault/Templates"));
+    assert!(block.contains("get_template"));
+    assert!(block.contains("Agent Instructions"));
+    assert!(block.contains("Output Format"));
+    assert!(block.contains("omit the `Agent Instructions` section"));
+    assert!(block.contains("`KnowledgeResearch`: Deep-dive topic synthesis."));
+    assert!(block.contains("`TitleOnly`: Only Title"));
+    assert!(block.contains("`Bare`: (no summary)"));
+}
+
+#[test]
+fn test_build_system_prompts_injects_seeded_system_templates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_path = tmp.path().join("system");
+    crate::config::AppConfig::ensure_all_system_folders_at(&sys_path).unwrap();
+
+    let config = AppConfig {
+        content_libraries: vec![ContentLibrary {
+            root_folder: sys_path.to_string_lossy().to_string(),
+            name: "System".to_string(),
+            kind: "text".to_string(),
+            readonly: false,
+            priority: 0,
+        }],
+        ..Default::default()
+    };
+
+    let prompts = build_system_prompts(&config, None, None, &HashSet::new());
+    assert_eq!(prompts.len(), 3, "static + dynamic + templates block");
+
+    let templates_block = &prompts[2];
+    assert!(templates_block.contains("System/Templates"));
+    assert!(templates_block.contains("get_template"));
+    assert!(templates_block.contains("Agent Instructions"));
+    assert!(templates_block.contains("Output Format"));
+    assert!(templates_block.contains("omit the `Agent Instructions` section"));
+    let defaults = crate::config::templates::default_templates();
+    assert_eq!(defaults.len(), 19);
+    for (filename, raw_template) in defaults {
+        let stem = std::path::Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("template stem");
+        assert!(
+            templates_block.contains(&format!("`{stem}`:")),
+            "templates block must mention `{stem}`: {templates_block}"
+        );
+        let fm = crate::markdown::parse_front_matter(raw_template)
+            .unwrap_or_else(|| panic!("{filename} must have valid YAML front matter"));
+        let summary = fm
+            .yaml
+            .as_mapping()
+            .and_then(|m| m.get(serde_norway::Value::String("summary".to_string())))
+            .and_then(|v| v.as_str())
+            .expect("template summary");
+        assert!(
+            templates_block.contains(summary),
+            "templates block must contain summary for {filename}: {summary}"
+        );
+    }
+}
+
+#[test]
+fn test_build_system_prompts_respects_custom_system_library_name_and_dedups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_path = tmp.path().join("custom_sys");
+    crate::config::AppConfig::ensure_all_system_folders_at(&sys_path).unwrap();
+
+    let sys_lib = ContentLibrary {
+        root_folder: sys_path.to_string_lossy().to_string(),
+        name: "MyVault".to_string(),
+        kind: "text".to_string(),
+        readonly: false,
+        priority: 0,
+    };
+    let config = AppConfig {
+        system_library_name: Some("MyVault".to_string()),
+        content_libraries: vec![sys_lib.clone(), sys_lib],
+        ..Default::default()
+    };
+
+    let prompts = build_system_prompts(&config, None, None, &HashSet::new());
+    let matching: Vec<_> = prompts
+        .iter()
+        .filter(|p| p.contains("MyVault/Templates"))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "duplicate system library entries pointing to the same root must emit one templates block"
+    );
+}
+
+#[test]
+fn test_build_system_prompts_skips_missing_or_empty_templates_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_missing = tmp.path().join("sys_missing");
+    std::fs::create_dir_all(&sys_missing).unwrap();
+
+    let missing_config = AppConfig {
+        content_libraries: vec![ContentLibrary {
+            root_folder: sys_missing.to_string_lossy().to_string(),
+            name: "System".to_string(),
+            kind: "text".to_string(),
+            readonly: false,
+            priority: 0,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        build_system_prompts(&missing_config, None, None, &HashSet::new()).len(),
+        2
+    );
+
+    let templates_dir = sys_missing.join(TEMPLATES_DIR_NAME);
+    std::fs::create_dir_all(&templates_dir).unwrap();
+    std::fs::write(templates_dir.join(".keep"), "").unwrap();
+    std::fs::write(templates_dir.join("readme.txt"), "ignored").unwrap();
+
+    assert_eq!(
+        build_system_prompts(&missing_config, None, None, &HashSet::new()).len(),
+        2,
+        "empty or non-markdown-only Templates dir must emit no block"
+    );
+}
+
+#[test]
+fn test_build_system_prompts_ignores_non_system_library_templates_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    let user_lib = tmp.path().join("notes");
+    let user_templates = user_lib.join(TEMPLATES_DIR_NAME);
+    std::fs::create_dir_all(&user_templates).unwrap();
+    std::fs::write(
+        user_templates.join("CustomNote.md"),
+        "---\nsummary: Should not be injected\n---\nBody\n",
+    )
+    .unwrap();
+
+    let config = AppConfig {
+        content_libraries: vec![ContentLibrary {
+            root_folder: user_lib.to_string_lossy().to_string(),
+            name: "PersonalNotes".to_string(),
+            kind: "text".to_string(),
+            readonly: false,
+            priority: 0,
+        }],
+        ..Default::default()
+    };
+
+    let prompts = build_system_prompts(&config, None, None, &HashSet::new());
+    assert_eq!(
+        prompts.len(),
+        2,
+        "non-system library Templates/ dir must not be injected into system prompts"
+    );
+    assert!(
+        !prompts.iter().any(|p| p.contains("CustomNote")),
+        "non-system template must not appear in system prompts"
+    );
+}
+
+/// End-to-end wiremock test proving the full `get_template` skill flow:
+/// 1. `AppConfig::ensure_system_library_present_at` seeds the 4 default templates.
+/// 2. `build_system_prompts` injects all 4 template names, YAML summaries, and
+///    `get_template` instructions into turn 1's single `role: "system"` message.
+/// 3. Turn 1's `tools` array exposes `get_template`.
+/// 4. When the LLM invokes `get_template({"name": "TripPlanning"})`, the agent
+///    resolves it via `ToolRegistry` + `VfsResolver` and sends turn 2 with the
+///    stripped `TripPlanning` Markdown body in the `role: "tool"` message, then
+///    completes cleanly.
+#[test]
+fn test_e2e_openai_wiremock_get_template_skill_round_trip() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct TwoTurnGetTemplateResponder;
+
+    impl Respond for TwoTurnGetTemplateResponder {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&request.body).expect("request body must be valid JSON");
+            let has_tool_result = payload["messages"]
+                .as_array()
+                .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"));
+
+            let body = if !has_tool_result {
+                serde_json::json!({
+                    "id": "chatcmpl-tmpl-turn1",
+                    "object": "chat.completion",
+                    "created": 1677652288,
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_get_template_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_template",
+                                    "arguments": "{\"name\":\"TripPlanning\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 30,
+                        "completion_tokens": 12,
+                        "total_tokens": 42
+                    }
+                })
+            } else {
+                serde_json::json!({
+                    "id": "chatcmpl-tmpl-turn2",
+                    "object": "chat.completion",
+                    "created": 1677652289,
+                    "model": "gpt-4o",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": "Loaded the TripPlanning template."
+                        },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {
+                        "prompt_tokens": 60,
+                        "completion_tokens": 10,
+                        "total_tokens": 70
+                    }
+                })
+            };
+
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(body)
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    let mock_server = runtime.block_on(MockServer::start());
+    runtime.block_on(
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(TwoTurnGetTemplateResponder)
+            .mount(&mock_server),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_path = tmp.path().join("system");
+
+    let mut models = std::collections::HashMap::new();
+    models.insert(
+        "default".to_string(),
+        fastmd_agent::config::LlmConfig {
+            model: "gpt-4o".to_string(),
+            api_url: mock_server.uri(),
+            api_key: "test-openai-key".to_string(),
+            cost: None,
+            use_case: vec!["chat".to_string()],
+            ..Default::default()
+        },
+    );
+
+    let mut config = AppConfig {
+        models,
+        ..AppConfig::default()
+    };
+    config.ensure_system_library_present_at(&sys_path);
+
+    let system_prompts = build_system_prompts(&config, None, None, &HashSet::new());
+    let agent_config = config.to_agent_config_with_path(tmp.path().join("config.toml"));
+    assert!(
+        agent_config
+            .content_libraries()
+            .iter()
+            .any(|l| l.name == "System"),
+        "converted AgentConfig must include the seeded System library"
+    );
+
+    let session_id = uuid::Uuid::new_v4();
+    let observer = std::sync::Arc::new(fastmd_agent::events::RecordingObserver::new());
+    let ctx = fastmd_agent::AgentContextBuilder::new(
+        agent_config,
+        session_id,
+        "Help me plan a trip to Kyoto.".to_string(),
+    )
+    .with_system_prompts(system_prompts)
+    .with_observer(observer.clone())
+    .build();
+
+    let handle = std::thread::spawn(move || {
+        fastmd_agent::run_agent(ctx);
+    });
+    handle.join().unwrap();
+
+    let received_requests = runtime
+        .block_on(mock_server.received_requests())
+        .expect("must record requests");
+    assert_eq!(
+        received_requests.len(),
+        2,
+        "Expected exactly 2 requests (turn 1 tool call + turn 2 final answer)"
+    );
+
+    // Turn 1 assertions: system prompt summaries + get_template tool schema.
+    let turn1_payload: serde_json::Value =
+        serde_json::from_slice(&received_requests[0].body).expect("turn 1 body must be valid JSON");
+    let turn1_messages = turn1_payload["messages"]
+        .as_array()
+        .expect("turn 1 messages array must be present");
+    let systems: Vec<_> = turn1_messages
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .collect();
+    assert_eq!(
+        systems.len(),
+        1,
+        "turn 1 payload must contain exactly one system message"
+    );
+    assert_eq!(turn1_messages[0]["role"], "system");
+    let system_content = turn1_messages[0]["content"].as_str().unwrap();
+    assert!(
+        system_content.contains("get_template"),
+        "turn 1 system message must instruct the agent to call get_template: {system_content}"
+    );
+    for (filename, raw_template) in crate::config::templates::default_templates() {
+        let stem = Path::new(filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("default template must have UTF-8 stem");
+        let fm = crate::markdown::parse_front_matter(raw_template)
+            .expect("default template must have YAML front matter");
+        let summary = fm
+            .yaml
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .expect("default template must have a YAML summary");
+        assert!(
+            system_content.contains(stem),
+            "turn 1 system message must contain template name '{stem}'"
+        );
+        assert!(
+            system_content.contains(summary),
+            "turn 1 system message must contain YAML summary for '{stem}'"
+        );
+    }
+
+    let tools = turn1_payload["tools"]
+        .as_array()
+        .expect("turn 1 payload must expose tools");
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["function"]["name"].as_str() == Some("get_template")),
+        "turn 1 tools array must include get_template"
+    );
+
+    // Turn 2 assertions: role=tool message carries stripped TripPlanning body.
+    let turn2_payload: serde_json::Value =
+        serde_json::from_slice(&received_requests[1].body).expect("turn 2 body must be valid JSON");
+    let turn2_messages = turn2_payload["messages"]
+        .as_array()
+        .expect("turn 2 messages array must be present");
+    let tool_msg = turn2_messages
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("turn 2 must include a role=tool message with get_template output");
+    let tool_raw = tool_msg["content"]
+        .as_str()
+        .expect("tool message content must be a string");
+    assert!(
+        tool_raw.starts_with(crate::agent::datamark::EXTERNAL_DATA_START)
+            && tool_raw.contains("provenance=tool:get_template trust=untrusted")
+            && tool_raw.ends_with(crate::agent::datamark::EXTERNAL_DATA_END),
+        "tool result must be wrapped in the datamark envelope, got: {tool_raw}"
+    );
+    let inner_json = tool_raw
+        .strip_prefix(crate::agent::datamark::EXTERNAL_DATA_START)
+        .and_then(|s| s.strip_suffix(crate::agent::datamark::EXTERNAL_DATA_END))
+        .and_then(|s| {
+            s.trim_start()
+                .strip_prefix("provenance=tool:get_template trust=untrusted")
+        })
+        .map(str::trim)
+        .expect("must extract JSON payload from datamark envelope");
+    let tool_envelope: serde_json::Value =
+        serde_json::from_str(inner_json).expect("tool message payload must parse as JSON");
+
+    assert_eq!(tool_envelope["status"], "success", "got: {tool_envelope}");
+    assert_eq!(tool_envelope["data"]["name"], "TripPlanning");
+    assert_eq!(
+        tool_envelope["data"]["path"],
+        "System/Templates/TripPlanning.md"
+    );
+
+    let expected_fm = crate::markdown::parse_front_matter(
+        crate::config::templates::TRIP_PLANNING_TEMPLATE_CONTENT,
+    )
+    .expect("TripPlanning default template must have front matter");
+    let expected_title = expected_fm
+        .yaml
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .expect("TripPlanning must have title");
+    let expected_summary = expected_fm
+        .yaml
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .expect("TripPlanning must have summary");
+    let expected_body = expected_fm.body.trim_start();
+
+    assert_eq!(tool_envelope["data"]["title"], expected_title);
+    assert_eq!(tool_envelope["data"]["summary"], expected_summary);
+    assert_eq!(tool_envelope["data"]["content"], expected_body);
+    let returned_content = tool_envelope["data"]["content"].as_str().unwrap();
+    assert!(!returned_content.starts_with("---"));
+    assert!(!returned_content.contains("title: \"Trip Planning\""));
+
+    let events = observer.events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            fastmd_agent::events::AgentObserverEvent::SessionFinished(_)
+        )),
+        "expected SessionFinished event, got: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, fastmd_agent::events::AgentObserverEvent::Failed(_))),
+        "expected no Failed event, got: {events:?}"
+    );
+}

@@ -471,6 +471,33 @@ pub const FIELD_WRITE_YAML_HEADER_INPUT_TAGS: &str = "The tag list for the docum
 pub const FIELD_WRITE_YAML_HEADER_INPUT_HEADER_DATE: &str =
     "The header date as text. Use ISO format `YYYY-MM-DD` where possible.";
 
+// --- templates ---
+
+/// Tool description for `get_template`.
+pub const GET_TEMPLATE_DESCRIPTION: &str = "Get the full instructions for a template. Give the template name listed in the system context. Do not pass a virtual path. The tool returns the template name, virtual path, optional title and summary, and full Markdown content without its front-matter header.";
+
+/// `name` input field description for `get_template`.
+pub const FIELD_GET_TEMPLATE_INPUT_NAME: &str =
+    "The template name from the system context. Example: `TripPlanning`.";
+
+/// `name` response field description for `get_template`.
+pub const FIELD_GET_TEMPLATE_RESPONSE_NAME: &str = "The matched template name.";
+
+/// `path` response field description for `get_template`.
+pub const FIELD_GET_TEMPLATE_RESPONSE_PATH: &str =
+    "The virtual path of the template note. Example: `System/Templates/TripPlanning.md`.";
+
+/// `title` response field description for `get_template`.
+pub const FIELD_GET_TEMPLATE_RESPONSE_TITLE: &str =
+    "The template title from the front-matter header, if present.";
+
+/// `summary` response field description for `get_template`.
+pub const FIELD_GET_TEMPLATE_RESPONSE_SUMMARY: &str =
+    "The template summary from the front-matter header, if present.";
+
+/// `content` response field description for `get_template`.
+pub const FIELD_GET_TEMPLATE_RESPONSE_CONTENT: &str = "The full template instructions in Markdown format. The front-matter header is removed when present.";
+
 // --- weather ---
 
 pub const GET_WEATHER_DESCRIPTION: &str = "Get weather for a place. Give a city name or coordinates. Returns current conditions and a forecast for 7 days. Optionally give a date (`YYYY-MM-DD`) to filter the forecast.";

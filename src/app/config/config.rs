@@ -21,6 +21,9 @@ pub use crate::agent::config::{
 use crate::background::logs::non_empty;
 pub use crate::workspace::vfs::{VirtualPath, VirtualPathError, library_display_label};
 
+#[path = "templates.rs"]
+pub mod templates;
+
 /// Placeholder that stands in for a credential value in every `Debug` rendering
 /// of a configuration type in this module ([NFR-009]).
 const REDACTED: &str = "[REDACTED]";
@@ -464,6 +467,30 @@ impl AppConfig {
         root.join("system").join("Skills").join("Batch")
     }
 
+    /// Resolves the path to the `Templates` directory inside the system library.
+    pub fn get_templates_dir() -> PathBuf {
+        Self::get_system_library_path().join(templates::TEMPLATES_DIR_NAME)
+    }
+
+    /// Resolves the `Templates` directory at a specific root path.
+    pub fn get_templates_dir_at(root: &Path) -> PathBuf {
+        root.join("system").join(templates::TEMPLATES_DIR_NAME)
+    }
+
+    /// Ensures that the `Templates` directory exists inside the system library.
+    pub fn ensure_templates_dir() -> std::io::Result<PathBuf> {
+        let templates_dir = Self::get_templates_dir();
+        templates::create_templates_dir(&templates_dir)?;
+        Ok(templates_dir)
+    }
+
+    /// Ensures that the `Templates` directory exists at a specific root path (useful for tests).
+    pub fn ensure_templates_dir_at(root: &Path) -> std::io::Result<PathBuf> {
+        let templates_dir = Self::get_templates_dir_at(root);
+        templates::create_templates_dir(&templates_dir)?;
+        Ok(templates_dir)
+    }
+
     /// Lists all skill files present in a specified directory, sorted alphabetically by name.
     pub fn list_skill_files_in(dir: &Path) -> Vec<SkillFile> {
         if !dir.exists() || !dir.is_dir() {
@@ -492,7 +519,7 @@ impl AppConfig {
         skills
     }
 
-    /// Ensures that all folders mentioned for the system library (root, Conversations, Skills, Skills/Note, Skills/Folder, Skills/Batch) exist on disk (VFS-105).
+    /// Ensures that all folders mentioned for the system library (root, Conversations, Skills, Skills/Note, Skills/Folder, Skills/Batch, Templates) exist on disk (VFS-105).
     pub fn ensure_all_system_folders() -> std::io::Result<PathBuf> {
         let root = Self::get_system_library_path();
         Self::ensure_all_system_folders_at(&root)?;
@@ -504,6 +531,7 @@ impl AppConfig {
         std::fs::create_dir_all(root)?;
         std::fs::create_dir_all(root.join("Conversations"))?;
         Self::create_skills_dir(&root.join("Skills"))?;
+        templates::create_templates_dir(&root.join(templates::TEMPLATES_DIR_NAME))?;
         Ok(())
     }
 

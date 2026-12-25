@@ -19,6 +19,7 @@ pub(crate) mod fs;
 pub(crate) mod interaction;
 pub(crate) mod jmap;
 pub(crate) mod strings;
+pub(crate) mod templates;
 pub(crate) mod trello;
 pub(crate) mod weather;
 #[cfg(feature = "vector-search")]
@@ -37,6 +38,7 @@ pub(crate) fn default_providers() -> Vec<Arc<dyn ToolProvider>> {
     vec![
         Arc::new(fs::FilesystemProvider),
         Arc::new(yaml::YamlProvider),
+        Arc::new(templates::TemplatesProvider),
         #[cfg(feature = "vector-search")]
         Arc::new(vector_search::VectorSearchProvider),
         Arc::new(web::WebProvider),

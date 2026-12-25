@@ -38,6 +38,7 @@ pub mod question;
 pub mod registry;
 pub mod search;
 pub mod specs;
+pub mod templates;
 #[cfg(feature = "vector-search")]
 pub mod vector_search;
 pub mod vfs;
