@@ -321,6 +321,9 @@ pub struct ToolGroupsConfig {
     /// Enable or disable Trello agent tools.
     #[serde(default = "default_true")]
     pub trello: bool,
+    /// Enable or disable user-interaction tools (e.g. `ask_questions`).
+    #[serde(default = "default_true")]
+    pub interaction: bool,
 }
 
 impl Default for ToolGroupsConfig {
@@ -335,6 +338,7 @@ impl Default for ToolGroupsConfig {
             weather: true,
             browser: false,
             trello: true,
+            interaction: true,
         }
     }
 }

@@ -635,3 +635,62 @@ pub const FIELD_BROWSER_SCREENSHOT_RESPONSE_PATH: &str =
 #[cfg(feature = "browser")]
 pub const FIELD_BROWSER_SCREENSHOT_RESPONSE_BYTES: &str =
     "Size of the saved PNG screenshot file in bytes.";
+
+// --- interaction ---
+
+/// Description for the `ask_questions` tool.
+pub const ASK_QUESTIONS_DESCRIPTION: &str = "Ask the user one or more structured questions to clarify requirements or get decisions. Each question can offer single-choice options, multi-choice options, free-text input, or both. Wait for the user's response before continuing. If the response has `cancelled: true`, stop the action or ask how to proceed.";
+
+/// `title` input field description for `ask_questions`.
+pub const FIELD_ASK_QUESTIONS_INPUT_TITLE: &str =
+    "Optional short heading shown at the top of the question dialog.";
+
+/// `context` input field description for `ask_questions`.
+pub const FIELD_ASK_QUESTIONS_INPUT_CONTEXT: &str =
+    "Optional brief explanation giving background for why you ask these questions.";
+
+/// `questions` input field description for `ask_questions`.
+pub const FIELD_ASK_QUESTIONS_INPUT_QUESTIONS: &str =
+    "List of 1 to 10 questions to show the user in order.";
+
+/// `id` input field description for one question.
+pub const FIELD_QUESTION_INPUT_ID: &str =
+    "Optional unique identifier for this question. Defaults to `q1`, `q2`, and so on.";
+
+/// `question` input field description for one question.
+pub const FIELD_QUESTION_INPUT_QUESTION: &str = "The question text shown to the user.";
+
+/// `options` input field description for one question.
+pub const FIELD_QUESTION_INPUT_OPTIONS: &str = "Optional list of predefined answer choices. Omit or leave empty for a free-text-only question.";
+
+/// `allow_multiple` input field description for one question.
+pub const FIELD_QUESTION_INPUT_ALLOW_MULTIPLE: &str = "Set to `true` to let the user select multiple options (checkboxes). Set to `false` for single choice (radio buttons). Default: `false`.";
+
+/// `allow_free_text` input field description for one question.
+pub const FIELD_QUESTION_INPUT_ALLOW_FREE_TEXT: &str = "Set to `true` to show a free-text input field. Always enabled when `options` is empty. Default: `true`.";
+
+/// `free_text_placeholder` input field description for one question.
+pub const FIELD_QUESTION_INPUT_FREE_TEXT_PLACEHOLDER: &str =
+    "Optional placeholder text shown inside the free-text input field.";
+
+/// `id` output field description for one answered question.
+pub const FIELD_QUESTION_ANSWER_ID: &str = "Identifier matching the requested question.";
+
+/// `question` output field description for one answered question.
+pub const FIELD_QUESTION_ANSWER_QUESTION: &str = "Original text of the answered question.";
+
+/// `selected_options` output field description for one answered question.
+pub const FIELD_QUESTION_ANSWER_SELECTED_OPTIONS: &str =
+    "Predefined options selected by the user, in display order.";
+
+/// `free_text` output field description for one answered question.
+pub const FIELD_QUESTION_ANSWER_FREE_TEXT: &str =
+    "Trimmed free-text answer entered by the user, if any.";
+
+/// `cancelled` output field description for `ask_questions`.
+pub const FIELD_ASK_QUESTIONS_RESPONSE_CANCELLED: &str =
+    "True when the user dismissed or cancelled the prompt without submitting answers.";
+
+/// `answers` output field description for `ask_questions`.
+pub const FIELD_ASK_QUESTIONS_RESPONSE_ANSWERS: &str =
+    "Answers submitted by the user. Empty when `cancelled` is `true`.";

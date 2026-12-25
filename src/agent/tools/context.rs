@@ -5,6 +5,7 @@
 use crate::config::AgentConfig;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Tool context — composite providing tools with access to `AgentConfig`
 /// and the file event bus, plus safe virtual-path resolution via
@@ -28,6 +29,9 @@ use std::sync::Arc;
 pub struct ToolCacheExt(pub std::sync::Arc<crate::tools::registry::cache::ToolCache>);
 #[derive(Clone, Debug)]
 pub struct UuidGeneratorExt(pub std::sync::Arc<dyn crate::utils::uuid::UuidGenerator>);
+/// Extension carrying the session cancellation flag for cooperative tool abort.
+#[derive(Clone, Debug)]
+pub struct CancelFlagExt(pub Arc<AtomicBool>);
 
 #[derive(Clone, Debug)]
 pub struct ToolContext {
@@ -100,6 +104,24 @@ impl ToolContext {
         } else {
             Ok(())
         }
+    }
+
+    /// Return the session cancellation flag, defaulting to an uncancelled flag
+    /// when no [`CancelFlagExt`] was injected.
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.extensions
+            .get::<CancelFlagExt>()
+            .map(|ext| ext.0.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Return the interactive user-question gate, defaulting to
+    /// [`crate::tools::question::UnavailableQuestionGate`] when none was injected.
+    pub fn user_question_gate(&self) -> Arc<dyn crate::tools::question::UserQuestionGate> {
+        self.extensions
+            .get::<crate::tools::question::UserQuestionGateExt>()
+            .map(|ext| ext.0.clone())
+            .unwrap_or_else(|| Arc::new(crate::tools::question::UnavailableQuestionGate))
     }
 }
 

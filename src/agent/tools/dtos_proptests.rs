@@ -322,6 +322,18 @@ no_panic_on_garbage_str!(weather_get_no_panic, GetWeatherInput);
 no_panic_on_garbage_value!(slow_weather_get_value_no_panic, GetWeatherInput);
 
 // ---------------------------------------------------------------------------
+// Interactive user-question tool
+// ---------------------------------------------------------------------------
+
+no_panic_on_garbage_str!(ask_questions_no_panic, AskQuestionsInput);
+no_panic_on_garbage_value!(slow_ask_questions_value_no_panic, AskQuestionsInput);
+roundtrips_through_value!(slow_ask_questions_roundtrips, AskQuestionsInput);
+
+no_panic_on_garbage_str!(question_input_no_panic, QuestionInput);
+no_panic_on_garbage_value!(slow_question_input_value_no_panic, QuestionInput);
+roundtrips_through_value!(slow_question_input_roundtrips, QuestionInput);
+
+// ---------------------------------------------------------------------------
 // Browser tools — gated on the `browser` feature. Compiled out
 // otherwise so the sidecar stays green when the feature is off.
 // ---------------------------------------------------------------------------

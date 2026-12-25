@@ -65,6 +65,7 @@ fn test_builder_with_tool_groups_round_trip() {
         weather: false,
         browser: true,
         trello: true,
+        interaction: false,
     };
     let agent_cfg = AgentConfigBuilder::new()
         .with_tool_groups(g.clone())

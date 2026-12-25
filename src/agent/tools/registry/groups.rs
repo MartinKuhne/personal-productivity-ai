@@ -14,7 +14,7 @@ pub enum ToolGroupId {
     Mcp(String),
 }
 
-/// The eight built-in tool families. Mirrors
+/// The built-in tool families. Mirrors
 /// [`ToolGroupsConfig`](crate::config::ToolGroupsConfig).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InternalToolGroup {
@@ -27,6 +27,7 @@ pub enum InternalToolGroup {
     CsvDb,
     Weather,
     Trello,
+    Interaction,
 }
 
 impl InternalToolGroup {
@@ -42,6 +43,7 @@ impl InternalToolGroup {
             Self::CsvDb => "CSV Database",
             Self::Weather => "Weather",
             Self::Trello => "Trello",
+            Self::Interaction => "Interaction",
         }
     }
 }

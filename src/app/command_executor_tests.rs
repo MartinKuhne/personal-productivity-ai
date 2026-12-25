@@ -1366,6 +1366,9 @@ fn set_tool_group_enabled_toggles_every_internal_group() {
         ("CsvDb", InternalToolGroup::CsvDb, |g| g.csv_db),
         ("Weather", InternalToolGroup::Weather, |g| g.weather),
         ("Trello", InternalToolGroup::Trello, |g| g.trello),
+        ("Interaction", InternalToolGroup::Interaction, |g| {
+            g.interaction
+        }),
     ];
 
     for (name, group, read) in cases {

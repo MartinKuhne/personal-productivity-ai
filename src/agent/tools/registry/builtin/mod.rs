@@ -16,6 +16,7 @@ pub(crate) mod caldav;
 pub(crate) mod carddav;
 pub(crate) mod csv;
 pub(crate) mod fs;
+pub(crate) mod interaction;
 pub(crate) mod jmap;
 pub(crate) mod strings;
 pub(crate) mod trello;
@@ -45,6 +46,7 @@ pub(crate) fn default_providers() -> Vec<Arc<dyn ToolProvider>> {
         Arc::new(csv::CsvProvider),
         Arc::new(weather::WeatherProvider),
         Arc::new(trello::TrelloProvider),
+        Arc::new(interaction::InteractionProvider),
         #[cfg(feature = "browser")]
         Arc::new(browser::BrowserProvider),
     ]

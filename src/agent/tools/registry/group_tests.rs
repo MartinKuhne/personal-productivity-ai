@@ -139,6 +139,7 @@ fn internal_tool_group_display_name_all_arms() {
         (InternalToolGroup::CsvDb, "CSV Database"),
         (InternalToolGroup::Weather, "Weather"),
         (InternalToolGroup::Trello, "Trello"),
+        (InternalToolGroup::Interaction, "Interaction"),
     ];
     for (group, expected) in cases {
         assert_eq!(group.display_name(), expected);
