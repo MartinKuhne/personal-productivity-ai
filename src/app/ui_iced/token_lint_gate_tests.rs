@@ -64,7 +64,9 @@ use crate::ui_iced::token_lint_gate::{
 /// 166 after adding `config/templates.rs`.
 /// 167 after adding `ui_iced/timer.rs` (non-blocking min-heap timer; no
 /// colours or visual scalars).
-const PIN_APP_FILES_SCANNED: usize = 167;
+/// 168 after adding `ui_iced/pointer_area.rs` (zero-message pointer tracking
+/// and press-coordinate widgets; no colours or visual scalars).
+const PIN_APP_FILES_SCANNED: usize = 168;
 /// Files treated as the app's colour-definition layer.
 const PIN_APP_RULE_A_FILES: usize = 1;
 /// Files under the app's visual scope, i.e. everything in `ui_iced/`.
@@ -87,7 +89,9 @@ const PIN_APP_RULE_A_FILES: usize = 1;
 /// 50 after `ui_iced/ask_questions_dialog.rs` landed in the visual scope with
 /// no violations.
 /// 51 after `ui_iced/timer.rs` landed in the visual scope with no violations.
-const PIN_APP_RULE_B_FILES: usize = 51;
+/// 52 after `ui_iced/pointer_area.rs` landed in the visual scope with no
+/// violations.
+const PIN_APP_RULE_B_FILES: usize = 52;
 /// Colour constructors found inside `ui/theme.rs`.
 ///
 /// The anti-vacuity half of Rule A: without this, "zero colour literals

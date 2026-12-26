@@ -46,6 +46,8 @@
 #[path = "options_dialog_tests.rs"]
 mod tests;
 
+use std::sync::{Arc, OnceLock};
+
 use iced::widget::{Column, Row, Space, container, mouse_area, rule, scrollable, text};
 use iced::{Alignment, Background, Element, Length, Size};
 
@@ -537,29 +539,42 @@ fn with_library(draft: &mut OptionsDraft, edit: impl FnOnce(&mut ContentLibraryD
 // ---------------------------------------------------------------------------
 
 /// Everything the Options card renders.
-#[derive(Debug)]
+///
+/// The draft and radio model sit behind `Arc` so the closed/empty snapshot
+/// ([`Self::empty`]) is memoized in a `OnceLock` and repeated calls during
+/// `update()` are O(1) without constructing `AppConfig::default()`.
+#[derive(Clone, Debug)]
 pub struct OptionsDialogViewModel {
     /// The working draft.
-    pub draft: OptionsDraft,
+    pub draft: Arc<OptionsDraft>,
     /// Whether secret inputs are shown in clear text.
     pub secret_revealed: bool,
     /// Radio model backing the General table-width strategy group.
-    pub strategy_radio_model: RadioGroupModel<DeficitStrategy>,
+    pub strategy_radio_model: Arc<RadioGroupModel<DeficitStrategy>>,
 }
 
 impl OptionsDialogViewModel {
-    /// The snapshot used while the dialog is closed.
+    /// Returns a borrowed reference to the process-cached empty snapshot.
+    #[must_use]
+    pub fn cached_empty() -> &'static Self {
+        static EMPTY: OnceLock<OptionsDialogViewModel> = OnceLock::new();
+        EMPTY.get_or_init(|| {
+            Self::from_draft(OptionsDraft::from_config(&AppConfig::default()), false)
+        })
+    }
+
+    /// The snapshot used while the dialog is closed (O(1) via `OnceLock`).
     #[must_use]
     pub fn empty() -> Self {
-        Self::from_draft(OptionsDraft::from_config(&AppConfig::default()), false)
+        Self::cached_empty().clone()
     }
 
     /// Snapshot a draft.
     #[must_use]
     pub fn from_draft(draft: OptionsDraft, secret_revealed: bool) -> Self {
-        let strategy_radio_model = strategy_radio_model(draft.table_width_strategy);
+        let strategy_radio_model = Arc::new(strategy_radio_model(draft.table_width_strategy));
         Self {
-            draft,
+            draft: Arc::new(draft),
             secret_revealed,
             strategy_radio_model,
         }

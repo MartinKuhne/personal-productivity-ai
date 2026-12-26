@@ -1418,9 +1418,10 @@ fn actions_cell(row: &ToolGroupRow) -> Element<'static, Message> {
         None => Space::new().width(Length::Shrink).into(),
     };
 
+    let row_key = row_focus_key(&row.id);
     let buttons = row_actions(row).into_iter().fold(
         Row::<Message>::new().spacing(space::SM),
-        |buttons, action| buttons.push(action_button(&action)),
+        |buttons, action| buttons.push(action_button(&row_key, &action)),
     );
 
     cell_in_row(
@@ -1430,8 +1431,16 @@ fn actions_cell(row: &ToolGroupRow) -> Element<'static, Message> {
     )
 }
 
+/// Returns a collision-free focus-id segment for `id`.
+fn row_focus_key(id: &ToolGroupId) -> String {
+    match id {
+        ToolGroupId::Internal(group) => format!("internal.{}", group.display_name()),
+        ToolGroupId::Mcp(name) => format!("mcp.{name}"),
+    }
+}
+
 /// One action button, variant chosen by what the action costs the user.
-fn action_button(action: &ToolAction) -> Element<'static, Message> {
+fn action_button(row_id: &str, action: &ToolAction) -> Element<'static, Message> {
     let variant = if action.label == strings::TOOLS_FORGET {
         ButtonVariant::Danger
     } else {
@@ -1442,29 +1451,27 @@ fn action_button(action: &ToolAction) -> Element<'static, Message> {
         variant,
         action.label,
         action.press.clone().unwrap_or_else(dismiss_message),
-        action_focus_id(action.label),
+        action_focus_id(row_id, action.label),
         action.is_enabled(),
     )
 }
 
-/// The stable focus id for an action label.
+/// The stable focus id for a `(row_id, action)` pair.
 ///
-/// Ids are derived from the label rather than the row so the same control
-/// keeps the same id across rebuilds. Two live buttons never share one id
-/// because a row renders each label at most once — `Restart`,
-/// `Authenticate` / `Authenticating…` and `Forget` are distinct labels —
-/// and the dialog shows one table.
+/// Scoped per row so multiple rows showing the same action label (such as
+/// `Restart` or `Authenticate`) never collide on `FocusId` (AGENTS §5).
 #[must_use]
-pub fn action_focus_id(label: &str) -> &'static str {
-    if label == strings::TOOLS_FORGET {
-        "tools.action.forget"
+pub fn action_focus_id(row_id: &str, label: &str) -> String {
+    let suffix = if label == strings::TOOLS_FORGET {
+        "forget"
     } else if label == strings::TOOLS_RESTART {
-        "tools.action.restart"
+        "restart"
     } else if label == strings::TOOLS_AUTH_BUTTON {
-        "tools.action.authenticate"
+        "authenticate"
     } else {
-        "tools.action.running"
-    }
+        "running"
+    };
+    format!("tools.action.{row_id}.{suffix}")
 }
 
 /// A footer-width framework button carrying `label`, **before** its enabled
@@ -1483,7 +1490,7 @@ fn footer_button_widget(
     variant: ButtonVariant,
     label: impl Into<String>,
     on_press: Message,
-    focus_id: &'static str,
+    focus_id: impl Into<hoarfrost::focus::FocusId>,
 ) -> Button<'static, Message> {
     let content = Column::new()
         .width(Length::Fixed(
@@ -1513,7 +1520,7 @@ fn footer_button(
     variant: ButtonVariant,
     label: impl Into<String>,
     on_press: Message,
-    focus_id: &'static str,
+    focus_id: impl Into<hoarfrost::focus::FocusId>,
     enabled: bool,
 ) -> Element<'static, Message> {
     let button = footer_button_widget(variant, label, on_press, focus_id);
@@ -1613,6 +1620,26 @@ pub fn modal_frame() -> ModalFrame {
 /// that left the 16px grip would otherwise freeze, and releasing outside the
 /// card would land on the scrim and dismiss the very card being resized.
 /// The lane is mounted for no other frame.
+/// Returns the full-area resize capture layer for the Tools modal when
+/// `resizing` is `true`, or a zero-size non-capturing `Space` otherwise.
+#[must_use]
+pub fn resize_capture_layer(resizing: bool) -> Element<'static, Message> {
+    if resizing {
+        modal_resize_capture_layer(
+            TOOLS_RESIZE_CAPTURE_ID,
+            |at| Message::Tools(ToolsDialogMessage::ResizeMoved { at }),
+            Message::Tools(ToolsDialogMessage::ResizeReleased),
+        )
+    } else {
+        // Non-void `Shrink` container so `Stack::push` retains slot 1 and
+        // `Tree::diff` always matches child 0 (`modal_centered`) stably.
+        container(Space::new())
+            .width(Length::Shrink)
+            .height(Length::Shrink)
+            .into()
+    }
+}
+
 #[must_use]
 pub fn tools_modal(
     view_model: &ToolsDialogViewModel,
@@ -1626,21 +1653,13 @@ pub fn tools_modal(
         dismiss_message(),
     );
 
-    if !resizing {
-        return modal;
-    }
-
-    stack(vec![
-        modal,
-        modal_resize_capture_layer(
-            TOOLS_RESIZE_CAPTURE_ID,
-            |at| Message::Tools(ToolsDialogMessage::ResizeMoved { at }),
-            Message::Tools(ToolsDialogMessage::ResizeReleased),
-        ),
-    ])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    // Always keep a stable 2-child `Stack` structure so toggling `resizing`
+    // never flips child 0's tag between `MouseArea` and `Stack`, preserving
+    // `TOOLS_LIST_ID` scroll state across `Tree::diff`.
+    stack(vec![modal, resize_capture_layer(resizing)])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 /// The size a pointer at `pointer` asks a **centred** card for.

@@ -173,6 +173,7 @@ pub mod os_shell;
 pub mod overlay;
 pub mod panels;
 pub mod persisted;
+pub mod pointer_area;
 pub mod render;
 pub mod search;
 pub mod subscription;

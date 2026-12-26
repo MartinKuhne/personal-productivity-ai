@@ -1441,3 +1441,11 @@ fn the_card_keeps_the_modal_rhythm_every_other_dialog_uses() {
          {expected}px (two space.sm gaps either side of a hairline rule)",
     );
 }
+
+#[test]
+fn cached_empty_returns_stable_static_reference() {
+    assert!(std::ptr::eq(
+        BatchDialogViewModel::cached_empty(),
+        BatchDialogViewModel::cached_empty()
+    ));
+}

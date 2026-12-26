@@ -28,7 +28,7 @@ fn known_vm() -> AboutViewModel {
         commit_hash: "0123456789abcdef0123456789abcdef01234567",
         commit_short_hash: "01234567",
         build_date: "2026-10-18",
-        license_text: "MIT License\n\nPermission is hereby granted.\n\nThe rest.".to_string(),
+        license_text: Arc::from("MIT License\n\nPermission is hereby granted.\n\nThe rest."),
     }
 }
 
@@ -955,4 +955,18 @@ fn apply_first_run_auto_show_opens_and_records() {
         "0.2.0"
     ));
     assert!(!dialogs.about_dialog_open);
+}
+
+#[test]
+fn from_build_memoizes_license_arc_across_calls() {
+    let first = AboutViewModel::from_build();
+    let second = AboutViewModel::from_build();
+    assert!(
+        Arc::ptr_eq(&first.license_text, &second.license_text),
+        "repeated AboutViewModel::from_build() calls must share memoized license_text"
+    );
+    assert!(std::ptr::eq(
+        AboutViewModel::shared_from_build(),
+        AboutViewModel::shared_from_build()
+    ));
 }

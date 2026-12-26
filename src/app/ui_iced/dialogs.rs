@@ -90,10 +90,13 @@
 //! Unit tests live in the sibling `dialogs_tests.rs` sidecar.
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{Column, container, mouse_area, scrollable, space, text};
 use iced::{Alignment, Background, Element, Length, Padding, Point, Rectangle, Size};
+
+use hoarfrost::composite::virtual_list::{DEFAULT_OVERSCAN_ROWS, VirtualMetrics};
 
 use hoarfrost::geometry::anchor::{self, Anchor};
 use hoarfrost::surface::input_dialog::{
@@ -113,6 +116,7 @@ use hoarfrost::widget::text_input_model::TextInputModel;
 
 use crate::ui::strings;
 use crate::ui::theme::Palette;
+use crate::ui_iced::logs::ScrollSnapshot;
 use crate::ui_iced::message::{DialogMessage, Message};
 use crate::ui_iced::overlay::modal_at;
 use crate::utils::path::is_safe_basename;
@@ -1132,25 +1136,69 @@ fn dialog_field_emit(emission: TextInputEmission) -> Option<Message> {
     }
 }
 
+/// Computes the realized row range plus top and bottom spacer heights for the
+/// virtualized move-destination folder list via [`VirtualMetrics`].
+///
+/// Purity: pure function of `total_rows` and `scroll`.
+#[must_use]
+pub fn move_virtual_window(
+    total_rows: usize,
+    scroll: Option<ScrollSnapshot>,
+) -> (Range<usize>, f32, f32) {
+    if total_rows == 0 {
+        return (0..0, 0.0, 0.0);
+    }
+    let list_height = folder_list_height(total_rows);
+    let offset_y = scroll.map_or(0.0, |s| s.offset_y.max(0.0));
+    let viewport_height = scroll
+        .filter(|s| s.viewport_height.is_finite() && s.viewport_height > 0.0)
+        .map_or(list_height, |s| s.viewport_height);
+    let metrics = VirtualMetrics::with_row_height(
+        total_rows,
+        MOVE_ROW_HEIGHT,
+        viewport_height,
+        DEFAULT_OVERSCAN_ROWS,
+    );
+    let range = metrics.realized_range(offset_y);
+    let top_spacer = (range.start as f32 * MOVE_ROW_HEIGHT).max(0.0);
+    let bottom_spacer = (total_rows.saturating_sub(range.end) as f32 * MOVE_ROW_HEIGHT).max(0.0);
+    (range, top_spacer, bottom_spacer)
+}
+
 /// The move card: title, prompt, destination picker, error line, buttons.
 fn move_card<'a>(state: &'a DialogState, intent: ButtonIntent) -> Element<'a, Message> {
-    let rows =
-        state
-            .destinations()
-            .iter()
-            .fold(Column::<Message>::new().spacing(0.0), |rows, dest| {
-                let selected = state.selected_destination() == Some(dest.path.as_path());
-                rows.push(destination_row(&dest.path, &dest.label, selected))
-            });
+    move_card_virtual(state, intent, None)
+}
+
+/// Renders the move card with virtualized destination rows driven by `scroll`.
+#[must_use]
+pub fn move_card_virtual<'a>(
+    state: &'a DialogState,
+    intent: ButtonIntent,
+    scroll: Option<ScrollSnapshot>,
+) -> Element<'a, Message> {
+    let destinations = state.destinations();
+    let (range, top_spacer, bottom_spacer) = move_virtual_window(destinations.len(), scroll);
+
+    let mut rows = Column::<Message>::new().spacing(0.0);
+    if top_spacer > 0.0 {
+        rows = rows.push(space::Space::new().height(Length::Fixed(top_spacer)));
+    }
+    for dest in &destinations[range] {
+        let selected = state.selected_destination() == Some(dest.path.as_path());
+        rows = rows.push(destination_row(&dest.path, &dest.label, selected));
+    }
+    if bottom_spacer > 0.0 {
+        rows = rows.push(space::Space::new().height(Length::Fixed(bottom_spacer)));
+    }
+
     // Content-sized up to the §4.5.1 maximum, so a three-destination move
     // dialog is a three-row list rather than a 200px box with two rows in
     // it. The same `folder_list_height` drives the card's own size, so
     // the anchor clamp cannot drift from the rendered list.
     let list = scrollable(rows)
         .id(DIALOG_MOVE_LIST_ID)
-        .height(Length::Fixed(folder_list_height(
-            state.destinations().len(),
-        )));
+        .height(Length::Fixed(folder_list_height(destinations.len())));
 
     card_body(
         card_title(strings::MOVE_FILE_WINDOW),

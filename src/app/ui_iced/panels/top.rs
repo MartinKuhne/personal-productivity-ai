@@ -109,6 +109,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use iced::widget::{Row, container, pick_list, rule, text};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Size};
@@ -799,7 +800,8 @@ pub struct TopBarViewModel {
     /// Number of files discovered by the indexer.
     pub file_count: usize,
     /// Tag-filter options: "All" first, then every known tag.
-    pub tag_options: Vec<TagFilterOption>,
+    /// Shared behind `Arc<[TagFilterOption]>` to avoid cloning inside `top_bar`.
+    pub tag_options: Arc<[TagFilterOption]>,
     /// The tag filter currently applied, `None` = show all files.
     pub selected_tag: Option<String>,
     /// Chat-capable models listed in the Chat models submenu, name-sorted.
@@ -830,7 +832,21 @@ impl TopBarViewModel {
     /// use case, fall back to every configured model when none do, then
     /// sort by name.
     pub fn from_app(app: &FastMdApp) -> Self {
-        let tag_options = std::iter::once(TagFilterOption::all())
+        let show_background_logs = app
+            .orchestrator
+            .background_manager
+            .lock()
+            .map(|guard| guard.show_background_logs)
+            .unwrap_or(false);
+        Self::from_app_with_logs_visible(app, show_background_logs)
+    }
+
+    /// Lock-free variant of [`Self::from_app`] accepting the pre-read
+    /// `show_background_logs` flag (from `background_manager.visible_handle()`)
+    /// so building [`TopBarViewModel`] never acquires the background-log mutex.
+    #[must_use]
+    pub fn from_app_with_logs_visible(app: &FastMdApp, show_background_logs: bool) -> Self {
+        let tag_options: Arc<[TagFilterOption]> = std::iter::once(TagFilterOption::all())
             .chain(
                 app.tags()
                     .all_tags()
@@ -883,12 +899,7 @@ impl TopBarViewModel {
             chat_models,
             current_chat_model: app.config().current_chat_model_key(),
             current_strategy: app.config().deficit_strategy(),
-            show_background_logs: app
-                .orchestrator
-                .background_manager
-                .lock()
-                .map(|guard| guard.show_background_logs)
-                .unwrap_or(false),
+            show_background_logs,
             show_agent_debug: app.orchestrator.agent_panel_state.show_debug_window,
             chatgpt_oauth_configured,
             chatgpt_signed_in,
@@ -1020,7 +1031,7 @@ pub fn top_bar(view_model: &TopBarViewModel) -> Element<'_, Message> {
     .font(indexing_status_font(view_model.indexing_finished));
 
     let tag_filter: Element<'_, Message> = pick_list(
-        view_model.tag_options.clone(),
+        Arc::clone(&view_model.tag_options),
         view_model.selected_tag_option(),
         |option| Message::Command(option.command()),
     )

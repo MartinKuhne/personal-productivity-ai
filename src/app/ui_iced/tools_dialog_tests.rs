@@ -2097,7 +2097,10 @@ fn an_in_flight_auth_action_stays_visible_and_inert() {
         .find(|a| a.label == strings::TOOLS_AUTH_RUNNING)
         .expect("an in-progress row must show the running label");
     assert!(!running.is_enabled());
-    assert_eq!(action_focus_id(running.label), "tools.action.running");
+    assert_eq!(
+        action_focus_id("mcp.srv", running.label),
+        "tools.action.mcp.srv.running"
+    );
 }
 
 /// Each action label maps to a distinct stable focus id, so no two live
@@ -2105,10 +2108,10 @@ fn an_in_flight_auth_action_stays_visible_and_inert() {
 #[test]
 fn every_action_label_maps_to_its_own_focus_id() {
     let ids = [
-        action_focus_id(strings::TOOLS_FORGET),
-        action_focus_id(strings::TOOLS_RESTART),
-        action_focus_id(strings::TOOLS_AUTH_BUTTON),
-        action_focus_id(strings::TOOLS_AUTH_RUNNING),
+        action_focus_id("mcp.srv", strings::TOOLS_FORGET),
+        action_focus_id("mcp.srv", strings::TOOLS_RESTART),
+        action_focus_id("mcp.srv", strings::TOOLS_AUTH_BUTTON),
+        action_focus_id("mcp.srv", strings::TOOLS_AUTH_RUNNING),
     ];
     let mut unique = ids.to_vec();
     unique.sort();
@@ -2561,4 +2564,101 @@ fn the_tools_cell_cap_is_the_narrowest_cards_inner_width_less_a_column_floor() {
         TOOLS_CELL_MAX_WIDTH < inner_width(EDITOR_WIDTH_MIN),
         "the cap must leave room for the five hugging columns inside the narrowest card"
     );
+}
+
+/// Regression test (`[RUST-005]`): multiple failing tool rows render `Restart`
+/// / `Authenticate` / `Forget` buttons simultaneously, so focus ids must be
+/// scoped per `(row_id, action)` and must not collide across rows.
+#[test]
+fn action_focus_ids_do_not_collide_across_rows() {
+    let row_a = auth_failing_row("alpha");
+    let row_b = auth_failing_row("beta");
+
+    let mut seen = std::collections::HashSet::new();
+    for row in [&row_a, &row_b] {
+        let key = row_focus_key(&row.id);
+        for action in row_actions(row) {
+            let focus_id = action_focus_id(&key, action.label);
+            assert!(
+                seen.insert(focus_id.clone()),
+                "duplicate focus id from action_focus_id: {focus_id}"
+            );
+        }
+    }
+
+    // Also verify rendered focus ids inside two rows actually differ in the
+    // widget tree via the focusable selector API.
+    let mut seen_rendered = std::collections::HashSet::new();
+    let mut model = ToolsDialogViewModel::default();
+    model.rows = vec![row_a, row_b];
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        RESIZE_VIEWPORT,
+        tools_modal(&model, RESIZE_VIEWPORT, None, false),
+    );
+    let mut restart_ids = Vec::new();
+    let _ = ui.find(|candidate: Candidate<'_>| {
+        if let Candidate::Focusable { id, .. } = candidate {
+            let s = format!("{id:?}");
+            if s.contains("restart") {
+                restart_ids.push(s);
+            }
+        }
+        None::<()>
+    });
+    assert!(
+        restart_ids.len() >= 2,
+        "expected at least two Restart action buttons, got {restart_ids:?}"
+    );
+    for id in &restart_ids {
+        assert!(
+            seen_rendered.insert(id.clone()),
+            "duplicate FocusId detected across tool rows: {id} in {restart_ids:?}"
+        );
+    }
+}
+
+/// Regression test (`[RUST-005]`): toggling `resizing` on `tools_modal` must
+/// keep child 0's widget tag stable so iced's `Tree::diff` never wipes
+/// `TOOLS_LIST_ID` scroll state when a resize starts or ends.
+#[test]
+fn tools_modal_keeps_root_modal_tag_stable_across_resize_toggle() {
+    let model = model_with_rows(30);
+    let viewport = Size::new(900.0, 500.0);
+
+    let idle_el = tools_modal(&model, viewport, None, false);
+    let resizing_el = tools_modal(&model, viewport, Some(Size::new(720.0, 400.0)), true);
+
+    let mut idle_tree = iced_test::core::widget::Tree::new(idle_el.as_widget());
+    let mut resizing_tree = iced_test::core::widget::Tree::new(resizing_el.as_widget());
+
+    // Both states must share the same root tag and child-0 tag so `Tree::diff`
+    // matches `modal_centered` instead of rebuilding the entire subtree.
+    assert_eq!(
+        idle_el.as_widget().tag(),
+        resizing_el.as_widget().tag(),
+        "root widget tag must stay stable across resizing toggle"
+    );
+    assert_eq!(
+        idle_tree.children.len(),
+        resizing_tree.children.len(),
+        "root Stack child count must stay stable across resizing toggle \
+         (got idle={} vs resizing={})",
+        idle_tree.children.len(),
+        resizing_tree.children.len()
+    );
+    assert_eq!(
+        idle_tree.children[0].tag, resizing_tree.children[0].tag,
+        "child 0 tag must stay stable across resizing toggle so TOOLS_LIST_ID \
+         scroll state is not wiped by Tree::diff"
+    );
+
+    // Also verify `Tree::diff` preserves the exact child 0 subtree node count
+    // and tags when transitioning idle -> resizing -> idle.
+    let before_list_tag = idle_tree.children[0].children.len();
+    idle_tree.diff(resizing_el.as_widget());
+    assert_eq!(idle_tree.children[0].children.len(), before_list_tag);
+    idle_tree.diff(idle_el.as_widget());
+    assert_eq!(idle_tree.children[0].children.len(), before_list_tag);
+    let _ = &mut resizing_tree;
 }

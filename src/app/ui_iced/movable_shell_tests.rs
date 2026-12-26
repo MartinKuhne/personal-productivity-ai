@@ -420,3 +420,48 @@ fn the_shell_is_sized_to_the_host_geometry_and_mounts_its_content() {
          {content:?} inside card {card:?}"
     );
 }
+
+/// Regression test (`[RUST-005]`): both movable utility cards can be open at
+/// once, so their title-bar `Close ×` buttons must carry distinct `FocusId`s
+/// scoped per [`MovableCard`].
+#[test]
+fn close_button_focus_ids_are_distinct_per_movable_card() {
+    let logs_close = close_action(MovableCard::Logs);
+    let debug_close = close_action(MovableCard::AgentDebug);
+
+    assert_ne!(
+        logs_close.focus_id(),
+        debug_close.focus_id(),
+        "Logs and AgentDebug close buttons must not collide on FocusId"
+    );
+    assert_eq!(logs_close.focus_id().as_str(), "movable.logs.close");
+    assert_eq!(debug_close.focus_id().as_str(), "movable.agent_debug.close");
+}
+
+#[test]
+fn idle_hover_over_title_bar_and_resize_grip_emits_zero_messages() {
+    use crate::ui_iced::message::Message;
+    use iced::{Event, mouse};
+
+    let host = host(680.0, 440.0, viewport());
+    let mut sim: iced_test::Simulator<'_, Message, iced::Theme, iced::Renderer> =
+        iced_test::simulator(shell_for(&host));
+
+    let title_point = Point::new(120.0, 14.0);
+    let grip_point = painted_grip_bounds(&mut sim).center();
+
+    sim.point_at(title_point);
+    let _ = sim.simulate([Event::Mouse(mouse::Event::CursorMoved {
+        position: title_point,
+    })]);
+    sim.point_at(grip_point);
+    let _ = sim.simulate([Event::Mouse(mouse::Event::CursorMoved {
+        position: grip_point,
+    })]);
+
+    let messages: Vec<Message> = sim.into_messages().collect();
+    assert!(
+        messages.is_empty(),
+        "idle hover over movable card title bar / resize grip must emit zero messages, got {messages:?}"
+    );
+}
