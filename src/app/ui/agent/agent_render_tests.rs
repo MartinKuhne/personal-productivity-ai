@@ -51,6 +51,25 @@ fn test_format_result_error() {
     assert!(msg.contains("Error"));
     assert!(msg.contains("read_note"));
     assert!(msg.contains("not found"));
+
+    let val: serde_json::Value = serde_json::from_str(result).unwrap();
+    assert_eq!(format_tool_result_value("read_note", &val), msg);
+}
+
+#[test]
+fn test_format_tool_result_value_matches_string_path() {
+    let val = serde_json::json!({"status": "success", "data": {"size_bytes": 128}});
+    let raw = val.to_string();
+    assert_eq!(
+        format_tool_result_value("create_note", &val),
+        format_tool_result_message("create_note", &raw)
+    );
+
+    let short = serde_json::Value::String("ok".to_string());
+    assert_eq!(
+        format_tool_result_value("custom_tool", &short),
+        format_tool_result_message("custom_tool", "ok")
+    );
 }
 
 #[test]

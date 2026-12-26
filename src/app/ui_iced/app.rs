@@ -87,7 +87,7 @@ use crate::ui_iced::editor::EditorViewModel;
 use crate::ui_iced::find_dialog::FindDialogViewModel;
 use crate::ui_iced::fonts;
 use crate::ui_iced::layout;
-use crate::ui_iced::logs::{BackgroundLogsViewModel, ScrollSnapshot};
+use crate::ui_iced::logs::{BackgroundLogsCache, BackgroundLogsViewModel, ScrollSnapshot};
 use crate::ui_iced::menu_surface::{refusal_label, refusal_row};
 use crate::ui_iced::message::{BootMessage, Message, WindowMessage};
 use crate::ui_iced::options_dialog::{OptionsDialogState, OptionsDialogViewModel};
@@ -199,6 +199,9 @@ pub struct AppState {
     /// Cached parsed turns for the right-pane agent transcript, refreshed only
     /// when `agent_transcript.content` changes.
     pub transcript_cache: AgentTranscriptCache,
+    /// Cached filtered background log rows paired with lock-free visibility and
+    /// revision atomics.
+    pub logs_cache: BackgroundLogsCache,
     /// Reducer-owned floating-window state.
     pub overlay: OverlayState,
 }
@@ -302,9 +305,10 @@ impl AppState {
     pub fn rebuild_view_models(&mut self) {
         self.models = ViewModels::from_app_cached(
             &self.app,
-            &self.overlay,
+            &mut self.overlay,
             &mut self.skill_cache,
             &mut self.transcript_cache,
+            &mut self.logs_cache,
         );
         self.overlay.find_open = self.models.find.open;
         self.refresh_document_cache();
@@ -1903,29 +1907,54 @@ impl ViewModels {
     pub fn from_app(app: &FastMdApp, overlay: &OverlayState) -> Self {
         let folder_skills = crate::ui_iced::panels::left::folder_skill_files(app);
         let note_skills = crate::ui_iced::panels::left::note_skill_files(app);
-        let turns = crate::ui_iced::agent::panel_state::turns_from_content(
-            &app.orchestrator.agent_transcript.content,
+        let turns = crate::ui_iced::agent::panel_state::share_turns(
+            crate::ui_iced::agent::panel_state::turns_from_content(
+                &app.orchestrator.agent_transcript.content,
+            ),
         );
-        Self::build(app, overlay, folder_skills, note_skills, turns)
+        let mut scratch_debug = overlay.debug.clone();
+        let mut scratch_logs = BackgroundLogsCache::default();
+        Self::build(
+            app,
+            overlay,
+            &mut scratch_debug,
+            &mut scratch_logs,
+            folder_skills,
+            note_skills,
+            turns,
+        )
     }
 
-    /// Snapshots every view-model off `app`, reusing `skill_cache` and
-    /// `transcript_cache` to avoid filesystem scans and transcript re-parsing
-    /// on unrelated updates.
+    /// Snapshots every view-model off `app`, reusing `skill_cache`,
+    /// `transcript_cache`, and `logs_cache` to avoid filesystem scans,
+    /// transcript re-parsing, deep clones, and closed-Logs mutex locking.
     #[must_use]
     pub fn from_app_cached(
         app: &FastMdApp,
-        overlay: &OverlayState,
+        overlay: &mut OverlayState,
         skill_cache: &mut SkillListingCache,
         transcript_cache: &mut AgentTranscriptCache,
+        logs_cache: &mut BackgroundLogsCache,
     ) -> Self {
         let (folder_skills, note_skills) = skill_cache.resolve(app);
         let folder_skills = folder_skills.to_vec();
         let note_skills = note_skills.to_vec();
-        let turns = transcript_cache
-            .get_or_parse(&app.orchestrator.agent_transcript.content)
-            .to_vec();
-        Self::build(app, overlay, folder_skills, note_skills, turns)
+        let turns = transcript_cache.get_or_parse_with_revision(
+            app.orchestrator.agent_transcript.content_revision,
+            &app.orchestrator.agent_transcript.content,
+        );
+        let mut debug = std::mem::take(&mut overlay.debug);
+        let models = Self::build(
+            app,
+            overlay,
+            &mut debug,
+            logs_cache,
+            folder_skills,
+            note_skills,
+            turns,
+        );
+        overlay.debug = debug;
+        models
     }
 
     /// Shared view-model assembly given pre-resolved skill listings and parsed
@@ -1933,9 +1962,11 @@ impl ViewModels {
     fn build(
         app: &FastMdApp,
         overlay: &OverlayState,
+        debug_state: &mut AgentDebugWindowState,
+        logs_cache: &mut BackgroundLogsCache,
         folder_skills: Vec<SkillFile>,
         note_skills: Vec<SkillFile>,
-        turns: Vec<crate::ui_iced::agent::panel_state::TranscriptTurn>,
+        turns: std::sync::Arc<Vec<crate::ui_iced::agent::panel_state::TranscriptTurn>>,
     ) -> Self {
         let mut left =
             LeftPanelViewModel::from_app_with_skills(app, folder_skills, note_skills.clone());
@@ -1953,8 +1984,7 @@ impl ViewModels {
         let agent = AgentPanelViewModel::from_app_with_turns(app, turns)
             .with_thinking_expanded(overlay.thinking_expanded);
 
-        let mut debug = AgentDebugViewModel::from_app(app);
-        debug.expanded = overlay.debug.expanded_ids().clone();
+        let debug = AgentDebugViewModel::from_app_cached(app, debug_state, overlay.debug_scroll);
 
         let batch = if overlay.batch.is_open() {
             overlay.batch.model().clone()
@@ -1990,7 +2020,7 @@ impl ViewModels {
             left,
             center,
             agent,
-            logs: BackgroundLogsViewModel::from_app(app),
+            logs: logs_cache.resolve(&app.orchestrator.background_manager, overlay.logs_scroll),
             debug,
             tools,
             options,
@@ -2040,6 +2070,7 @@ impl core::fmt::Debug for AppState {
             .field("models", &self.models)
             .field("skill_cache", &self.skill_cache)
             .field("transcript_cache", &self.transcript_cache)
+            .field("logs_cache", &self.logs_cache)
             .field("overlay", &self.overlay)
             .finish()
     }
@@ -2340,11 +2371,17 @@ pub fn build_state(
     // The view-model half is seeded here so `view` is renderable from the
     // very first frame; every later frame re-snapshots it at the end of
     // `update`.
-    let overlay = OverlayState::default();
+    let mut overlay = OverlayState::default();
     let mut skill_cache = SkillListingCache::default();
     let mut transcript_cache = AgentTranscriptCache::default();
-    let models =
-        ViewModels::from_app_cached(&app, &overlay, &mut skill_cache, &mut transcript_cache);
+    let mut logs_cache = BackgroundLogsCache::default();
+    let models = ViewModels::from_app_cached(
+        &app,
+        &mut overlay,
+        &mut skill_cache,
+        &mut transcript_cache,
+        &mut logs_cache,
+    );
 
     AppState {
         app,
@@ -2359,6 +2396,7 @@ pub fn build_state(
         document_cache: crate::ui_iced::render::DocumentRenderCache::default(),
         skill_cache,
         transcript_cache,
+        logs_cache,
         overlay,
     }
 }

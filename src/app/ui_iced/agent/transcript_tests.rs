@@ -243,7 +243,7 @@ fn body_includes_thinking_when_visible() {
 fn body_adds_waiting_placeholder_when_waiting() {
     let mut vm = base_vm();
     vm.running = true;
-    vm.turns.push(TranscriptTurn::User {
+    std::sync::Arc::make_mut(&mut vm.turns).push(TranscriptTurn::User {
         text: "a question".into(),
     });
     assert!(vm.waiting_for_response());
@@ -254,10 +254,11 @@ fn body_adds_waiting_placeholder_when_waiting() {
 fn body_omits_placeholder_when_answer_arrives() {
     let mut vm = base_vm();
     vm.running = true;
-    vm.turns.push(TranscriptTurn::User {
+    let turns = std::sync::Arc::make_mut(&mut vm.turns);
+    turns.push(TranscriptTurn::User {
         text: "a question".into(),
     });
-    vm.turns.push(TranscriptTurn::assistant("an answer"));
+    turns.push(TranscriptTurn::assistant("an answer"));
     assert!(!vm.waiting_for_response());
     let _ = transcript_body(&vm);
 }
@@ -275,7 +276,7 @@ fn empty_body_builds() {
 #[test]
 fn agent_transcript_view_builds() {
     let mut vm = base_vm();
-    vm.turns.push(TranscriptTurn::assistant("hello"));
+    std::sync::Arc::make_mut(&mut vm.turns).push(TranscriptTurn::assistant("hello"));
     let _ = agent_transcript_view(&vm);
 }
 

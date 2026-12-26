@@ -122,7 +122,9 @@
 #[path = "agent_debug_tests.rs"]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use hoarfrost::widget::button::ButtonVariant;
 use hoarfrost::widget::button_widget::Button;
@@ -236,8 +238,38 @@ pub const AGENT_DEBUG_SEARCH_INPUT_FOCUS_ID: &str = "agent_debug_search_input";
 /// Stable focus id for the Clear button in the agent debug controls.
 pub const AGENT_DEBUG_CLEAR_BUTTON_ID: &str = "agent_debug_clear_button";
 
-/// Stable focus id for the Copy JSON button in expanded debug entries.
+/// Legacy base focus id for the Copy JSON button in expanded debug entries.
+///
+/// Per-row buttons use [`copy_json_button_id`] so multiple expanded rows never
+/// share a live widget id (AGENTS §5).
 pub const AGENT_DEBUG_COPY_JSON_BUTTON_ID: &str = "agent_debug_copy_json_button";
+
+/// Returns the unique focus id for an expanded row's Copy JSON button.
+///
+/// Purity: pure function of `row_id`.
+#[must_use]
+pub fn copy_json_button_id(row_id: usize) -> String {
+    format!("agent_debug_copy_json_{row_id}")
+}
+
+/// Default viewport height assumed before the scrollable reports geometry so
+/// first-frame and Tier-2 tests render an initial window of rows.
+const DEFAULT_DEBUG_VIEWPORT_HEIGHT: f32 = 400.0;
+
+/// Extra rows materialized above and below the visible debug viewport.
+const DEBUG_OVERSCAN_ROWS: usize = 6;
+
+/// Extra vertical space occupied by the top/bottom spacing in a boundary divider.
+const DEBUG_BOUNDARY_EXTRA_HEIGHT: f32 = 4.0;
+
+/// Estimated height of the Copy JSON action row above an expanded JSON body.
+const DEBUG_COPY_BUTTON_ROW_HEIGHT: f32 = 28.0;
+
+/// Shared empty `Arc<String>` reused by collapsed rows without allocating.
+fn empty_json() -> Arc<String> {
+    static EMPTY: OnceLock<Arc<String>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(String::new())))
+}
 
 /// Padding inside the card — `space.md` (`UIF-TOK-001`).
 pub const CARD_PADDING: f32 = space::MD;
@@ -316,6 +348,38 @@ pub fn filter_debug_entries<'a>(
         .enumerate()
         .filter(|(_index, entry)| entry_matches(entry, &needle))
         .collect()
+}
+
+/// The filtered `(stable row id, entry)` pairs over a bounded [`VecDeque`],
+/// offsetting indices by `base_id` so FIFO eviction never shifts row ids.
+///
+/// Purity: pure over `entries`, `base_id`, and `search`.
+#[must_use]
+pub fn filter_debug_entries_deque<'a>(
+    entries: &'a VecDeque<AgentDebugEntry>,
+    base_id: usize,
+    search: &str,
+) -> Vec<(usize, &'a AgentDebugEntry)> {
+    let needle = normalized_search(search);
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_index, entry)| entry_matches(entry, &needle))
+        .map(|(index, entry)| (base_id.wrapping_add(index), entry))
+        .collect()
+}
+
+/// Computes a deterministic fingerprint of the omitted-tools row-id set for
+/// view-model cache invalidation.
+fn omit_tools_fingerprint(omitted: &HashSet<usize>) -> u64 {
+    let mut ids: Vec<usize> = omitted.iter().copied().collect();
+    ids.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for id in ids {
+        hash ^= id as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 /// Which filtered entries must have their `tools` array replaced because
@@ -649,20 +713,22 @@ pub fn scroll_reported_message(snapshot: &ScrollSnapshot) -> Message {
 
 /// One rendered row of the debug list.
 ///
-/// The bus entry travels unchanged; only the display JSON is
-/// pre-computed, so the view performs no serialization, no un-escaping
-/// and no dedup pass at render time.
+/// The bus entry travels unchanged. For lazy snapshots built by
+/// [`AgentDebugViewModel::from_app_cached`], `json` is populated **only** for
+/// expanded rows and cached by `(id, omit_tools)` on
+/// [`AgentDebugWindowState`]; collapsed rows share an empty `Arc<String>` so
+/// they perform zero JSON cloning, un-escaping, or pretty-printing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DebugEntryView {
-    /// Stable row id: the entry's index in the raw debug-entry list it
-    /// was snapshotted from.
+    /// Stable row id: the monotonic entry index (accounting for FIFO eviction)
+    /// in the debug-entry buffer it was snapshotted from.
     pub id: usize,
     /// The bus entry, unchanged.
     pub entry: AgentDebugEntry,
     /// The expanded body: [`display_json`] with the duplicate-tools
-    /// replacement already applied. Empty when the entry carries no
-    /// content (always true for a session boundary).
-    pub json: String,
+    /// replacement already applied. Shared empty string when collapsed or
+    /// when the entry carries no content (always true for a session boundary).
+    pub json: Arc<String>,
 }
 
 impl DebugEntryView {
@@ -675,7 +741,7 @@ impl DebugEntryView {
     /// Whether the row has a JSON body to expand into.
     #[must_use]
     pub fn has_body(&self) -> bool {
-        !self.json.is_empty()
+        !self.is_boundary() && (!self.json.is_empty() || self.entry.content.is_some())
     }
 
     /// How many lines the body holds.
@@ -695,8 +761,9 @@ impl DebugEntryView {
 pub struct AgentDebugViewModel {
     /// Whether the window is shown (`AgentPanelState::show_debug_window`).
     pub visible: bool,
-    /// The rows that passed the filter, in list order.
-    pub rows: Vec<DebugEntryView>,
+    /// The rows that passed the filter, in list order, shared via `Arc` so
+    /// cached rebuilds perform zero deep clones.
+    pub rows: Arc<Vec<DebugEntryView>>,
     /// Total entries before filtering, so the UI can report how much the
     /// filter hid.
     pub total_entries: usize,
@@ -716,10 +783,13 @@ pub struct AgentDebugViewModel {
     /// Ids of the rows currently expanded — the explicit
     /// `CollapsingHeader` state (see the module header).
     pub expanded: HashSet<usize>,
+    /// Last reported scroll geometry driving [`entry_list`] virtualization.
+    pub scroll: Option<ScrollSnapshot>,
 }
 
 impl AgentDebugViewModel {
-    /// Builds a snapshot from the raw pieces.
+    /// Builds a snapshot from the raw slice, eagerly computing `display_json`
+    /// for every row (used by unit tests inspecting row bodies directly).
     ///
     /// Runs the whole pipeline once, at snapshot time: filter → session
     /// tools-dedup → display JSON.
@@ -744,10 +814,114 @@ impl AgentDebugViewModel {
                 json: entry
                     .content
                     .as_ref()
-                    .map(|content| display_json(content, omitted.contains(&id)))
-                    .unwrap_or_default(),
+                    .map(|content| Arc::new(display_json(content, omitted.contains(&id))))
+                    .unwrap_or_else(empty_json),
             })
             .collect();
+
+        Self {
+            visible,
+            rows: Arc::new(rows),
+            total_entries: entries.len(),
+            search_text: search_text.to_string(),
+            json_rows,
+            json_row_options: json_row_options(json_rows),
+            auto_scroll,
+            expanded: HashSet::new(),
+            scroll: None,
+        }
+    }
+
+    /// Builds a lazy snapshot from a bounded [`VecDeque`], computing
+    /// `display_json` **only** for row IDs present in `window_state.expanded_ids()`
+    /// and caching both per-row JSON and the filtered `Arc<Vec<DebugEntryView>>`
+    /// keyed on `(debug_revision, search_text, expanded_rev, omit_tools, visible)`.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_deque_cached(
+        entries: &VecDeque<AgentDebugEntry>,
+        base_id: usize,
+        debug_revision: u64,
+        visible: bool,
+        search_text: &str,
+        auto_scroll: bool,
+        json_rows: usize,
+        window_state: &mut AgentDebugWindowState,
+        scroll: Option<ScrollSnapshot>,
+    ) -> Self {
+        if !visible {
+            return Self::closed(entries.len(), search_text, auto_scroll, json_rows)
+                .with_expanded(window_state.expanded_ids().clone());
+        }
+
+        window_state.evict_json_cache_before(base_id);
+
+        // Fast path: if revision, search, expanded_rev, and visible match the
+        // cached snapshot, reuse `Arc<Vec<DebugEntryView>>` with zero filtering,
+        // cloning, or JSON formatting.
+        let expanded_rev = window_state.expanded_rev();
+        if let Some(cached) =
+            window_state.cached_rows_fast(debug_revision, search_text, expanded_rev, visible)
+        {
+            return Self {
+                visible,
+                rows: cached,
+                total_entries: entries.len(),
+                search_text: search_text.to_string(),
+                json_rows,
+                json_row_options: json_row_options(json_rows),
+                auto_scroll,
+                expanded: window_state.expanded_ids().clone(),
+                scroll,
+            };
+        }
+
+        let filtered = filter_debug_entries_deque(entries, base_id, search_text);
+        let omitted = duplicate_tool_indices(&filtered);
+        let omit_tools_key = omit_tools_fingerprint(&omitted);
+
+        let rows = if let Some(cached) = window_state.cached_rows(
+            debug_revision,
+            search_text,
+            expanded_rev,
+            omit_tools_key,
+            visible,
+        ) {
+            cached
+        } else {
+            let expanded_snapshot = window_state.expanded_ids().clone();
+            let built: Vec<DebugEntryView> = filtered
+                .into_iter()
+                .map(|(id, entry)| {
+                    let json = if expanded_snapshot.contains(&id) {
+                        entry
+                            .content
+                            .as_ref()
+                            .map(|content| {
+                                window_state.get_or_compute_json(id, content, omitted.contains(&id))
+                            })
+                            .unwrap_or_else(empty_json)
+                    } else {
+                        empty_json()
+                    };
+                    DebugEntryView {
+                        id,
+                        entry: entry.clone(),
+                        json,
+                    }
+                })
+                .collect();
+            let arc = Arc::new(built);
+            window_state.store_cached_rows(
+                debug_revision,
+                search_text.to_string(),
+                expanded_rev,
+                omit_tools_key,
+                visible,
+                Arc::clone(&arc),
+            );
+            arc
+        };
 
         Self {
             visible,
@@ -757,7 +931,8 @@ impl AgentDebugViewModel {
             json_rows,
             json_row_options: json_row_options(json_rows),
             auto_scroll,
-            expanded: HashSet::new(),
+            expanded: window_state.expanded_ids().clone(),
+            scroll,
         }
     }
 
@@ -765,9 +940,7 @@ impl AgentDebugViewModel {
     ///
     /// The filter settings and counters still ride along so the pick-lists stay
     /// coherent, but the per-entry deep clone plus `serde_json::to_string_pretty`
-    /// that [`Self::from_entries`] performs is skipped. `debug_entries` is an
-    /// uncapped buffer, so building rows for a closed window is the single
-    /// largest avoidable cost on the UI thread during a workspace scan.
+    /// that [`Self::from_entries`] performs is skipped.
     ///
     /// Purity: pure over its arguments.
     #[must_use]
@@ -779,14 +952,38 @@ impl AgentDebugViewModel {
     ) -> Self {
         Self {
             visible: false,
-            rows: Vec::new(),
+            rows: Arc::new(Vec::new()),
             total_entries,
             search_text: search_text.to_string(),
             json_rows,
             json_row_options: json_row_options(json_rows),
             auto_scroll,
             expanded: HashSet::new(),
+            scroll: None,
         }
+    }
+
+    /// Snapshots the window's data off `app` using `window_state`'s lazy JSON
+    /// cache and `Arc<Vec<DebugEntryView>>` view-model cache.
+    #[must_use]
+    pub fn from_app_cached(
+        app: &FastMdApp,
+        window_state: &mut AgentDebugWindowState,
+        scroll: Option<ScrollSnapshot>,
+    ) -> Self {
+        let panel = &app.orchestrator.agent_panel_state;
+        let state = app.orchestrator.agent.state();
+        Self::from_deque_cached(
+            &state.debug_entries,
+            state.debug_evicted as usize,
+            state.debug_revision,
+            panel.show_debug_window,
+            &panel.debug_search_text,
+            panel.debug_auto_scroll,
+            panel.debug_json_rows,
+            window_state,
+            scroll,
+        )
     }
 
     /// Snapshots the window's data off `app`: the debug-entry buffer from
@@ -795,26 +992,12 @@ impl AgentDebugViewModel {
     /// I/O-free.
     ///
     /// While the window is closed the row pipeline is skipped entirely — see
-    /// [`Self::closed`].
+    /// [`Self::closed`]. When open without a supplied [`AgentDebugWindowState`],
+    /// all rows are collapsed so no JSON formatting runs.
     #[must_use]
     pub fn from_app(app: &FastMdApp) -> Self {
-        let panel = &app.orchestrator.agent_panel_state;
-        let entries = &app.orchestrator.agent.state().debug_entries;
-        if !panel.show_debug_window {
-            return Self::closed(
-                entries.len(),
-                &panel.debug_search_text,
-                panel.debug_auto_scroll,
-                panel.debug_json_rows,
-            );
-        }
-        Self::from_entries(
-            entries,
-            panel.show_debug_window,
-            &panel.debug_search_text,
-            panel.debug_auto_scroll,
-            panel.debug_json_rows,
-        )
+        let mut scratch = AgentDebugWindowState::new();
+        Self::from_app_cached(app, &mut scratch, None)
     }
 
     /// Returns a copy carrying `expanded` — how the reducer combines its
@@ -1050,21 +1233,117 @@ pub fn agent_debug_card(view_model: &AgentDebugViewModel) -> Element<'_, Message
     .into()
 }
 
-/// The scrollable entry list, one [`entry_row`] per filtered row.
+/// Estimates the rendered height of a single debug entry row in logical points,
+/// including expanded body height when expanded.
+///
+/// Purity: pure function of its arguments.
+#[must_use]
+pub fn estimated_row_height(row: &DebugEntryView, expanded: bool, json_rows: usize) -> f32 {
+    if row.is_boundary() {
+        return BOUNDARY_RUNG.line_height + SEPARATOR_WIDTH * 2.0 + DEBUG_BOUNDARY_EXTRA_HEIGHT;
+    }
+    let header_h = HEADER_PADDING_Y * 2.0 + ENTRY_RUNG.line_height;
+    if expanded && row.has_body() {
+        let body_h = json_body_height(row.json_lines(), json_rows);
+        header_h + BODY_SPACING + DEBUG_COPY_BUTTON_ROW_HEIGHT + BODY_SPACING + body_h
+    } else {
+        header_h
+    }
+}
+
+/// Computes the realized row range plus top/bottom spacer heights for
+/// virtualized rendering of [`entry_list`].
+///
+/// When `scroll` is `None` or `viewport_height <= 0.0`, falls back to
+/// `DEFAULT_DEBUG_VIEWPORT_HEIGHT` so first-frame and Tier-2 tests still
+/// render an initial window of rows.
+///
+/// Purity: pure function of its arguments.
+#[must_use]
+pub fn visible_entry_window(
+    rows: &[DebugEntryView],
+    expanded: &HashSet<usize>,
+    json_rows: usize,
+    scroll: Option<ScrollSnapshot>,
+) -> (Range<usize>, f32, f32) {
+    if rows.is_empty() {
+        return (0..0, 0.0, 0.0);
+    }
+
+    let offset_y = scroll.map_or(0.0, |s| s.offset_y.max(0.0));
+    let viewport_height = scroll
+        .filter(|s| s.viewport_height.is_finite() && s.viewport_height > 0.0)
+        .map_or(DEFAULT_DEBUG_VIEWPORT_HEIGHT, |s| s.viewport_height);
+    let view_bottom = offset_y + viewport_height;
+
+    let mut y = 0.0_f32;
+    let mut first_visible = None;
+    let mut last_visible = 0_usize;
+    let mut offsets = Vec::with_capacity(rows.len() + 1);
+    offsets.push(0.0_f32);
+
+    for (idx, row) in rows.iter().enumerate() {
+        let h = estimated_row_height(row, expanded.contains(&row.id), json_rows);
+        let row_top = y;
+        let row_bottom = y + h;
+        if row_bottom > offset_y && row_top < view_bottom {
+            if first_visible.is_none() {
+                first_visible = Some(idx);
+            }
+            last_visible = idx + 1;
+        }
+        y = row_bottom
+            + if idx + 1 < rows.len() {
+                ENTRY_SPACING
+            } else {
+                0.0
+            };
+        offsets.push(y);
+    }
+
+    let total_height = y;
+    let (vis_start, vis_end) = match first_visible {
+        Some(start) => (start, last_visible),
+        None => (rows.len().saturating_sub(1), rows.len()),
+    };
+
+    let start = vis_start.saturating_sub(DEBUG_OVERSCAN_ROWS);
+    let end = vis_end.saturating_add(DEBUG_OVERSCAN_ROWS).min(rows.len());
+
+    let top_spacer = offsets[start].max(0.0);
+    let bottom_spacer = (total_height - offsets[end]).max(0.0);
+
+    (start..end, top_spacer, bottom_spacer)
+}
+
+/// The virtualized scrollable entry list, rendering only visible rows plus
+/// overscan with top/bottom `Space` spacers matching estimated off-screen heights.
 ///
 /// Purity: pure over `view_model`.
 #[must_use]
 pub fn entry_list(view_model: &AgentDebugViewModel) -> Column<'_, Message> {
-    view_model
-        .rows
-        .iter()
-        .fold(Column::new().spacing(ENTRY_SPACING), |rows, row| {
-            rows.push(entry_row(
-                row,
-                view_model.is_expanded(row.id),
-                view_model.json_rows,
-            ))
-        })
+    let (range, top_spacer, bottom_spacer) = visible_entry_window(
+        &view_model.rows,
+        &view_model.expanded,
+        view_model.json_rows,
+        view_model.scroll,
+    );
+
+    let mut column = Column::new().spacing(ENTRY_SPACING);
+    if top_spacer > 0.0 {
+        column = column.push(Space::new().height(Length::Fixed(top_spacer)));
+    }
+    for row in &view_model.rows[range] {
+        column = column.push(entry_row(
+            row,
+            view_model.is_expanded(row.id),
+            view_model.json_rows,
+        ));
+    }
+    if bottom_spacer > 0.0 {
+        column = column.push(Space::new().height(Length::Fixed(bottom_spacer)));
+    }
+    column
 }
 
 /// One debug row: its clickable header, plus the JSON body when expanded.
@@ -1158,15 +1437,15 @@ fn expanded_body(row: &DebugEntryView, json_rows: usize) -> Element<'_, Message>
         text(strings::DEBUG_COPY_JSON_BUTTON)
             .size(JSON_TEXT_SIZE)
             .color(palette.text_strong),
-        copy_json_command(row.json.clone()),
-        AGENT_DEBUG_COPY_JSON_BUTTON_ID,
+        copy_json_command((*row.json).clone()),
+        copy_json_button_id(row.id),
     )
     .palette(Palette::pro());
 
     let actions = Row::with_children(vec![Space::new().width(Length::Fill).into(), copy.into()])
         .align_y(Alignment::Center);
 
-    let body = text(row.json.clone())
+    let body = text((*row.json).clone())
         .font(Font::MONOSPACE)
         .size(JSON_TEXT_SIZE)
         .color(palette.text)
@@ -1180,8 +1459,25 @@ fn expanded_body(row: &DebugEntryView, json_rows: usize) -> Element<'_, Message>
         .into()
 }
 
+/// Cache key gating [`AgentDebugViewModel`] row rebuilds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DebugVmCacheKey {
+    debug_revision: u64,
+    search_text: String,
+    expanded_rev: u64,
+    omit_tools_key: u64,
+    visible: bool,
+}
+
+/// Cached filtered debug rows paired with the key that produced them.
+#[derive(Clone, Debug)]
+struct DebugVmCache {
+    key: DebugVmCacheKey,
+    rows: Arc<Vec<DebugEntryView>>,
+}
+
 /// Which debug rows are open and whether the window is showing — the pure
-/// state the reducer holds.
+/// state the reducer holds, along with lazy per-row JSON and view-model caches.
 ///
 /// Mirrors [`crate::ui_iced::about::AboutWindowState`] for the open flag
 /// and adds the expanded-row set. `close()` deliberately **keeps** the
@@ -1189,11 +1485,22 @@ fn expanded_body(row: &DebugEntryView, json_rows: usize) -> Element<'_, Message>
 /// and reopening shows what the user had open. Clearing the buffer is the
 /// one transition that invalidates the ids, which is what
 /// [`Self::collapse_all`] is for.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct AgentDebugWindowState {
     open: bool,
     expanded: HashSet<usize>,
+    expanded_rev: u64,
+    json_cache: HashMap<(usize, bool), Arc<String>>,
+    vm_cache: Option<DebugVmCache>,
 }
+
+impl PartialEq for AgentDebugWindowState {
+    fn eq(&self, other: &Self) -> bool {
+        self.open == other.open && self.expanded == other.expanded
+    }
+}
+
+impl Eq for AgentDebugWindowState {}
 
 impl AgentDebugWindowState {
     /// A closed window with nothing expanded.
@@ -1252,10 +1559,116 @@ impl AgentDebugWindowState {
         self.expanded.len()
     }
 
+    /// Monotonic revision bumped whenever the expanded set changes.
+    #[must_use]
+    pub fn expanded_rev(&self) -> u64 {
+        self.expanded_rev
+    }
+
+    /// Number of lazily formatted JSON bodies currently cached.
+    #[must_use]
+    pub fn json_cache_len(&self) -> usize {
+        self.json_cache.len()
+    }
+
+    /// Returns the cached `display_json` for `(id, omit_tools)`, computing and
+    /// storing it lazily on first access.
+    pub fn get_or_compute_json(
+        &mut self,
+        id: usize,
+        content: &serde_json::Value,
+        omit_tools: bool,
+    ) -> Arc<String> {
+        if let Some(cached) = self.json_cache.get(&(id, omit_tools)) {
+            return Arc::clone(cached);
+        }
+        let formatted = Arc::new(display_json(content, omit_tools));
+        self.json_cache
+            .insert((id, omit_tools), Arc::clone(&formatted));
+        formatted
+    }
+
+    /// Drops cached JSON entries evicted before `min_id` so the cache stays
+    /// bounded alongside the ring buffer.
+    pub fn evict_json_cache_before(&mut self, min_id: usize) {
+        self.json_cache.retain(|(id, _), _| *id >= min_id);
+        let before = self.expanded.len();
+        self.expanded.retain(|id| *id >= min_id);
+        if self.expanded.len() != before {
+            self.expanded_rev = self.expanded_rev.wrapping_add(1);
+        }
+    }
+
+    /// Fast cache lookup skipping duplicate-tool scanning when revision,
+    /// search text, expanded revision, and visibility are unchanged.
+    fn cached_rows_fast(
+        &self,
+        debug_revision: u64,
+        search_text: &str,
+        expanded_rev: u64,
+        visible: bool,
+    ) -> Option<Arc<Vec<DebugEntryView>>> {
+        let cache = self.vm_cache.as_ref()?;
+        if cache.key.debug_revision == debug_revision
+            && cache.key.search_text == search_text
+            && cache.key.expanded_rev == expanded_rev
+            && cache.key.visible == visible
+        {
+            Some(Arc::clone(&cache.rows))
+        } else {
+            None
+        }
+    }
+
+    /// Full cache lookup keyed on `(debug_revision, search_text, expanded_rev, omit_tools_key, visible)`.
+    fn cached_rows(
+        &self,
+        debug_revision: u64,
+        search_text: &str,
+        expanded_rev: u64,
+        omit_tools_key: u64,
+        visible: bool,
+    ) -> Option<Arc<Vec<DebugEntryView>>> {
+        let cache = self.vm_cache.as_ref()?;
+        if cache.key.debug_revision == debug_revision
+            && cache.key.search_text == search_text
+            && cache.key.expanded_rev == expanded_rev
+            && cache.key.omit_tools_key == omit_tools_key
+            && cache.key.visible == visible
+        {
+            Some(Arc::clone(&cache.rows))
+        } else {
+            None
+        }
+    }
+
+    /// Stores the latest built row snapshot in the view-model cache.
+    fn store_cached_rows(
+        &mut self,
+        debug_revision: u64,
+        search_text: String,
+        expanded_rev: u64,
+        omit_tools_key: u64,
+        visible: bool,
+        rows: Arc<Vec<DebugEntryView>>,
+    ) {
+        self.vm_cache = Some(DebugVmCache {
+            key: DebugVmCacheKey {
+                debug_revision,
+                search_text,
+                expanded_rev,
+                omit_tools_key,
+                visible,
+            },
+            rows,
+        });
+    }
+
     /// Toggles row `id` and returns its **new** expanded state.
     ///
     /// Rows toggle independently: opening one never touches another.
     pub fn toggle_entry(&mut self, id: usize) -> bool {
+        self.expanded_rev = self.expanded_rev.wrapping_add(1);
         if self.expanded.remove(&id) {
             false
         } else {
@@ -1264,7 +1677,8 @@ impl AgentDebugWindowState {
         }
     }
 
-    /// Collapses every row and returns how many were open.
+    /// Collapses every row, clears the lazy JSON and view-model caches, and
+    /// returns how many were open.
     ///
     /// No widget emits this — it exists for the reducer, which must call it
     /// whenever the debug buffer is cleared. Row ids are positional, so
@@ -1273,6 +1687,9 @@ impl AgentDebugWindowState {
     pub fn collapse_all(&mut self) -> usize {
         let count = self.expanded.len();
         self.expanded.clear();
+        self.json_cache.clear();
+        self.vm_cache = None;
+        self.expanded_rev = self.expanded_rev.wrapping_add(1);
         count
     }
 

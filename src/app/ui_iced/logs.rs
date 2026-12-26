@@ -75,15 +75,20 @@
 #[path = "logs_tests.rs"]
 mod tests;
 
+use std::ops::{Deref, Range};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use hoarfrost::composite::virtual_list::VirtualMetrics;
 use hoarfrost::widget::button::ButtonVariant;
 use hoarfrost::widget::button_widget::Button;
 use hoarfrost::widget::text_input::{InputKind, TextInput};
-use iced::widget::{
-    Column, Row, Space, checkbox, container, pick_list, rule, scrollable, table, text,
-};
+use iced::widget::{Column, Row, Space, checkbox, container, pick_list, rule, scrollable, text};
 use iced::{Alignment, Element, Length};
 
-use crate::background::logs::BackgroundLogs;
+use crate::background::logs::{
+    BackgroundLogs, LOG_TIMESTAMP_FORMAT, LogEntryMeta, SharedBackgroundLogs,
+};
 use crate::bus::events::messages::{BackgroundLogEntry, LogCategory};
 use crate::bus::events::user_command::UserCommand;
 use crate::ui::app::FastMdApp;
@@ -135,7 +140,26 @@ pub fn filter_logs<'a>(
 }
 
 /// `chrono` format of the timestamp column: `HH:MM:SS.mmm`.
-pub const TIMESTAMP_FORMAT: &str = "%H:%M:%S%.3f";
+pub const TIMESTAMP_FORMAT: &str = LOG_TIMESTAMP_FORMAT;
+
+/// Default viewport height assumed before the scrollable reports geometry so
+/// first-frame and Tier-2 tests render an initial window of rows.
+const DEFAULT_LOG_VIEWPORT_HEIGHT: f32 = 400.0;
+
+/// Extra rows materialized above and below the visible log viewport.
+const LOG_OVERSCAN_ROWS: usize = 8;
+
+/// Fixed height of a single virtualized log row in logical points.
+const LOG_ROW_HEIGHT: f32 = ROW_RUNG.line_height + CELL_PADDING_Y * 2.0;
+
+/// Fixed column width for the `HH:MM:SS.mmm` timestamp column.
+const TIMESTAMP_COL_WIDTH: f32 = 88.0;
+
+/// Fixed column width for the `[Category]` tag column.
+const CATEGORY_COL_WIDTH: f32 = 112.0;
+
+/// Horizontal spacing between columns in a virtualized log row.
+const LOG_COL_SPACING: f32 = space::XS;
 
 /// The rung every log row paints at — `type.body` (`UIF-TOK-004`).
 pub const ROW_RUNG: TypeRung = typography::BODY;
@@ -517,6 +541,239 @@ pub fn should_follow(auto_scroll: bool, snapshot: Option<ScrollSnapshot>) -> boo
     follow_state(auto_scroll, snapshot).is_following()
 }
 
+/// Pre-formatted log row ready for virtualized rendering without per-frame
+/// timestamp formatting or `to_lowercase()` calls.
+#[derive(Clone, Debug)]
+pub struct LogRow {
+    /// Original bus entry preserved for callers reading timestamp/category/message.
+    pub entry: BackgroundLogEntry,
+    /// Pre-formatted `HH:MM:SS.mmm` timestamp string.
+    pub timestamp_text: Arc<str>,
+    /// Pre-formatted `[Category]` tag.
+    pub category_tag: Arc<str>,
+    /// Shared message text so rendering visible slices performs no deep clones.
+    pub message: Arc<str>,
+}
+
+impl LogRow {
+    /// Builds a [`LogRow`] from a bus entry and its pre-formatted ingestion metadata.
+    #[must_use]
+    pub fn from_entry_and_meta(entry: &BackgroundLogEntry, meta: &LogEntryMeta) -> Self {
+        Self {
+            entry: entry.clone(),
+            timestamp_text: Arc::clone(&meta.timestamp_text),
+            category_tag: Arc::clone(&meta.category_tag),
+            message: Arc::from(entry.message.as_str()),
+        }
+    }
+
+    /// Builds a [`LogRow`] directly from a raw [`BackgroundLogEntry`].
+    #[must_use]
+    pub fn from_entry(entry: &BackgroundLogEntry) -> Self {
+        let meta = LogEntryMeta::from_entry(entry);
+        Self::from_entry_and_meta(entry, &meta)
+    }
+}
+
+impl Deref for LogRow {
+    type Target = BackgroundLogEntry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entry
+    }
+}
+
+/// Filter predicate operating on pre-lowercased metadata computed at ingestion.
+#[must_use]
+pub fn is_log_meta_visible(
+    entry: &BackgroundLogEntry,
+    meta: &LogEntryMeta,
+    category: Option<LogCategory>,
+    search_lower: &str,
+) -> bool {
+    if let Some(cat) = category
+        && entry.category != cat
+    {
+        return false;
+    }
+    search_lower.is_empty() || meta.message_lower.contains(search_lower)
+}
+
+/// Cache key gating filtered log snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogsCacheKey {
+    revision: u64,
+    category: Option<LogCategory>,
+    search_text: String,
+}
+
+/// Lock-minimizing cache for [`BackgroundLogsViewModel`].
+///
+/// Tracks the atomic visibility flag and revision counter from
+/// [`BackgroundLogs`] so closed windows skip `Mutex::lock()` completely and
+/// unchanged open buffers reuse their cached `Arc<Vec<LogRow>>`.
+#[derive(Debug, Default)]
+pub struct BackgroundLogsCache {
+    visible_handle: Option<Arc<AtomicBool>>,
+    revision_handle: Option<Arc<AtomicU64>>,
+    len_handle: Option<Arc<AtomicUsize>>,
+    cached_key: Option<LogsCacheKey>,
+    cached_entries: Arc<Vec<LogRow>>,
+    cached_total: usize,
+    cached_auto_scroll: bool,
+}
+
+impl BackgroundLogsCache {
+    /// Syncs cached filter/count metadata from an already-locked [`BackgroundLogs`]
+    /// guard so UI reducer commands remain immediately visible even while the
+    /// viewer is closed (and closed frames stay completely lock-free).
+    pub fn sync_from_guard(&mut self, guard: &BackgroundLogs) {
+        self.visible_handle = Some(guard.visible_handle());
+        self.revision_handle = Some(guard.revision_handle());
+        self.len_handle = Some(guard.len_handle());
+        self.cached_total = guard.get_logs().len();
+        self.cached_auto_scroll = guard.auto_scroll;
+        if let Some(key) = self.cached_key.as_mut() {
+            key.category = guard.filter_category;
+            key.search_text = guard.search_text.clone();
+        } else {
+            self.cached_key = Some(LogsCacheKey {
+                revision: guard.revision().wrapping_sub(1),
+                category: guard.filter_category,
+                search_text: guard.search_text.clone(),
+            });
+        }
+    }
+
+    /// Resolves a [`BackgroundLogsViewModel`] from `shared_logs`, avoiding the
+    /// mutex lock whenever the cached visibility atomic says the viewer is closed
+    /// and reusing cached filtered rows when `(revision, category, search_text)`
+    /// has not changed.
+    #[must_use]
+    pub fn resolve(
+        &mut self,
+        shared_logs: &SharedBackgroundLogs,
+        scroll: Option<ScrollSnapshot>,
+    ) -> BackgroundLogsViewModel {
+        // Fast lock-free closed path once handles have been captured.
+        if let Some(visible_flag) = &self.visible_handle
+            && !visible_flag.load(Ordering::Acquire)
+        {
+            let live_total = self
+                .len_handle
+                .as_ref()
+                .map_or(self.cached_total, |len| len.load(Ordering::Acquire));
+            self.cached_total = live_total;
+            return BackgroundLogsViewModel {
+                visible: false,
+                entries: Arc::new(Vec::new()),
+                total_entries: live_total,
+                search_text: self
+                    .cached_key
+                    .as_ref()
+                    .map_or_else(String::new, |k| k.search_text.clone()),
+                category_filter: self.cached_key.as_ref().and_then(|k| k.category),
+                category_options: category_filter_options(),
+                auto_scroll: self.cached_auto_scroll,
+                access_error: false,
+                scroll,
+            };
+        }
+
+        // Fast lock-free cache-hit path when open and revision is unchanged.
+        if let (Some(visible_flag), Some(rev_flag), Some(key)) = (
+            &self.visible_handle,
+            &self.revision_handle,
+            &self.cached_key,
+        ) && visible_flag.load(Ordering::Acquire)
+            && rev_flag.load(Ordering::Acquire) == key.revision
+        {
+            return BackgroundLogsViewModel {
+                visible: true,
+                entries: Arc::clone(&self.cached_entries),
+                total_entries: self.cached_total,
+                search_text: key.search_text.clone(),
+                category_filter: key.category,
+                category_options: category_filter_options(),
+                auto_scroll: self.cached_auto_scroll,
+                access_error: false,
+                scroll,
+            };
+        }
+
+        let guard = match shared_logs.lock() {
+            Ok(g) => g,
+            Err(_) => return BackgroundLogsViewModel::unavailable(),
+        };
+
+        if self.visible_handle.is_none() {
+            self.visible_handle = Some(guard.visible_handle());
+        }
+        if self.revision_handle.is_none() {
+            self.revision_handle = Some(guard.revision_handle());
+        }
+        if self.len_handle.is_none() {
+            self.len_handle = Some(guard.len_handle());
+        }
+
+        if !guard.show_background_logs {
+            self.cached_total = guard.get_logs().len();
+            self.cached_auto_scroll = guard.auto_scroll;
+            self.cached_key = Some(LogsCacheKey {
+                revision: guard.revision().wrapping_sub(1),
+                category: guard.filter_category,
+                search_text: guard.search_text.clone(),
+            });
+            return BackgroundLogsViewModel::closed(&guard);
+        }
+
+        let revision = guard.revision();
+        let category = guard.filter_category;
+        let search_text = guard.search_text.clone();
+        let auto_scroll = guard.auto_scroll;
+        let total_entries = guard.get_logs().len();
+
+        let key = LogsCacheKey {
+            revision,
+            category,
+            search_text: search_text.clone(),
+        };
+
+        if self.cached_key.as_ref() != Some(&key) {
+            let search_lower = search_text.to_lowercase();
+            let filtered: Vec<LogRow> = guard
+                .iter_with_meta()
+                .filter(|(entry, meta)| is_log_meta_visible(entry, meta, category, &search_lower))
+                .map(|(entry, meta)| LogRow::from_entry_and_meta(entry, meta))
+                .collect();
+            self.cached_entries = Arc::new(filtered);
+            self.cached_key = Some(key);
+        }
+
+        self.cached_total = total_entries;
+        self.cached_auto_scroll = auto_scroll;
+        drop(guard);
+
+        BackgroundLogsViewModel {
+            visible: true,
+            entries: Arc::clone(&self.cached_entries),
+            total_entries,
+            search_text,
+            category_filter: category,
+            category_options: category_filter_options(),
+            auto_scroll,
+            access_error: false,
+            scroll,
+        }
+    }
+
+    /// Forces the next [`Self::resolve`] call to re-read from the mutex (used
+    /// if a filter field is mutated without bumping revision).
+    pub fn invalidate(&mut self) {
+        self.cached_key = None;
+    }
+}
+
 /// Everything the log viewer needs to render, snapshotted off the ring
 /// buffer.
 ///
@@ -533,8 +790,9 @@ pub struct BackgroundLogsViewModel {
     /// (`BackgroundLogs::show_background_logs`).
     pub visible: bool,
     /// The entries that passed the filter, in ring-buffer order (oldest
-    /// first, newest last — the order the tail of the list is read in).
-    pub entries: Vec<BackgroundLogEntry>,
+    /// first, newest last — the order the tail of the list is read in),
+    /// shared via `Arc` so cached rebuilds do zero deep clones.
+    pub entries: Arc<Vec<LogRow>>,
     /// Total entries in the buffer before filtering, so the UI can show how
     /// much the filter hid rather than hiding the loss.
     pub total_entries: usize,
@@ -551,30 +809,39 @@ pub struct BackgroundLogsViewModel {
     /// The buffer could not be read (poisoned lock). The view then renders
     /// [`strings::BACKGROUND_MGR_ACCESS_ERROR`] instead of a table.
     pub access_error: bool,
+    /// Last reported scroll geometry driving [`log_table_virtual`].
+    pub scroll: Option<ScrollSnapshot>,
 }
 
 impl BackgroundLogsViewModel {
-    /// Snapshots a ring-buffer borrow.
+    /// Snapshots a ring-buffer borrow using pre-formatted ingestion metadata
+    /// (zero per-row `to_lowercase()` or timestamp formatting).
     ///
-    /// Read-only: calls [`BackgroundLogs::get_logs`] and reads the public
+    /// Read-only: calls [`BackgroundLogs::iter_with_meta`] and reads the public
     /// filter fields.
     ///
     /// Purity: read-only over `logs`.
     #[must_use]
     pub fn from_logs(logs: &BackgroundLogs) -> Self {
+        let search_lower = logs.search_text.to_lowercase();
+        let entries: Vec<LogRow> = logs
+            .iter_with_meta()
+            .filter(|(entry, meta)| {
+                is_log_meta_visible(entry, meta, logs.filter_category, &search_lower)
+            })
+            .map(|(entry, meta)| LogRow::from_entry_and_meta(entry, meta))
+            .collect();
+
         Self {
             visible: logs.show_background_logs,
-            entries: filter_logs(
-                logs.get_logs().iter(),
-                logs.filter_category,
-                &logs.search_text,
-            ),
+            entries: Arc::new(entries),
             total_entries: logs.get_logs().len(),
             search_text: logs.search_text.clone(),
             category_filter: logs.filter_category,
             category_options: category_filter_options(),
             auto_scroll: logs.auto_scroll,
             access_error: false,
+            scroll: None,
         }
     }
 
@@ -582,24 +849,21 @@ impl BackgroundLogsViewModel {
     ///
     /// The counters and filter settings ride along so the header and pick-lists
     /// stay coherent, but the whole-buffer clone [`Self::from_logs`] performs is
-    /// skipped. The ring buffer holds up
-    /// [`MAX_LOG_ENTRIES`](crate::background::logs::MAX_LOG_ENTRIES) entries and
-    /// a workspace scan fills it, so cloning it for a window nobody is looking at
-    /// is both wasted work and needless contention with the worker thread that
-    /// pushes into the same mutex.
+    /// skipped.
     ///
     /// Purity: read-only over `logs`.
     #[must_use]
     pub fn closed(logs: &BackgroundLogs) -> Self {
         Self {
             visible: false,
-            entries: Vec::new(),
+            entries: Arc::new(Vec::new()),
             total_entries: logs.get_logs().len(),
             search_text: logs.search_text.clone(),
             category_filter: logs.filter_category,
             category_options: category_filter_options(),
             auto_scroll: logs.auto_scroll,
             access_error: false,
+            scroll: None,
         }
     }
 
@@ -628,13 +892,14 @@ impl BackgroundLogsViewModel {
     pub fn unavailable() -> Self {
         Self {
             visible: false,
-            entries: Vec::new(),
+            entries: Arc::new(Vec::new()),
             total_entries: 0,
             search_text: String::new(),
             category_filter: None,
             category_options: category_filter_options(),
             auto_scroll: false,
             access_error: true,
+            scroll: None,
         }
     }
 
@@ -796,7 +1061,7 @@ pub fn logs_viewport(view_model: &BackgroundLogsViewModel) -> Element<'_, Messag
         .padding(PANEL_PADDING)
         .into()
     } else {
-        log_table(&view_model.entries)
+        log_table_virtual(&view_model.entries, view_model.scroll)
     }
 }
 
@@ -903,66 +1168,67 @@ pub fn background_logs_movable_card<'a>(
     )
 }
 
-/// The log table inside its scrollable ([`LOG_SCROLLABLE_ID`]).
+/// Computes the realized row range plus top and bottom spacer heights for
+/// virtualized log rendering via [`VirtualMetrics`].
 ///
-/// Three columns — timestamp, `[Category]`, message — built with
-/// `iced::widget::table`.
+/// Falls back to `DEFAULT_LOG_VIEWPORT_HEIGHT` when `scroll` is `None` or
+/// `viewport_height <= 0.0` so first-frame and Tier-2 tests always render an
+/// initial window of rows.
 ///
-/// The message column is `Length::Fill` explicitly: iced forces the *first*
-/// all-`Shrink` column to `Fill` instead
-/// (`iced_widget-0.14.2/src/table.rs:129-133`), which would pin the
-/// timestamp wide and starve the message.
-///
-/// iced's `table` requires a header element per column, so the headers are
-/// empty text — allocated, not removed (AGENTS §6).
-///
-/// Purity: pure over `entries`; the only effect is the `ScrollReported`
-/// message the scrollable emits when the user scrolls.
+/// Purity: pure function of `total_rows` and `scroll`.
 #[must_use]
-pub fn log_table(entries: &[BackgroundLogEntry]) -> Element<'static, Message> {
-    let empty_header = || text(String::new()).size(ROW_TEXT_SIZE);
+pub fn log_virtual_window(
+    total_rows: usize,
+    scroll: Option<ScrollSnapshot>,
+) -> (Range<usize>, f32, f32) {
+    if total_rows == 0 {
+        return (0..0, 0.0, 0.0);
+    }
+    let offset_y = scroll.map_or(0.0, |s| s.offset_y.max(0.0));
+    let viewport_height = scroll
+        .filter(|s| s.viewport_height.is_finite() && s.viewport_height > 0.0)
+        .map_or(DEFAULT_LOG_VIEWPORT_HEIGHT, |s| s.viewport_height);
+    let metrics = VirtualMetrics::with_row_height(
+        total_rows,
+        LOG_ROW_HEIGHT,
+        viewport_height,
+        LOG_OVERSCAN_ROWS,
+    );
+    let range = metrics.realized_range(offset_y);
+    let top_spacer = (range.start as f32 * LOG_ROW_HEIGHT).max(0.0);
+    let bottom_spacer = (total_rows.saturating_sub(range.end) as f32 * LOG_ROW_HEIGHT).max(0.0);
+    (range, top_spacer, bottom_spacer)
+}
 
-    let columns = vec![
-        table::column(
-            empty_header(),
-            move |entry: BackgroundLogEntry| -> Element<'static, Message> {
-                text(timestamp_text(&entry.timestamp))
-                    .size(ROW_TEXT_SIZE)
-                    .color(timestamp_color())
-                    .into()
-            },
-        )
-        .width(Length::Shrink),
-        table::column(
-            empty_header(),
-            move |entry: BackgroundLogEntry| -> Element<'static, Message> {
-                text(category_tag(entry.category))
-                    .size(ROW_TEXT_SIZE)
-                    .color(category_color(entry.category))
-                    .into()
-            },
-        )
-        .width(Length::Shrink),
-        table::column(
-            empty_header(),
-            move |entry: BackgroundLogEntry| -> Element<'static, Message> {
-                text(entry.message)
-                    .size(ROW_TEXT_SIZE)
-                    .color(message_color())
-                    .into()
-            },
-        )
-        .width(Length::Fill),
-    ];
+/// Renders a single virtualized log row from pre-formatted `Arc<str>` fields.
+fn render_log_row(row: &LogRow) -> Element<'static, Message> {
+    Row::with_children(vec![
+        text(row.timestamp_text.to_string())
+            .size(ROW_TEXT_SIZE)
+            .color(timestamp_color())
+            .width(Length::Fixed(TIMESTAMP_COL_WIDTH))
+            .into(),
+        text(row.category_tag.to_string())
+            .size(ROW_TEXT_SIZE)
+            .color(category_color(row.category))
+            .width(Length::Fixed(CATEGORY_COL_WIDTH))
+            .into(),
+        text(row.message.to_string())
+            .size(ROW_TEXT_SIZE)
+            .color(message_color())
+            .width(Length::Fill)
+            .into(),
+    ])
+    .spacing(LOG_COL_SPACING)
+    .padding([CELL_PADDING_Y, CELL_PADDING_X])
+    .height(Length::Fixed(LOG_ROW_HEIGHT))
+    .align_y(Alignment::Center)
+    .into()
+}
 
-    let grid = table::table(columns, entries.to_vec())
-        .padding_x(CELL_PADDING_X)
-        .padding_y(CELL_PADDING_Y)
-        .separator_x(0.0)
-        .separator_y(0.0)
-        .width(Length::Fill);
-
-    scrollable(grid)
+/// Wraps a virtualized row column in the stable [`LOG_SCROLLABLE_ID`] scrollable.
+fn wrap_log_scrollable(column: Column<'static, Message>) -> Element<'static, Message> {
+    scrollable(column)
         .id(LOG_SCROLLABLE_ID)
         .height(Length::Fill)
         .on_scroll(|viewport| {
@@ -974,4 +1240,54 @@ pub fn log_table(entries: &[BackgroundLogEntry]) -> Element<'static, Message> {
             })
         })
         .into()
+}
+
+/// Renders the virtualized log list inside its scrollable ([`LOG_SCROLLABLE_ID`]),
+/// materializing only the visible rows plus overscan with top/bottom `Space`
+/// spacers instead of cloning all `MAX_LOG_ENTRIES` rows per frame.
+///
+/// Purity: pure over `rows` and `scroll`.
+#[must_use]
+pub fn log_table_virtual(
+    rows: &[LogRow],
+    scroll: Option<ScrollSnapshot>,
+) -> Element<'static, Message> {
+    let (range, top_spacer, bottom_spacer) = log_virtual_window(rows.len(), scroll);
+
+    let mut column = Column::new().width(Length::Fill);
+    if top_spacer > 0.0 {
+        column = column.push(Space::new().height(Length::Fixed(top_spacer)));
+    }
+    for row in &rows[range] {
+        column = column.push(render_log_row(row));
+    }
+    if bottom_spacer > 0.0 {
+        column = column.push(Space::new().height(Length::Fixed(bottom_spacer)));
+    }
+
+    wrap_log_scrollable(column)
+}
+
+/// The log table inside its scrollable ([`LOG_SCROLLABLE_ID`]).
+///
+/// Compatibility wrapper over [`log_table_virtual`] for callers holding raw
+/// [`BackgroundLogEntry`] slices.
+///
+/// Purity: pure over `entries`; the only effect is the `ScrollReported`
+/// message the scrollable emits when the user scrolls.
+#[must_use]
+pub fn log_table(entries: &[BackgroundLogEntry]) -> Element<'static, Message> {
+    let (range, top_spacer, bottom_spacer) = log_virtual_window(entries.len(), None);
+    let mut column = Column::new().width(Length::Fill);
+    if top_spacer > 0.0 {
+        column = column.push(Space::new().height(Length::Fixed(top_spacer)));
+    }
+    for entry in &entries[range] {
+        column = column.push(render_log_row(&LogRow::from_entry(entry)));
+    }
+    if bottom_spacer > 0.0 {
+        column = column.push(Space::new().height(Length::Fixed(bottom_spacer)));
+    }
+
+    wrap_log_scrollable(column)
 }

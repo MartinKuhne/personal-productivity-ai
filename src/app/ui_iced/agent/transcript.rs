@@ -377,7 +377,7 @@ pub fn transcript_body(view_model: &AgentPanelViewModel) -> Element<'_, Message>
         children.push(thinking_block(view_model));
     }
 
-    for turn in &view_model.turns {
+    for turn in view_model.turns.iter() {
         children.push(render_turn(turn));
     }
 

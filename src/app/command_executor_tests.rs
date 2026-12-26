@@ -658,9 +658,7 @@ fn toggle_agent_debug_window_shortcut_flips_the_current_state() {
 fn debug_window_settings_are_applied_verbatim() {
     let mut orch = harness();
     orch.agent
-        .state_mut()
-        .debug_entries
-        .push(crate::agent::events::AgentDebugEntry {
+        .push_debug_entry(crate::agent::events::AgentDebugEntry {
             turn: 1,
             timestamp: chrono::Local::now(),
             kind: crate::agent::events::DebugEntryKind::Incoming,

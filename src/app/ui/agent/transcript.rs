@@ -6,7 +6,7 @@
 use crate::agent::events::DelegateToolCall;
 use crate::bus::events::agent::AgentEvent;
 use crate::ui::agent::agent_render::{
-    format_delegate_trace, format_tool_call_message, format_tool_result_message,
+    format_delegate_trace, format_tool_call_message, format_tool_result_value,
     split_thinking_and_content,
 };
 use uuid::Uuid;
@@ -42,6 +42,10 @@ pub struct AgentTranscript {
     /// Matches the pre-refactor `AgentState::response` / `full_response`
     /// buffer for no-regression rendering (US1, SC-002).
     pub content: String,
+    /// Monotonic revision bumped whenever `content` or `thinking` changes via
+    /// [`Self::apply_event`], [`Self::push_content`], [`Self::bump_revision`],
+    /// or [`Self::reset`].
+    pub content_revision: u64,
 }
 
 impl AgentTranscript {
@@ -52,7 +56,21 @@ impl AgentTranscript {
             blocks: Vec::new(),
             thinking: String::new(),
             content: String::new(),
+            content_revision: 0,
         }
+    }
+
+    /// Appends `text` to [`Self::content`] and bumps [`Self::content_revision`].
+    pub fn push_content(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.content.push_str(text);
+            self.bump_revision();
+        }
+    }
+
+    /// Advances [`Self::content_revision`] after an in-place mutation to [`Self::content`].
+    pub fn bump_revision(&mut self) {
+        self.content_revision = self.content_revision.wrapping_add(1);
     }
 
     /// Apply an [`AgentEvent`] to the transcript, updating `content`,
@@ -68,6 +86,7 @@ impl AgentTranscript {
                 let (thinking, content) = split_thinking_and_content(text);
                 if !thinking.is_empty() {
                     self.thinking.push_str(&thinking);
+                    self.bump_revision();
                     match self.blocks.last_mut() {
                         Some(TranscriptBlock::Thinking { text: buf }) => buf.push_str(&thinking),
                         _ => self
@@ -77,6 +96,7 @@ impl AgentTranscript {
                 }
                 if !content.is_empty() {
                     self.content.push_str(&content);
+                    self.bump_revision();
                     match self.blocks.last_mut() {
                         Some(TranscriptBlock::Content { text: buf }) => buf.push_str(&content),
                         _ => self.blocks.push(TranscriptBlock::Content { text: content }),
@@ -85,6 +105,9 @@ impl AgentTranscript {
             }
             AgentEvent::Thinking { text, .. } => {
                 self.thinking.push_str(text);
+                if !text.is_empty() {
+                    self.bump_revision();
+                }
                 match self.blocks.last_mut() {
                     Some(TranscriptBlock::Thinking { text: buf }) => buf.push_str(text),
                     _ => self
@@ -105,6 +128,7 @@ impl AgentTranscript {
                 let formatted = format_tool_call_message(name, &args_str);
                 self.content.push_str(&formatted);
                 self.content.push_str("\n\n");
+                self.bump_revision();
                 self.blocks.push(TranscriptBlock::ToolCall {
                     id: id.clone(),
                     name: name.clone(),
@@ -115,12 +139,9 @@ impl AgentTranscript {
             AgentEvent::ToolResult {
                 id, name, result, ..
             } => {
-                let result_str = match result {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => serde_json::to_string(result).unwrap_or_default(),
-                };
-                let formatted = format_tool_result_message(name, &result_str);
+                let formatted = format_tool_result_value(name, result);
                 self.content.push_str(&formatted);
+                self.bump_revision();
                 // Format structured delegate sub-agent trace (FR-014, SC-006).
                 if name == "web_delegate"
                     && let Some(data) = result.get("data")
@@ -155,6 +176,7 @@ impl AgentTranscript {
         self.blocks.clear();
         self.thinking.clear();
         self.content.clear();
+        self.bump_revision();
     }
 }
 

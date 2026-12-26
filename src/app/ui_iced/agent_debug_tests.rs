@@ -11,6 +11,7 @@
 //! user paths ([RUST-006]).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use chrono::{DateTime, Local, TimeZone, Timelike};
 use serde_json::{Value, json};
@@ -486,7 +487,7 @@ fn a_boundary_row_is_not_expandable_and_has_no_body() {
     let row = DebugEntryView {
         id: 0,
         entry: boundary(1),
-        json: String::new(),
+        json: Arc::new(String::new()),
     };
     assert!(row.is_boundary());
     assert!(!row.has_body());
@@ -498,7 +499,7 @@ fn an_entry_row_reports_its_body() {
     let row = DebugEntryView {
         id: 1,
         entry: entry(1, DebugEntryKind::Outgoing, "x"),
-        json: "{\n  \"a\": 1\n}".to_string(),
+        json: Arc::new("{\n  \"a\": 1\n}".to_string()),
     };
     assert!(!row.is_boundary());
     assert!(row.has_body());
@@ -510,7 +511,7 @@ fn an_entry_with_no_content_renders_no_body() {
     let row = DebugEntryView {
         id: 1,
         entry: entry_with(1, DebugEntryKind::Incoming, "x", None),
-        json: String::new(),
+        json: Arc::new(String::new()),
     };
     assert!(!row.has_body());
 }
@@ -822,17 +823,13 @@ fn from_app_reads_the_agent_panel_state_accessors() {
     app.orchestrator.agent_panel_state.debug_auto_scroll = false;
     app.orchestrator.agent_panel_state.debug_json_rows = 24;
 
-    app.orchestrator
-        .agent
-        .state_mut()
-        .debug_entries
-        .push(boundary(1));
-    app.orchestrator.agent.state_mut().debug_entries.push(entry(
+    app.orchestrator.agent.push_debug_entry(boundary(1));
+    app.orchestrator.agent.push_debug_entry(entry(
         1,
         DebugEntryKind::Outgoing,
         "Turn 1 — Outgoing",
     ));
-    app.orchestrator.agent.state_mut().debug_entries.push(entry(
+    app.orchestrator.agent.push_debug_entry(entry(
         1,
         DebugEntryKind::Incoming,
         "Turn 1 — Incoming",
@@ -863,12 +860,12 @@ fn from_app_skips_the_row_pipeline_while_the_window_is_closed() {
     app.orchestrator.agent_panel_state.debug_auto_scroll = false;
     app.orchestrator.agent_panel_state.debug_json_rows = 24;
 
-    app.orchestrator.agent.state_mut().debug_entries.push(entry(
+    app.orchestrator.agent.push_debug_entry(entry(
         1,
         DebugEntryKind::Outgoing,
         "Turn 1 — Outgoing",
     ));
-    app.orchestrator.agent.state_mut().debug_entries.push(entry(
+    app.orchestrator.agent.push_debug_entry(entry(
         2,
         DebugEntryKind::Incoming,
         "Turn 1 — Incoming",
@@ -902,7 +899,7 @@ fn from_app_skips_the_row_pipeline_while_the_window_is_closed() {
 fn from_app_builds_rows_once_the_window_opens() {
     let mut app = crate::ui::FastMdApp::empty_state(crate::config::AppConfig::default());
     app.orchestrator.agent_panel_state.show_debug_window = false;
-    app.orchestrator.agent.state_mut().debug_entries.push(entry(
+    app.orchestrator.agent.push_debug_entry(entry(
         1,
         DebugEntryKind::Incoming,
         "Turn 1 — Incoming",
@@ -1126,4 +1123,130 @@ fn copy_json_command_carries_the_exact_payload() {
         copy_json_command(json.clone()),
         Message::AgentDebug(AgentDebugMessage::CopyJsonRequested { content: json })
     );
+}
+
+#[test]
+fn expanded_rows_use_unique_copy_json_button_ids() {
+    let entries = vec![
+        entry(1, DebugEntryKind::Outgoing, "Turn 1 — Outgoing"),
+        entry(2, DebugEntryKind::Incoming, "Turn 2 — Incoming"),
+    ];
+    let view_model = AgentDebugViewModel::from_entries(&entries, true, "", true, 8)
+        .with_expanded(HashSet::from([0, 1]));
+
+    let mut ui = iced_test::simulator(entry_list(&view_model));
+    let expected_first = iced::widget::Id::from("agent_debug_copy_json_0".to_string());
+    let expected_second = iced::widget::Id::from("agent_debug_copy_json_1".to_string());
+
+    assert!(
+        ui.find(expected_first).is_ok(),
+        "first expanded row must expose unique Copy JSON id agent_debug_copy_json_0"
+    );
+    assert!(
+        ui.find(expected_second).is_ok(),
+        "second expanded row must expose unique Copy JSON id agent_debug_copy_json_1"
+    );
+}
+
+#[test]
+fn lazy_json_only_formats_expanded_rows_and_caches_arc_rows() {
+    use std::collections::VecDeque;
+
+    let mut entries = VecDeque::new();
+    entries.push_back(entry(1, DebugEntryKind::Outgoing, "Turn 1"));
+    entries.push_back(entry(2, DebugEntryKind::Incoming, "Turn 2"));
+
+    let mut win_state = AgentDebugWindowState::new();
+    win_state.open();
+
+    // Collapsed: zero display_json work is performed.
+    let vm1 = AgentDebugViewModel::from_deque_cached(
+        &entries,
+        0,
+        1,
+        true,
+        "",
+        true,
+        8,
+        &mut win_state,
+        None,
+    );
+    assert_eq!(win_state.json_cache_len(), 0);
+    assert!(vm1.rows[0].json.is_empty());
+    assert!(vm1.rows[1].json.is_empty());
+    assert!(
+        vm1.rows[0].has_body(),
+        "collapsed rows with content remain expandable"
+    );
+
+    // Repeated snapshot with unchanged revision/search/expanded_rev hits cache (Arc::ptr_eq).
+    let vm2 = AgentDebugViewModel::from_deque_cached(
+        &entries,
+        0,
+        1,
+        true,
+        "",
+        true,
+        8,
+        &mut win_state,
+        None,
+    );
+    assert!(Arc::ptr_eq(&vm1.rows, &vm2.rows));
+
+    // Expanding row 1 computes display_json only for row 1.
+    win_state.toggle_entry(1);
+    let vm3 = AgentDebugViewModel::from_deque_cached(
+        &entries,
+        0,
+        1,
+        true,
+        "",
+        true,
+        8,
+        &mut win_state,
+        None,
+    );
+    assert_eq!(win_state.json_cache_len(), 1);
+    assert!(vm3.rows[0].json.is_empty());
+    assert!(vm3.rows[1].json.contains("\"key\": \"value\""));
+    assert!(!Arc::ptr_eq(&vm1.rows, &vm3.rows));
+
+    // Evicting past row 1 drops its cached JSON and expanded flag.
+    win_state.evict_json_cache_before(2);
+    assert_eq!(win_state.json_cache_len(), 0);
+    assert!(!win_state.is_expanded(1));
+}
+
+#[test]
+fn visible_entry_window_virtualizes_large_list_and_honors_expanded_heights() {
+    let entries: Vec<AgentDebugEntry> = (0..500)
+        .map(|i| entry(i, DebugEntryKind::Outgoing, &format!("Turn {i}")))
+        .collect();
+    let vm = AgentDebugViewModel::from_entries(&entries, true, "", true, 8);
+
+    // Unknown/None viewport still renders a sensible default initial window, not all 500.
+    let (range_initial, top_initial, bottom_initial) =
+        super::visible_entry_window(&vm.rows, &HashSet::new(), 8, None);
+    assert_eq!(range_initial.start, 0);
+    assert!(range_initial.len() < 60);
+    assert_eq!(top_initial, 0.0);
+    assert!(bottom_initial > 0.0);
+
+    // Scrolled viewport renders mid-list slice with top and bottom spacers.
+    let mid_scroll = ScrollSnapshot {
+        offset_y: 4_000.0,
+        viewport_height: 300.0,
+        content_height: 15_000.0,
+    };
+    let (range_mid, top_mid, bottom_mid) =
+        super::visible_entry_window(&vm.rows, &HashSet::new(), 8, Some(mid_scroll));
+    assert!(range_mid.start > 0);
+    assert!(range_mid.end < 500);
+    assert!(top_mid > 0.0);
+    assert!(bottom_mid > 0.0);
+
+    // Expanding a row increases its estimated height.
+    let collapsed_h = super::estimated_row_height(&vm.rows[0], false, 8);
+    let expanded_h = super::estimated_row_height(&vm.rows[0], true, 8);
+    assert!(expanded_h > collapsed_h);
 }
