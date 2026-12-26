@@ -64,6 +64,7 @@ mod tests;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use iced::widget::{Column, Row, Space, container, mouse_area, pick_list, scrollable, text};
 use iced::{Alignment, Background, Element, Length, Size};
@@ -329,11 +330,19 @@ impl BatchDialogViewModel {
             .with_orientation(RadioOrientation::HorizontalWrap)
     }
 
+    /// Returns a borrowed reference to the process-cached empty snapshot so
+    /// closed-dialog rebuilds avoid allocating pattern strings or radio models.
+    #[must_use]
+    pub fn cached_empty() -> &'static Self {
+        static EMPTY: OnceLock<BatchDialogViewModel> = OnceLock::new();
+        EMPTY.get_or_init(Self::default)
+    }
+
     /// A snapshot with no candidates, nothing selected and no run in
     /// flight — the state the card shows before the reducer has filled it.
     #[must_use]
     pub fn empty() -> Self {
-        Self::default()
+        Self::cached_empty().clone()
     }
 
     /// Snapshots a [`BatchDialogConfig`] with an idle

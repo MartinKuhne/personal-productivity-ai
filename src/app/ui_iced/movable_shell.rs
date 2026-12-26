@@ -61,6 +61,7 @@ mod tests;
 use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::{Message, MovableCard, MovableMessage};
+use crate::ui_iced::pointer_area::pointer_press_area;
 use hoarfrost::geometry::clamp::ResizeHandle;
 use hoarfrost::surface::movable::{
     FILTER_BAR_HEIGHT, FOOTER_HEIGHT, MovableHost, RESIZE_HANDLE_SIZE, TITLE_BAR_HEIGHT,
@@ -69,7 +70,7 @@ use hoarfrost::surface::movable::{
 use hoarfrost::widget::button::ButtonVariant;
 use hoarfrost::widget::button_widget::Button;
 use iced::widget::{Column, Row, container, mouse_area, space, stack, text};
-use iced::{Alignment, Background, Border, Element, Length, Padding, Point, Rectangle, Size};
+use iced::{Alignment, Background, Border, Element, Length, Padding, Point};
 
 /// Id string of the log card's content viewport.
 const LOGS_VIEWPORT_ID: &str = "movable.logs.viewport";
@@ -100,11 +101,21 @@ const TITLE_GRIP_GAP: f32 = 6.0;
 /// that is where the grip's hit box begins.
 const FOOTER_PADDING_HORIZONTAL: f32 = 12.0;
 
-/// Focus id for the Close button in the title bar.
-///
-/// Public so a card's own test can address the shell-supplied `Close ×`
-/// rather than restating the string ([RUST-021]).
-pub const CLOSE_BUTTON_FOCUS_ID: &str = "movable.title_bar.close";
+/// Focus id for the Logs card's Close button in the title bar.
+pub const LOGS_CLOSE_BUTTON_FOCUS_ID: &str = "movable.logs.close";
+
+/// Focus id for the Agent Debug card's Close button in the title bar.
+pub const DEBUG_CLOSE_BUTTON_FOCUS_ID: &str = "movable.agent_debug.close";
+
+/// Returns the scoped close-button focus id for `card` so simultaneously open
+/// movable cards never collide on `FocusId`.
+#[must_use]
+pub const fn close_button_focus_id(card: MovableCard) -> &'static str {
+    match card {
+        MovableCard::Logs => LOGS_CLOSE_BUTTON_FOCUS_ID,
+        MovableCard::AgentDebug => DEBUG_CLOSE_BUTTON_FOCUS_ID,
+    }
+}
 
 /// Stable iced widget id of one movable card's content viewport.
 ///
@@ -140,11 +151,28 @@ pub fn movable_shell<'a>(
     content: Element<'a, Message>,
     status: Element<'a, Message>,
 ) -> Element<'a, Message> {
+    movable_shell_with_capture(host, card, controls, content, status, false)
+}
+
+/// Renders one Band-1 movable card with explicit move-capture gating.
+///
+/// When `capturing` is `false` (idle hover), the title bar and resize grip emit
+/// **zero** pointer-move messages; move events are only emitted while `capturing`
+/// is `true` (active drag or resize).
+#[must_use]
+pub fn movable_shell_with_capture<'a>(
+    host: &MovableHost,
+    card: MovableCard,
+    controls: Row<'a, Message>,
+    content: Element<'a, Message>,
+    status: Element<'a, Message>,
+    capturing: bool,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
     let geometry = host.geometry();
 
     let body: Column<'a, Message> = Column::new()
-        .push(title_bar(host, card, palette))
+        .push(title_bar(host, card, palette, capturing))
         .push(filter_bar(controls, palette))
         .push(Element::from(
             container(content)
@@ -165,7 +193,7 @@ pub fn movable_shell<'a>(
                     ..Default::default()
                 }),
         ))
-        .push(footer(host, card, status, palette));
+        .push(footer(card, status, palette, capturing));
 
     // The card-wide absorber. A press anywhere on the card that no inner
     // control claimed stops here instead of falling through to Band 0 —
@@ -205,7 +233,12 @@ pub fn movable_shell<'a>(
 /// the app **deliberately does not surface it**: no dock behaviour exists, so
 /// the button would be — and was — inert. The framework keeps the target for
 /// its own §4.7.1 model, gallery and tests.
-fn title_bar(host: &MovableHost, card: MovableCard, palette: Palette) -> Element<'static, Message> {
+fn title_bar(
+    host: &MovableHost,
+    card: MovableCard,
+    palette: Palette,
+    capturing: bool,
+) -> Element<'static, Message> {
     let title = text(host.title().to_owned())
         .size(crate::ui_iced::logs::ROW_TEXT_SIZE)
         .color(palette.text_strong);
@@ -220,20 +253,20 @@ fn title_bar(host: &MovableHost, card: MovableCard, palette: Palette) -> Element
         .height(Length::Fixed(TITLE_BAR_HEIGHT))
         .padding(Padding::from([0.0, TITLE_BAR_PADDING_HORIZONTAL]));
 
-    // The drag lane. `on_press` carries no point in iced 0.14, so the reducer
-    // pairs a press with the last position this lane reported — and `on_move`
-    // reports it **relative to the bar's own bounds**, so the host's own
-    // title-bar origin is added back to keep the message root-space (see the
-    // module header for why the base-layer cursor cannot stand in for it).
-    let origin = host.title_bar().position();
-    mouse_area(bar)
-        .on_move(move |at: Point| {
-            Message::Movable(MovableMessage::Moved {
-                card,
-                at: to_root(origin, at),
-            })
+    // Zero-message pointer hover when idle: `on_move_when(capturing, ...)` emits
+    // `Moved` only while actively dragging/resizing. On press, prime `Moved`
+    // with the exact press point right before `TitlePressed` so the existing
+    // reducer knows where the drag began without idle hover traffic.
+    pointer_press_area(bar)
+        .on_move_when(capturing, move |at: Point| {
+            Message::Movable(MovableMessage::Moved { card, at })
         })
-        .on_press(Message::Movable(MovableMessage::TitlePressed { card }))
+        .on_press_all(move |at: Point| {
+            vec![
+                Message::Movable(MovableMessage::Moved { card, at }),
+                Message::Movable(MovableMessage::TitlePressed { card }),
+            ]
+        })
         .interaction(iced::mouse::Interaction::Grab)
         .into()
 }
@@ -251,7 +284,7 @@ fn close_action(card: MovableCard) -> Button<'static, Message> {
         ButtonVariant::Ghost,
         text(CLOSE_GLYPH).size(crate::ui_iced::logs::ROW_TEXT_SIZE),
         Message::Movable(MovableMessage::CloseRequested { card }),
-        CLOSE_BUTTON_FOCUS_ID,
+        close_button_focus_id(card),
     )
     .palette(Palette::pro())
     .with_tooltip(strings::MOVABLE_CLOSE_TOOLTIP)
@@ -289,10 +322,10 @@ fn filter_bar<'a>(controls: Row<'a, Message>, palette: Palette) -> Element<'a, M
 /// the hit box the same rectangle; the status line's right inset is the grip
 /// width so no status control hides underneath it.
 fn footer<'a>(
-    host: &MovableHost,
     card: MovableCard,
     status: Element<'a, Message>,
     palette: Palette,
+    capturing: bool,
 ) -> Element<'a, Message> {
     let bar = Row::new()
         .push(status)
@@ -311,7 +344,7 @@ fn footer<'a>(
             .width(Length::Fill)
             .height(Length::Fixed(FOOTER_HEIGHT))
             .into(),
-        container(resize_grip(host, card, palette))
+        container(resize_grip(card, palette, capturing))
             .width(Length::Fill)
             .height(Length::Fixed(FOOTER_HEIGHT))
             .align_x(Alignment::End)
@@ -337,75 +370,45 @@ fn footer<'a>(
 /// The footer's ◢ grab handle: a [`RESIZE_HANDLE_SIZE`] square sitting exactly
 /// on the host's `BottomRight` grip rectangle (`UIF-MOV-002`).
 ///
-/// Like the title bar's lane it reports moves, translated into root space by
-/// that rectangle's own origin, so the press it precedes can be positioned
-/// without the base-layer cursor — which goes silent the moment the pointer
-/// reaches the grip (see the module header).
-fn resize_grip(
-    host: &MovableHost,
-    card: MovableCard,
-    palette: Palette,
-) -> Element<'static, Message> {
-    let band = host
-        .resize_grip(ResizeHandle::BottomRight)
-        .unwrap_or_else(|| corner_of(host.card(), RESIZE_HANDLE_SIZE));
-    let origin = band.position();
-
-    mouse_area(
+/// Emits pointer moves **only** while `capturing` is `true`, so idle hover
+/// produces zero messages.
+fn resize_grip(card: MovableCard, palette: Palette, capturing: bool) -> Element<'static, Message> {
+    pointer_press_area(
         container(text(strings::ICON_RESIZE_GRIP).color(palette.text_muted))
             .width(Length::Fixed(RESIZE_HANDLE_SIZE))
             .height(Length::Fixed(RESIZE_HANDLE_SIZE))
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )
-    .on_move(move |at: Point| {
-        Message::Movable(MovableMessage::Moved {
-            card,
-            at: to_root(origin, at),
-        })
+    .on_move_when(capturing, move |at: Point| {
+        Message::Movable(MovableMessage::Moved { card, at })
     })
-    .on_press(Message::Movable(MovableMessage::GripPressed {
-        card,
-        handle: ResizeHandle::BottomRight,
-    }))
+    .on_press_all(move |at: Point| {
+        vec![
+            Message::Movable(MovableMessage::Moved { card, at }),
+            Message::Movable(MovableMessage::GripPressed {
+                card,
+                handle: ResizeHandle::BottomRight,
+            }),
+        ]
+    })
     .interaction(iced::mouse::Interaction::ResizingDiagonallyDown)
     .into()
-}
-
-/// Lifts a band-relative point into root space by that band's origin.
-///
-/// The single place the shell performs the translation, so no lane can forget
-/// it and publish a point the host would classify against the wrong pixel
-/// ([RUST-023]).
-fn to_root(origin: Point, at: Point) -> Point {
-    Point::new(origin.x + at.x, origin.y + at.y)
-}
-
-/// The `side × side` square tucked into `rect`'s bottom-right corner.
-///
-/// Only used as the fallback when the host reports no rectangle for a handle
-/// it always has one for, so a frame never has to unwrap.
-fn corner_of(rect: Rectangle, side: f32) -> Rectangle {
-    Rectangle::new(
-        Point::new(rect.x + rect.width - side, rect.y + rect.height - side),
-        Size::new(side, side),
-    )
 }
 
 /// The full-screen capture lane a card mounts **while it holds a drag or a
 /// resize** (`UIF-MOV-001`, `UIF-MOV-002`).
 ///
 /// Without it the moves stop the moment the card runs out from under the
-/// pointer: the title bar's own [`mouse_area`] only reports while the
+/// pointer: the title bar's own press lane only reports while the
 /// cursor is over the title bar, and a drag that outruns the cursor would
 /// freeze the card mid-gesture. Mounting a full-area `mouse_area` above
 /// every layer for the duration of the gesture keeps `Moved` arriving, and
 /// the release lands here too rather than being lost on whatever the card
 /// just uncovered.
 ///
-/// This lane needs no `to_root` translation: it spans the whole viewport
-/// from its origin, so its band-relative point already *is* the root-space
-/// one.
+/// This lane spans the whole viewport from its origin, so its point already
+/// *is* root-space.
 ///
 /// This is the one place a full-area blocker is legitimate: it exists only
 /// while the user is holding the card, and the whole point of holding it is

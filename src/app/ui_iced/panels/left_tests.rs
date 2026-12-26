@@ -2778,25 +2778,22 @@ fn the_overlay_widget_cost_is_stated_and_bounded() {
     );
 
     assert_eq!(row_overlay(0, WIDE_ROW, true, false).widget_cost(), 2);
-    assert_eq!(row_overlay(1, WIDE_ROW, false, false).widget_cost(), 3);
-    assert_eq!(row_overlay(1, WIDE_ROW, true, false).widget_cost(), 4);
-    assert_eq!(row_overlay(3, WIDE_ROW, true, true).widget_cost(), 8);
+    assert_eq!(row_overlay(1, WIDE_ROW, false, false).widget_cost(), 2);
+    assert_eq!(row_overlay(1, WIDE_ROW, true, false).widget_cost(), 2);
+    assert_eq!(row_overlay(3, WIDE_ROW, true, true).widget_cost(), 2);
 
-    // The formula, so a future edit cannot change the shape silently. The one
-    // exception is the empty overlay, which skips the `Stack` entirely.
+    // The formula, so a future edit cannot change the shape silently. An empty
+    // overlay skips the `Stack` entirely; any non-empty overlay pays a constant
+    // O(1) cost (1 Stack + 1 RowStripes quad painter).
     for depth in 0..8usize {
         for selected in [false, true] {
             let overlay = row_overlay(depth, WIDE_ROW, selected, false);
-            let expected = if depth == 0 && !selected {
-                0
-            } else {
-                1 + usize::from(selected) + depth * 2
-            };
+            let expected = if depth == 0 && !selected { 0 } else { 2 };
             assert_eq!(
                 overlay.widget_cost(),
                 expected,
-                "case 'depth {depth}, selected={selected}': cost must be \
-                 1 Stack + the bar + 2 per guide"
+                "case 'depth {depth}, selected={selected}': cost must be 0 when \
+                 empty or constant 2 (1 Stack + 1 RowStripes painter)"
             );
             assert_eq!(
                 overlay.is_empty(),
@@ -2807,12 +2804,12 @@ fn the_overlay_widget_cost_is_stated_and_bounded() {
         }
     }
 
-    // A worst-case row in this app's tree, bounded.
+    // A worst-case row in this app's tree stays O(1).
     let worst = row_overlay(MAX_ROW_INDENT_DEPTH, WIDE_ROW, true, true);
     assert_eq!(
         worst.widget_cost(),
-        1 + 1 + MAX_ROW_INDENT_DEPTH * 2,
-        "the deepest selectable row is the ceiling"
+        2,
+        "deep rows must stay constant O(1) widget cost via RowStripes"
     );
 }
 
@@ -2861,7 +2858,10 @@ fn snapshot(rows: Vec<FlatRow>) -> LeftPanelViewModel {
         results: Arc::new(Vec::new()),
         selected_file: None,
         selected_files: Vec::new(),
-        pdf_backed: HashSet::new(),
+        selected_file_set: Arc::new(HashSet::new()),
+        pdf_backed: Arc::new(HashSet::new()),
+        tree_scroll: None,
+        search_scroll: None,
         folder_skills: Vec::new(),
         note_skills: Vec::new(),
         typst_available: false,
@@ -3405,10 +3405,10 @@ fn the_panel_builds_every_row_and_body_posture() {
         PathBuf::from("/lib/note.md"),
         PathBuf::from("/lib/a/b/c/d/deep.md"),
     ];
-    view_model.pdf_backed = HashSet::from([
+    view_model.pdf_backed = Arc::new(HashSet::from([
         PathBuf::from("/lib/a/b/c/d/deep.md"),
         PathBuf::from("/lib/a/b/c/d/e/f/g/h/deeper.md"),
-    ]);
+    ]));
     view_model.hovered_row = Some(PathBuf::from("/lib/hover.md"));
     view_model.multi_select = true;
 
@@ -3484,22 +3484,18 @@ fn a_stripe_at_the_left_edge_skips_the_offset_wrapper_and_an_offset_one_uses_it(
         color: iced::Color::BLACK,
     };
 
-    let _bar_element = stripe_element(bar, Length::Fixed(ROW_MIN_HEIGHT));
-    let _guide_element = stripe_element(guide, Length::Fixed(ROW_MIN_HEIGHT));
-
-    // The asymmetry the wrapper exists to create, pinned on the data the
-    // builder consumes rather than on the widgets it produces.
+    let overlay = RowOverlay {
+        selection_bar: Some(bar),
+        guides: vec![guide],
+    };
     assert_eq!(bar.x, 0.0, "the selection bar is the row's left edge");
     assert!(guide.x > 0.0, "a guide must be offset, got {}", guide.x);
     assert_eq!(
-        RowOverlay {
-            selection_bar: Some(bar),
-            guides: vec![guide],
-        }
-        .widget_cost(),
-        1 + 1 + 2,
-        "one Stack, one widget for the bar, two for the offset guide"
+        overlay.widget_cost(),
+        2,
+        "one Stack plus one RowStripes widget covers both bar and guides"
     );
+    let _widget = Element::<Message>::new(RowStripes { overlay });
 }
 
 /// The search-result card's optional lines, including the case where the
@@ -4049,4 +4045,113 @@ fn single_line_tree_row_keeps_minimum_height_floor() {
         (row_height - ROW_MIN_HEIGHT).abs() < f32::EPSILON,
         "single-line row must have ROW_MIN_HEIGHT ({ROW_MIN_HEIGHT}), got {row_height}"
     );
+}
+
+#[test]
+fn tree_virtual_window_bounds_large_trees_and_tracks_scroll() {
+    assert_eq!(tree_virtual_window(0, None), (0..0, 0.0, 0.0));
+
+    let scroll = ScrollSnapshot {
+        offset_y: 240.0, // row 10 at 24px
+        viewport_height: 240.0,
+        content_height: 2400.0,
+    };
+    let (range, top, bottom) = tree_virtual_window(5_000, Some(scroll));
+    assert!(
+        range.len() < 30,
+        "expected bounded realized window, got {range:?}"
+    );
+    assert!(range.contains(&10));
+    assert!(top > 0.0);
+    assert!(bottom > 0.0);
+    assert!(
+        (top + (range.len() as f32 * ROW_MIN_HEIGHT) + bottom - (5_000.0 * ROW_MIN_HEIGHT)).abs()
+            < 1.0
+    );
+
+    // Invalid viewport falls back to default height instead of hiding all rows.
+    let (fallback, _, _) = tree_virtual_window(
+        50,
+        Some(ScrollSnapshot {
+            offset_y: 0.0,
+            viewport_height: 0.0,
+            content_height: 1200.0,
+        }),
+    );
+    assert!(!fallback.is_empty());
+}
+
+#[test]
+fn search_virtual_window_bounds_large_result_lists() {
+    assert_eq!(search_virtual_window(0, None), (0..0, 0.0, 0.0));
+
+    let stride = SEARCH_ROW_HEIGHT + RESULT_LINE_SPACING;
+    let scroll = ScrollSnapshot {
+        offset_y: stride * 20.0,
+        viewport_height: stride * 5.0,
+        content_height: stride * 500.0,
+    };
+    let (range, top, bottom) = search_virtual_window(500, Some(scroll));
+    assert!(
+        range.len() < 20,
+        "expected bounded search window, got {range:?}"
+    );
+    assert!(range.contains(&20));
+    assert!(top > 0.0);
+    assert!(bottom > 0.0);
+}
+
+#[test]
+fn tree_body_virtual_materializes_only_visible_window_for_large_tree() {
+    let rows: Vec<FlatRow> = (0..200)
+        .map(|i| {
+            file_row(
+                &format!("note-{i:03}.md"),
+                &format!("/work/note-{i:03}.md"),
+                0,
+            )
+        })
+        .collect();
+    let vm = snapshot(rows);
+    let scroll = ScrollSnapshot {
+        offset_y: 24.0 * 100.0,
+        viewport_height: 24.0 * 4.0,
+        content_height: 24.0 * 200.0,
+    };
+    let element = tree_body_virtual(&vm, Some(scroll));
+    let mut ui = laid_out(iced::Size::new(300.0, 120.0), element);
+
+    let has_text = |ui: &mut iced_test::Simulator<'_, Message, iced::Theme, iced::Renderer>,
+                    needle: &str| {
+        let needle = needle.to_owned();
+        ui.find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text { content, .. } if content.contains(&needle) => Some(()),
+            _ => None,
+        })
+        .is_ok()
+    };
+    assert!(has_text(&mut ui, "note-100.md"));
+    assert!(
+        !has_text(&mut ui, "note-000.md"),
+        "off-screen row 0 must not be materialized when scrolled to row 100"
+    );
+}
+
+#[test]
+fn from_app_with_skills_and_pdf_backed_reuses_arc_set_and_builds_selected_set() {
+    let mut app = crate::ui_iced::test_helpers::test_app();
+    let target = PathBuf::from("/work/selected.md");
+    app.selection_mut()
+        .selected_files_mut()
+        .insert(target.clone());
+    let prebuilt = Arc::new(HashSet::from([target.clone()]));
+
+    let vm = LeftPanelViewModel::from_app_with_skills_and_pdf_backed(
+        &app,
+        Vec::new(),
+        Vec::new(),
+        Arc::clone(&prebuilt),
+    );
+    assert!(Arc::ptr_eq(&vm.pdf_backed, &prebuilt));
+    assert!(vm.selected_file_set.contains(&target));
 }

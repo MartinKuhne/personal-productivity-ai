@@ -891,7 +891,7 @@ fn to_geometry_maps_the_fields_in_the_frameworks_order() {
 
 use crate::bus::events::user_command::UserCommand;
 use crate::ui_iced::message::{MovableCard, MovableMessage};
-use crate::ui_iced::movable_shell::{CLOSE_BUTTON_FOCUS_ID, content_viewport_id};
+use crate::ui_iced::movable_shell::{close_button_focus_id, content_viewport_id};
 use hoarfrost::focus::FocusState;
 use hoarfrost::surface::input_dialog::BUTTON_MIN_WIDTH;
 use hoarfrost::surface::movable::{MovableGeometry, MovableHost, MovableSpec, NoopGeometryStorage};
@@ -1030,7 +1030,7 @@ fn movable_logs_card_is_built_by_the_shell_that_paints_an_opaque_card() {
 /// Defect #10 — "it has no 'x' to close it".
 ///
 /// The shell's title bar carries the `Close ×` control under
-/// [`CLOSE_BUTTON_FOCUS_ID`]; pressing it must raise
+/// [`close_button_focus_id`]; pressing it must raise
 /// `MovableMessage::CloseRequested { card: Logs }`, which the reducer turns
 /// into the same `UserCommand` the menu entry uses.
 #[test]
@@ -1039,7 +1039,7 @@ fn movable_logs_card_title_bar_close_raises_close_requested() {
     let view_model = populated_view_model();
     let mut ui = sim(background_logs_movable_card(&host, &view_model));
 
-    let bounds = focusable_bounds(&mut ui, CLOSE_BUTTON_FOCUS_ID)
+    let bounds = focusable_bounds(&mut ui, close_button_focus_id(MovableCard::Logs))
         .expect("defect #10: the Logs card must carry the shell's title-bar `Close ×` control");
     click_at(&mut ui, bounds.center());
 

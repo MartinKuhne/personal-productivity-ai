@@ -587,11 +587,11 @@ fn hamburger_item_from_entry_rejects_non_actionable_rows() {
 #[test]
 fn tag_filter_option_commands_cover_all_and_each_tag() {
     let mut vm = view_model_with_models();
-    vm.tag_options = vec![
+    vm.tag_options = Arc::from([
         TagFilterOption::all(),
         TagFilterOption::for_tag("Rust"),
         TagFilterOption::for_tag("Docs"),
-    ];
+    ]);
 
     let commands: Vec<UserCommand> = vm.tag_options.iter().map(|o| o.command()).collect();
     assert_eq!(
@@ -1034,4 +1034,13 @@ fn build_menu_entries_appends_chatgpt_auth_entry_by_state() {
             OPENAI_CHATGPT_PROVIDER_KEY.to_string()
         ))
     );
+}
+
+#[test]
+fn from_app_with_logs_visible_avoids_locking_and_sets_flag() {
+    let app = test_app();
+    let vm_on = TopBarViewModel::from_app_with_logs_visible(&app, true);
+    let vm_off = TopBarViewModel::from_app_with_logs_visible(&app, false);
+    assert!(vm_on.show_background_logs);
+    assert!(!vm_off.show_background_logs);
 }

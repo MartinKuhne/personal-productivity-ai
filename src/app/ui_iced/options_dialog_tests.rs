@@ -1527,6 +1527,21 @@ mod full_app_tier2 {
         }
     }
 
+    #[test]
+    fn empty_view_model_shares_memoized_arcs() {
+        let first = OptionsDialogViewModel::empty();
+        let second = OptionsDialogViewModel::empty();
+        assert!(std::sync::Arc::ptr_eq(&first.draft, &second.draft));
+        assert!(std::sync::Arc::ptr_eq(
+            &first.strategy_radio_model,
+            &second.strategy_radio_model
+        ));
+        assert!(std::ptr::eq(
+            OptionsDialogViewModel::cached_empty(),
+            OptionsDialogViewModel::cached_empty()
+        ));
+    }
+
     /// Captures full-window (`1000 × 700`, `pixel_scale = 1.0`, dark theme)
     /// screenshots of the Options dialog into `FASTMD_CAPTURE_OPTIONS_DIR` for
     /// visual audit. Ignored by default so normal `cargo nextest` runs never
