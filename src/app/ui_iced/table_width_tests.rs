@@ -499,11 +499,10 @@ fn test_fira_sans_is_pinned_by_name_because_the_engine_also_holds_system_fonts()
         fira.as_deref().is_some_and(|n| n.starts_with("Fira")),
         "the by-name request must land on iced's own Fira Sans face, got {fira:?}"
     );
-    assert!(
-        db.faces().count() > 1,
-        "the host font collection is expected to be loaded alongside Fira Sans; \
-         if that ever stops being true the by-name pin is still correct but this \
-         test should be revisited"
+    assert_eq!(
+        db.faces().count(),
+        1,
+        "isolated fontdb must load only bundled Fira Sans without scanning OS fonts"
     );
 }
 
@@ -1719,4 +1718,92 @@ fn test_solver_available_width_boundaries_around_the_outer_bands() {
         1.0,
         "one pixel past the bands must reach the solver as one pixel"
     );
+}
+
+#[test]
+fn test_fira_sans_shaper_loads_only_bundled_fira_sans_face() {
+    let shaper = FiraSansShaper::with_generation_capacity(4);
+    assert_eq!(
+        shaper.font_system.db().len(),
+        1,
+        "isolated fontdb must load only FIRA_SANS_REGULAR without scanning OS fonts"
+    );
+}
+
+#[test]
+fn test_fira_sans_shaper_two_generation_cache_preserves_and_promotes_hot_entries() {
+    let mut shaper = FiraSansShaper::with_generation_capacity(2);
+    let size_bits = 14.0_f32.to_bits();
+
+    shaper.insert(size_bits, "alpha", 10.0);
+    shaper.insert(size_bits, "beta", 20.0);
+    assert_eq!(shaper.cached_entries, 2);
+    assert!(shaper.previous_cache.is_empty());
+
+    // Inserting a 3rd entry rotates generation 1 into `previous_cache`.
+    shaper.insert(size_bits, "gamma", 30.0);
+    assert_eq!(shaper.cached_entries, 1);
+    assert_eq!(shaper.previous_cache[&size_bits].len(), 2);
+
+    // Hot entry "alpha" survives in `previous_cache` and is promoted on lookup.
+    assert_eq!(shaper.lookup(size_bits, "alpha"), Some(10.0));
+    assert_eq!(shaper.current_cache[&size_bits].get("alpha"), Some(&10.0));
+    assert_eq!(shaper.cached_entries, 2);
+
+    // Next insertion rotates again; "beta" (unreferenced) is evicted while
+    // promoted "alpha" and "gamma" survive in `previous_cache`.
+    shaper.insert(size_bits, "delta", 40.0);
+    assert_eq!(shaper.lookup(size_bits, "beta"), None);
+    assert_eq!(shaper.lookup(size_bits, "alpha"), Some(10.0));
+    assert_eq!(shaper.lookup(size_bits, "gamma"), Some(30.0));
+}
+
+#[test]
+fn test_measure_fira_sans_batch_and_batched_solver_match_per_token() {
+    let requests = [
+        ("Hello World", Font::DEFAULT, 14.0),
+        ("iiii", Font::DEFAULT, 14.0),
+        ("MMMM", Font::DEFAULT, 14.0),
+        ("let x = 1;", Font::MONOSPACE, 13.0),
+        ("", Font::DEFAULT, 14.0),
+        ("invalid", Font::DEFAULT, 0.0),
+    ];
+    let batched = measure_fira_sans_batch(&requests);
+    for (got, &(text, font, size)) in batched.iter().zip(requests.iter()) {
+        let expected = fira_sans_width(text, font, size);
+        assert_eq!(
+            *got, expected,
+            "batch width mismatch for ({text:?}, {font:?}, {size})"
+        );
+    }
+
+    let table = vec![
+        vec![cell("Header One"), cell("Header Two")],
+        vec![cell("iiii iiii"), cell("MMMM MMMM long prose cell")],
+    ];
+    let single = solve_table_layout(
+        &table,
+        320.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding {
+            top: 2.0,
+            bottom: 2.0,
+            left: 5.0,
+            right: 5.0,
+        },
+        &IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD),
+    );
+    let batch = solve_table_layout(
+        &table,
+        320.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding {
+            top: 2.0,
+            bottom: 2.0,
+            left: 5.0,
+            right: 5.0,
+        },
+        &IcedTextMeasurer::fira_sans(TextMetrics::FASTMD),
+    );
+    assert_eq!(batch, single);
 }

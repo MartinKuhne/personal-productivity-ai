@@ -1318,3 +1318,96 @@ fn parse_yaml_to_pairs_empty_mapping_is_some() {
     let pairs = parse_yaml_to_pairs(&yaml).expect("an empty mapping is still a mapping");
     assert!(pairs.is_empty(), "no pairs for an empty mapping");
 }
+
+#[test]
+fn delimiter_heavy_paragraph_coalesces_into_single_text_element() {
+    let md = (0..400)
+        .map(|i| format!("~{i}"))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let events = parse_markdown_to_events(&md);
+    let inline_events: Vec<&Vec<InlineElem>> = events
+        .iter()
+        .filter_map(|e| match e {
+            RenderEvent::FlushInline { elems, .. } => Some(elems),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inline_events.len(), 1);
+    assert_eq!(inline_events[0].len(), 1);
+    assert_eq!(
+        inline_events[0][0],
+        InlineElem::Text(md, TextStyle::default())
+    );
+}
+
+#[test]
+fn buffered_flush_preserves_bare_urls_and_wikilinks_across_delimiter_splits() {
+    let md = "see https://example.com/~alice/page and [[My~Note_One]] then *em* and **strong**";
+    let events = parse_markdown_to_events(md);
+    let elems = events
+        .iter()
+        .find_map(|e| match e {
+            RenderEvent::FlushInline { elems, .. } => Some(elems),
+            _ => None,
+        })
+        .expect("flush inline event");
+
+    assert!(
+        elems.iter().any(|e| matches!(
+            e,
+            InlineElem::Link(url, text)
+                if url == "https://example.com/~alice/page"
+                    && text == "https://example.com/~alice/page"
+        )),
+        "expected bare URL with tilde to remain intact, got {elems:?}"
+    );
+    assert!(
+        elems.iter().any(|e| matches!(
+            e,
+            InlineElem::Link(url, text)
+                if url.contains("My~Note_One") && text == "My~Note_One"
+        )),
+        "expected wikilink with tilde and underscore to remain intact, got {elems:?}"
+    );
+    assert!(
+        elems
+            .iter()
+            .any(|e| matches!(e, InlineElem::Text(t, s) if t == "em" && s.italic && !s.bold)),
+        "expected italic run preserved, got {elems:?}"
+    );
+    assert!(
+        elems
+            .iter()
+            .any(|e| matches!(e, InlineElem::Text(t, s) if t == "strong" && s.bold && !s.italic)),
+        "expected bold run preserved, got {elems:?}"
+    );
+}
+
+#[test]
+fn buffered_flush_keeps_text_ordering_around_inline_code_and_blocks() {
+    let md = "# H ~1 `c` _2\n\npre `mid` [[Wiki~Page]]\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n| - | - |\n| ~1 | ~2 |\n";
+    let events = parse_markdown_to_events(md);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RenderEvent::Heading { level: 1, elems }
+                if elems.len() == 3
+                    && matches!(&elems[0], InlineElem::Text(t, s) if t == "H ~1 " && !s.code)
+                    && matches!(&elems[1], InlineElem::Text(t, s) if t == "c" && s.code)
+                    && matches!(&elems[2], InlineElem::Text(t, s) if t == " _2" && !s.code)
+        )),
+        "unexpected events: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::CodeBlock { language: Some(lang), content }
+            if lang == "rust" && content == "let x = 1;\n"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::Table(rows)
+            if rows.len() == 2 && cell_text(&rows[1][0]) == "~1" && cell_text(&rows[1][1]) == "~2"
+    )));
+}

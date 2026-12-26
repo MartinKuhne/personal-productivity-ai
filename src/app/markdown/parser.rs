@@ -233,6 +233,9 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
 
     let mut buffered_inline: Vec<InlineElem> = Vec::new();
     let mut current_style = TextStyle::default();
+    let mut pending_text = String::new();
+    let mut pending_style = TextStyle::default();
+    let mut pending_in_heading = false;
     let mut link_url = String::new();
     let mut in_link = false;
     let mut list_depth = 0;
@@ -245,6 +248,35 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
 
     let mut list_ordinal_stack: Vec<Option<u64>> = Vec::new();
 
+    let flush_pending_text = |pending_text: &mut String,
+                              pending_style: &TextStyle,
+                              pending_in_heading: bool,
+                              heading_elems: &mut Vec<InlineElem>,
+                              buffered_inline: &mut Vec<InlineElem>| {
+        if pending_text.is_empty() {
+            return;
+        }
+        let target = if pending_in_heading {
+            heading_elems
+        } else {
+            buffered_inline
+        };
+        push_scanned_text(target, pending_text, pending_style);
+        pending_text.clear();
+    };
+
+    macro_rules! flush_pending {
+        () => {
+            flush_pending_text(
+                &mut pending_text,
+                &pending_style,
+                pending_in_heading,
+                &mut heading_elems,
+                &mut buffered_inline,
+            )
+        };
+    }
+
     let push_inline = |events: &mut Vec<RenderEvent>,
                        elems: &mut Vec<InlineElem>,
                        bullet: &mut bool,
@@ -255,13 +287,12 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
             return;
         }
         events.push(RenderEvent::FlushInline {
-            elems: elems.clone(),
+            elems: std::mem::take(elems),
             needs_bullet: *bullet,
             task_checked: *task,
             indent,
             list_ordinal,
         });
-        elems.clear();
         *bullet = false;
         *task = None;
     };
@@ -282,6 +313,7 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
     for event in parser {
         match event {
             Event::Start(Tag::CodeBlock(kind)) => {
+                flush_pending!();
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
@@ -299,11 +331,12 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
                     in_code_block = false;
                     events.push(RenderEvent::CodeBlock {
                         language: code_block_lang.take(),
-                        content: code_block_content.clone(),
+                        content: std::mem::take(&mut code_block_content),
                     });
                 }
             }
             Event::Start(Tag::Heading { level, .. }) => {
+                flush_pending!();
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
@@ -319,25 +352,31 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
                 heading_elems.clear();
             }
             Event::End(TagEnd::Heading(_)) => {
+                flush_pending!();
                 events.push(RenderEvent::Heading {
                     level: heading_level,
-                    elems: heading_elems.clone(),
+                    elems: std::mem::take(&mut heading_elems),
                 });
                 in_heading = false;
                 heading_level = 0;
             }
             Event::Start(Tag::Paragraph) => {
-                if !in_table_cell && !buffered_inline.is_empty() {
-                    flush_buffered!();
+                if !in_table_cell {
+                    flush_pending!();
+                    if !buffered_inline.is_empty() {
+                        flush_buffered!();
+                    }
                 }
             }
             Event::End(TagEnd::Paragraph) => {
                 if !in_table_cell {
+                    flush_pending!();
                     flush_buffered!();
                     events.push(RenderEvent::Space(4.0));
                 }
             }
             Event::Start(Tag::List(list_kind)) => {
+                flush_pending!();
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
@@ -345,31 +384,37 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
                 list_ordinal_stack.push(list_kind);
             }
             Event::End(TagEnd::List(_)) => {
+                flush_pending!();
                 flush_buffered!();
                 list_depth = list_depth.saturating_sub(1);
                 list_ordinal_stack.pop();
             }
             Event::Start(Tag::Item) => {
+                flush_pending!();
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
                 needs_bullet = true;
             }
             Event::End(TagEnd::Item) => {
+                flush_pending!();
                 flush_buffered!();
                 if let Some(Some(n)) = list_ordinal_stack.last_mut() {
                     *n += 1;
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
+                flush_pending!();
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
             }
             Event::End(TagEnd::BlockQuote(_)) => {
+                flush_pending!();
                 flush_buffered!();
             }
             Event::Start(Tag::Table(_)) => {
+                flush_pending!();
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
@@ -377,7 +422,7 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
             }
             Event::End(TagEnd::Table) => {
                 if !table_cells.is_empty() {
-                    events.push(RenderEvent::Table(table_cells.clone()));
+                    events.push(RenderEvent::Table(std::mem::take(&mut table_cells)));
                     events.push(RenderEvent::Space(4.0));
                 }
                 table_cells.clear();
@@ -387,33 +432,33 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
             }
             Event::End(TagEnd::TableHead) => {
                 if !current_row.is_empty() {
-                    table_cells.push(current_row.clone());
-                    current_row.clear();
+                    table_cells.push(std::mem::take(&mut current_row));
                 }
             }
             Event::Start(Tag::TableRow) => {
                 current_row.clear();
             }
             Event::End(TagEnd::TableRow) => {
-                table_cells.push(current_row.clone());
-                current_row.clear();
+                table_cells.push(std::mem::take(&mut current_row));
             }
             Event::Start(Tag::TableCell) => {
+                flush_pending!();
                 in_table_cell = true;
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
             }
             Event::End(TagEnd::TableCell) => {
+                flush_pending!();
                 in_table_cell = false;
-                current_row.push(buffered_inline.clone());
-                buffered_inline.clear();
+                current_row.push(std::mem::take(&mut buffered_inline));
             }
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
                 ..
             }) => {
+                flush_pending!();
                 in_link = true;
                 if link_type == pulldown_cmark::LinkType::Email && !dest_url.starts_with("mailto:")
                 {
@@ -426,6 +471,7 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
                 in_link = false;
             }
             Event::Start(Tag::Image { dest_url, .. }) => {
+                flush_pending!();
                 buffered_inline.push(InlineElem::Image(dest_url.to_string()));
             }
             Event::End(TagEnd::Image) => {}
@@ -435,15 +481,10 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
             Event::End(TagEnd::Strong) => current_style.bold = false,
             Event::Start(Tag::Strikethrough) => current_style.strikethrough = true,
             Event::End(TagEnd::Strikethrough) => current_style.strikethrough = false,
-            // Text events must route through the coalescer helpers
-            // (not a direct `push` to the buffer). See the
-            // module-level doc comment and the `push_text_coalesce` /
-            // `push_link_coalesce` doc comments for why. The short
-            // version: cmark fragments plain text at every delimiter
-            // run (see cmark 0.13.4 `parse.rs:1063-1106`), and a
-            // direct push would propagate the fragmentation to the
-            // AST the table-renderer consumes, producing wrong
-            // column widths.
+            // Text events buffer consecutive same-style runs into
+            // `pending_text` and scan for links once on flush, avoiding
+            // O(N^2) rescanning when pulldown-cmark fragments plain text at
+            // every delimiter run (`*`, `_`, `~`, `=`, `^`).
             Event::Text(text) => {
                 if in_code_block {
                     code_block_content.push_str(&text);
@@ -453,10 +494,17 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
                     } else {
                         push_link_coalesce(&mut buffered_inline, &link_url, &text);
                     }
-                } else if in_heading {
-                    push_scanned_text(&mut heading_elems, &text, &current_style);
                 } else {
-                    push_scanned_text(&mut buffered_inline, &text, &current_style);
+                    if !pending_text.is_empty()
+                        && (pending_style != current_style || pending_in_heading != in_heading)
+                    {
+                        flush_pending!();
+                    }
+                    if pending_text.is_empty() {
+                        pending_style = current_style.clone();
+                        pending_in_heading = in_heading;
+                    }
+                    pending_text.push_str(&text);
                 }
             }
             Event::Code(code) => {
@@ -469,10 +517,12 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
                         push_link_coalesce(&mut buffered_inline, &link_url, &code);
                     }
                 } else if in_heading {
+                    flush_pending!();
                     let mut s = current_style.clone();
                     s.code = true;
                     heading_elems.push(InlineElem::Text(code.to_string(), s));
                 } else {
+                    flush_pending!();
                     let mut s = current_style.clone();
                     s.code = true;
                     buffered_inline.push(InlineElem::Text(code.to_string(), s));
@@ -480,11 +530,13 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
             }
             Event::SoftBreak => {
                 if !in_code_block && !in_heading {
+                    flush_pending!();
                     buffered_inline.push(InlineElem::SoftBreak);
                 }
             }
             Event::HardBreak => {
                 if !in_code_block && !in_heading {
+                    flush_pending!();
                     if !in_table_cell {
                         flush_buffered!();
                     } else {
@@ -493,26 +545,32 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
                 }
             }
             Event::Rule => {
+                flush_pending!();
                 flush_buffered!();
                 events.push(RenderEvent::Separator);
             }
             Event::TaskListMarker(checked) => {
+                flush_pending!();
                 task_checked = Some(checked);
                 needs_bullet = false;
             }
             Event::Html(html) => {
+                flush_pending!();
                 buffered_inline.push(InlineElem::Html(html.to_string()));
             }
             Event::InlineHtml(html) => {
+                flush_pending!();
                 buffered_inline.push(InlineElem::Html(html.to_string()));
             }
             Event::FootnoteReference(name) => {
+                flush_pending!();
                 let text = format!("[^{}]", name);
                 let mut s = current_style.clone();
                 s.code = true;
                 buffered_inline.push(InlineElem::Text(text, s));
             }
             Event::Start(Tag::FootnoteDefinition(name)) => {
+                flush_pending!();
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
@@ -523,19 +581,23 @@ pub fn parse_markdown_to_events(markdown_text: &str) -> Vec<RenderEvent> {
                 buffered_inline.push(InlineElem::Text(text, s));
             }
             Event::End(TagEnd::FootnoteDefinition) => {
+                flush_pending!();
                 flush_buffered!();
             }
             Event::Start(Tag::HtmlBlock) => {
+                flush_pending!();
                 if !buffered_inline.is_empty() {
                     flush_buffered!();
                 }
             }
             Event::End(TagEnd::HtmlBlock) => {
+                flush_pending!();
                 flush_buffered!();
             }
             _ => {}
         }
     }
+    flush_pending!();
     flush_buffered!();
 
     events

@@ -78,6 +78,18 @@ pub struct MarkdownParseError {
     pub column: usize,
 }
 
+/// Fast live Markdown validation for per-keystroke checks while typing (UI-043).
+///
+/// Runs only the O(N) structural fence check without driving a discarded
+/// `pulldown_cmark::Parser` pass on every keystroke. Open and save paths
+/// continue to call [`validate_markdown`].
+pub fn validate_markdown_live(body: &str) -> Result<(), MarkdownParseError> {
+    match unterminated_code_fence(body) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 /// Validates a Markdown body before a save (UI-043).
 ///
 /// `body` is the editor's text with the YAML front matter already stripped
@@ -95,10 +107,7 @@ pub fn validate_markdown(body: &str) -> Result<(), MarkdownParseError> {
     Parser::new_ext(body, crate::markdown::parser::gfm_options()).for_each(drop);
 
     // Step 2 — the structural checks the parser tolerates silently.
-    match unterminated_code_fence(body) {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    validate_markdown_live(body)
 }
 
 /// Finds a fenced code block that is opened and never closed.

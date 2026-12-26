@@ -182,6 +182,7 @@ pub fn offset_for_thumb_drag(
 /// Horizontal scroll container that keeps its scrollbar pinned to the bottom of
 /// the visible portion of the wrapped content.
 pub struct StickyHorizontalScroll<'a, Message> {
+    id: Option<iced::widget::Id>,
     content: Element<'a, Message>,
     palette: Palette,
 }
@@ -192,9 +193,18 @@ impl<'a, Message> StickyHorizontalScroll<'a, Message> {
     #[must_use]
     pub fn new(content: impl Into<Element<'a, Message>>, palette: Palette) -> Self {
         Self {
+            id: None,
             content: content.into(),
             palette,
         }
+    }
+
+    /// Assigns a stable [`iced::widget::Id`] so scroll operations can address
+    /// this container across rebuilds.
+    #[must_use]
+    pub fn id(mut self, id: impl Into<iced::widget::Id>) -> Self {
+        self.id = Some(id.into());
+        self
     }
 }
 
@@ -306,7 +316,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for StickyHorizontalS
         state.offset_x = clamped_offset(state.offset_x, bounds.width, content_bounds.width);
 
         operation.scrollable(
-            None,
+            self.id.as_ref(),
             bounds,
             content_bounds,
             Vector::new(state.offset_x, 0.0),
@@ -414,7 +424,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for StickyHorizontalS
             }
             _ => cursor.levitate() + translation,
         };
-        let visible = bounds.intersection(viewport).unwrap_or(*viewport);
+        let visible = match bounds.intersection(viewport) {
+            Some(rect) => rect,
+            None if state.dragging_grab_offset.is_none() => return,
+            None => *viewport,
+        };
         let child_viewport = Rectangle {
             x: visible.x + translation.x,
             y: visible.y,

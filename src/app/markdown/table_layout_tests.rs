@@ -313,3 +313,99 @@ fn test_table_layout_builder_measures_each_cell_only_once() {
         "each of the 5 AST cells must be measured exactly once, not twice"
     );
 }
+
+#[test]
+fn test_table_layout_hybrid_matches_full_breakpoints_with_and_without_padding() {
+    let measurer = MockMeasurer {
+        char_width: 10.0,
+        space_width: 5.0,
+        line_height: 18.0,
+    };
+    let ast = vec![
+        vec![
+            vec![text_elem("alpha beta gamma delta")],
+            vec![text_elem("one two")],
+            vec![text_elem("short")],
+        ],
+        vec![
+            vec![text_elem("epsilon zeta eta")],
+            vec![text_elem("three four five")],
+            vec![text_elem("x")],
+        ],
+    ];
+
+    for padding_h in [0.0, 8.0] {
+        for avail in [120.0, 220.0, 320.0, 900.0] {
+            let layout = TableLayoutBuilder::new(
+                &measurer,
+                avail,
+                DeficitStrategy::HybridMinPenaltyWaterFill,
+            )
+            .with_padding(padding_h, 2.0)
+            .with_spacing(10.0, 2.0)
+            .build(&ast);
+
+            // Recompute expected widths using full `compute_column_breakpoints`.
+            let n_cols = 3;
+            let mut max_w = vec![0.0_f32; n_cols];
+            let mut min_w = vec![0.0_f32; n_cols];
+            let mut per_col: Vec<Vec<CellTokens>> = vec![Vec::new(); n_cols];
+            for row in &ast {
+                for (j, cell) in row.iter().enumerate() {
+                    let (mx, mn, tok) = measurer.measure_cell(cell);
+                    max_w[j] = max_w[j].max(mx);
+                    min_w[j] = min_w[j].max(mn);
+                    per_col[j].push(tok);
+                }
+            }
+            for w in &mut max_w {
+                *w = w.max(1.0) + padding_h;
+            }
+            for w in &mut min_w {
+                *w = w.max(1.0) + padding_h;
+            }
+            let full_bps: Vec<_> = per_col
+                .iter()
+                .map(|c| compute_column_breakpoints(c, measurer.space_width()))
+                .collect();
+            let content_avail = (avail - 2.0 * 10.0).max(0.0);
+            let expected = ftwa(
+                &max_w,
+                &min_w,
+                &full_bps,
+                content_avail,
+                DeficitStrategy::HybridMinPenaltyWaterFill,
+            );
+
+            assert_eq!(
+                layout.needs_horizontal_scroll,
+                expected.needs_horizontal_scroll
+            );
+            for (j, &ew) in expected.widths.iter().enumerate() {
+                assert!(
+                    (layout.rows[0][j].width - ew).abs() < 1e-4,
+                    "padding_h={padding_h} avail={avail} col={j}: got={} expected={ew}",
+                    layout.rows[0][j].width
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_table_layout_waterfill_ratio_skips_breakpoints_and_solves() {
+    let measurer = MockMeasurer {
+        char_width: 10.0,
+        space_width: 10.0,
+        line_height: 20.0,
+    };
+    let ast = vec![vec![
+        vec![text_elem("one two three four")],
+        vec![text_elem("five six")],
+    ]];
+    let layout = TableLayoutBuilder::new(&measurer, 180.0, DeficitStrategy::WaterFillRatio)
+        .with_spacing(10.0, 2.0)
+        .build(&ast);
+    assert!(!layout.needs_horizontal_scroll);
+    assert!((layout.total_width - 180.0).abs() < 1e-2);
+}
