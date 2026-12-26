@@ -110,10 +110,21 @@ Foo {
 - **Async:** Return `impl Future` or boxed dyn; avoid `async fn` in public traits (object safety)
 
 ### Testing
-- **Unit tests:** `#[cfg(test)] mod tests { ... }` in same file
+- **Unit tests:** Keep unit tests in sibling sidecar files named `<file>_tests.rs` declared with `#[cfg(test)] mod tests;` (or `#[path = "..."]`) and end the implementation file's `//!` doc comment with a one-line pointer (`[RUST-001]`, `[RUST-056]`, `[RUST-057]`).
 - **Integration tests:** `tests/*.rs` (separate crate)
 - **Doc tests:** `/// ```rust ... ```` in doc comments
 - **`#[should_panic]`** for expected panics
+
+---
+
+## FastMD Runtime & Crate Choices
+
+- **Global allocator:** `mimalloc` (`mimalloc::MiMalloc` installed as `#[global_allocator]` in `src/app/main.rs`).
+- **Async runtimes (intentionally separate):** `tokio` (`rt-multi-thread`, `macros`, `sync`, `process`) runs buses, background workers, and the agent driver; `iced` runs on its default `thread-pool` executor (the `iced/tokio` feature is deliberately disabled). The two meet at `src/app/ui_iced/subscription.rs` via `SharedReceiver<T>`.
+- **Non-blocking delayed UI tasks:** `src/app/ui_iced/timer.rs` replaces `std::thread::sleep` inside `Task::future` with a single lazily spawned OS thread parked on `Condvar::wait_timeout` over a min-heap of pending deadlines, preventing pool starvation.
+- **TLS / crypto provider:** `rustls` `0.23` using its default `aws-lc-rs` crypto provider (installed once in `src/app/main.rs`). `ring` `0.17` is a direct dependency solely for OAuth 2.1 PKCE SHA-256 and CSPRNG — rustls's `ring` provider is deliberately not enabled.
+- **File watching:** `notify` `8`.
+- **UI framework & shaping:** `iced` `0.14.0`, `hoarfrost` `0.14.2` (explicit feature list, `default = []`), and `cosmic-text` `0.15.0` (isolated `FiraSansShaper` in `src/app/ui_iced/table_width.rs`).
 
 ---
 
@@ -121,7 +132,7 @@ Foo {
 - **Format:** `cargo fmt` (uses `rustfmt` with default style)
 - **Lint:** `cargo clippy -- -D warnings`
 - **Check:** `cargo check` (fast type-check)
-- **Test:** `cargo nextest run` (see `src/desktop/.config/nextest.toml`; the standard `cargo test` runner is too slow for the 700+ test suite)
+- **Test:** `cargo nextest run` (configured in `.config/nextest.toml`; profiles: `default`, `fast`, `ci`; `cargo test` is too slow for the suite)
 - **Docs:** `cargo doc --no-deps`
 
 ---
