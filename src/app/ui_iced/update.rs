@@ -78,7 +78,10 @@ use crate::ui::tree_search::find_search_results_scoped;
 use crate::ui_iced::agent::prompt_input::submit_commands;
 use crate::ui_iced::agent::transcript::AGENT_TRANSCRIPT_SCROLLABLE_ID;
 use crate::ui_iced::agent_debug::DEBUG_SCROLLABLE_ID;
-use crate::ui_iced::app::{AppState, ContextMenu, OverlayState, TooltipId, guard_editor_leave};
+use crate::ui_iced::app::{
+    AppState, ContextMenu, DirtyModels, OverlayState, TagFilteredTreeCache, TooltipId,
+    guard_editor_leave,
+};
 use crate::ui_iced::ask_questions_dialog::AskQuestionsAction;
 use crate::ui_iced::batch_dialog::{BatchDialogViewModel, index_of_selected};
 use crate::ui_iced::context_menu::ContextTarget;
@@ -126,6 +129,9 @@ const TRIGGER_TAB_CONTEXT_MENU: &str = "tab.context_menu_opened";
 /// Trigger: the top bar asked for the hamburger menu.
 const TRIGGER_HAMBURGER_OPEN: &str = "menu.opened";
 
+/// Hover delay before showing a pointer-triggered tooltip (`UIF-ATOM-007`).
+const TOOLTIP_HOVER_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+
 /// Top-level iced reducer.
 ///
 /// `impl UpdateFn ... for T where T: Fn(&mut State, Message) -> C, C:
@@ -138,13 +144,36 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     // moving the mouse toward a right-click target.
     if let Message::Layout(LayoutMessage::CursorMoved { point }) = message {
         state.overlay.cursor = Some(point);
+        state.overlay.cursor_slot.set(Some(point));
         if state.overlay.tooltip.active_tooltip.is_some() {
             tick_tooltips(state);
         }
         return Task::none();
     }
 
+    // Center document viewer scroll updates only the virtualization snapshot.
+    if let Message::Layout(LayoutMessage::DocumentScrolled {
+        offset_y,
+        viewport_height,
+    }) = message
+    {
+        state.overlay.doc_scroll =
+            crate::ui_iced::render::ScrollSnapshot::new(offset_y, viewport_height);
+        return Task::none();
+    }
+
+    // Delayed tooltip timer wakes re-evaluate hover visibility without a full
+    // view-model rebuild.
+    if let Message::Layout(LayoutMessage::TooltipTick { generation }) = message {
+        if generation == state.overlay.tooltip.tick_generation {
+            tick_tooltips(state);
+        }
+        return Task::none();
+    }
+
     let mut tasks: Vec<Task<Message>> = Vec::new();
+    let dirty_hint = dirty_for_message(&message);
+    state.dirty.insert(dirty_hint);
 
     // A context-menu row carries its own intent message, so the reducer has to
     // dismiss the menu when it handles one — the way a native dropdown closes
@@ -152,11 +181,12 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
     // [`reduce_menu`]; the tree and tab menus are covered here.
     if dismisses_context_menu(&message) {
         close_context_menu(state);
+        state.dirty.insert(DirtyModels::OVERLAY);
     }
 
     match message {
         Message::Window(message) => tasks.push(reduce_window(state, message)),
-        Message::Layout(message) => reduce_layout(state, message),
+        Message::Layout(message) => tasks.extend(reduce_layout(state, message)),
         Message::Command(command) => tasks.extend(route_command(state, command)),
         Message::Tree(message) => tasks.extend(reduce_tree(state, message)),
         Message::Tab(message) => reduce_tab(state, message),
@@ -182,6 +212,172 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
 
     tasks.extend(finish_frame(state));
     Task::batch(tasks)
+}
+
+/// Computes the conservative [`DirtyModels`] mask for an incoming [`Message`].
+fn dirty_for_message(message: &Message) -> DirtyModels {
+    match message {
+        Message::Window(WindowMessage::ScaleBaseline(_)) => DirtyModels::NONE,
+        Message::Window(WindowMessage::Resized { .. }) => {
+            DirtyModels::TOP
+                | DirtyModels::LEFT
+                | DirtyModels::CENTER
+                | DirtyModels::DOCUMENT
+                | DirtyModels::OVERLAY
+        }
+        Message::Window(_) => DirtyModels::ALL,
+        Message::Layout(
+            LayoutMessage::PaneResized(_) | LayoutMessage::TreeAutoFit | LayoutMessage::TocAutoFit,
+        ) => {
+            DirtyModels::TOP
+                | DirtyModels::LEFT
+                | DirtyModels::CENTER
+                | DirtyModels::DOCUMENT
+                | DirtyModels::OVERLAY
+        }
+        Message::Layout(_) => DirtyModels::NONE,
+        Message::Command(cmd) => dirty_for_command(cmd),
+        Message::Tree(TreeMessage::RowEntered { .. } | TreeMessage::RowLeft { .. }) => {
+            DirtyModels::LEFT
+        }
+        Message::Tree(TreeMessage::ContextMenuOpened { .. } | TreeMessage::ContextMenuClosed) => {
+            DirtyModels::OVERLAY
+        }
+        Message::Tree(_) => DirtyModels::ALL,
+        Message::Tab(_) | Message::Editor(_) => DirtyModels::OVERLAY,
+        Message::Agent(AgentMessage::ScrollReported { .. }) => DirtyModels::NONE,
+        Message::Agent(AgentMessage::Submit { .. }) => DirtyModels::ALL,
+        Message::Agent(_) => DirtyModels::AGENT,
+        Message::Search(_) => DirtyModels::LEFT,
+        Message::Logs(LogsMessage::ScrollReported { .. }) => DirtyModels::NONE,
+        Message::Logs(_) => DirtyModels::LOGS | DirtyModels::TOP,
+        Message::Theme(_) => DirtyModels::NONE,
+        Message::Render(RenderMessage::TaskToggled { .. }) => {
+            DirtyModels::DOCUMENT | DirtyModels::FIND
+        }
+        Message::Render(RenderMessage::CopyCodeRequested { .. }) => DirtyModels::NONE,
+        Message::Render(RenderMessage::LinkActivated { .. }) => DirtyModels::ALL,
+        Message::Dialog(DialogMessage::Submitted) => DirtyModels::ALL,
+        Message::Dialog(_) => DirtyModels::OVERLAY,
+        Message::About(AboutMessage::CopyCommitHashRequested) => DirtyModels::NONE,
+        Message::About(_) => DirtyModels::ABOUT | DirtyModels::OVERLAY,
+        Message::Batch(_) => DirtyModels::BATCH | DirtyModels::OVERLAY,
+        Message::Tools(_) => DirtyModels::TOOLS | DirtyModels::OVERLAY,
+        Message::Options(_) => DirtyModels::OPTIONS | DirtyModels::OVERLAY,
+        Message::AskQuestions(_) => DirtyModels::ASK_QUESTIONS | DirtyModels::OVERLAY,
+        Message::AgentDebug(AgentDebugMessage::ScrollReported { .. }) => DirtyModels::NONE,
+        Message::AgentDebug(_) => DirtyModels::DEBUG | DirtyModels::OVERLAY,
+        Message::Inbound(inbound) => dirty_for_inbound(inbound),
+        Message::Menu(
+            MenuMessage::Opened
+            | MenuMessage::Closed
+            | MenuMessage::RowEntered { .. }
+            | MenuMessage::RowLeft { .. }
+            | MenuMessage::AimExpired { .. }
+            | MenuMessage::InteractionIgnored,
+        ) => DirtyModels::OVERLAY,
+        Message::Menu(_) => DirtyModels::ALL,
+        Message::Overlay(OverlayMessage::ModifiersChanged { .. }) => {
+            DirtyModels::LEFT | DirtyModels::FIND
+        }
+        Message::Overlay(OverlayMessage::EscapePressed) => {
+            DirtyModels::OVERLAY
+                | DirtyModels::FIND
+                | DirtyModels::DOCUMENT
+                | DirtyModels::TOOLS
+                | DirtyModels::OPTIONS
+                | DirtyModels::ABOUT
+                | DirtyModels::BATCH
+                | DirtyModels::ASK_QUESTIONS
+                | DirtyModels::DEBUG
+        }
+        Message::Movable(_) => DirtyModels::LOGS | DirtyModels::DEBUG | DirtyModels::OVERLAY,
+        Message::Boot(_) => DirtyModels::NONE,
+    }
+}
+
+/// Computes the conservative [`DirtyModels`] mask for one [`UserCommand`].
+fn dirty_for_command(command: &UserCommand) -> DirtyModels {
+    match command {
+        UserCommand::OpenFindDialog
+        | UserCommand::CloseFindDialog
+        | UserCommand::SetFindQuery(_)
+        | UserCommand::FindNext
+        | UserCommand::FindPrevious => DirtyModels::FIND | DirtyModels::DOCUMENT,
+        UserCommand::ToggleBackgroundLogs(_) => {
+            DirtyModels::TOP | DirtyModels::LOGS | DirtyModels::OVERLAY
+        }
+        UserCommand::ToggleDebugWindow(_)
+        | UserCommand::ToggleAgentDebugWindow(_)
+        | UserCommand::ToggleAgentDebugWindowShortcut
+        | UserCommand::ClearDebugEntries
+        | UserCommand::SetDebugJsonRows(_)
+        | UserCommand::SetDebugSearchText(_)
+        | UserCommand::SetDebugAutoScroll(_) => DirtyModels::DEBUG | DirtyModels::OVERLAY,
+        UserCommand::OpenAboutDialog => DirtyModels::ABOUT | DirtyModels::OVERLAY,
+        UserCommand::OpenOptionsDialog => DirtyModels::OPTIONS | DirtyModels::OVERLAY,
+        UserCommand::OpenToolsDialog => DirtyModels::TOOLS | DirtyModels::OVERLAY,
+        UserCommand::OpenBatchDialog | UserCommand::CancelBatch => {
+            DirtyModels::BATCH | DirtyModels::OVERLAY
+        }
+        UserCommand::SelectDirectory { .. } => {
+            DirtyModels::LEFT | DirtyModels::CENTER | DirtyModels::DOCUMENT
+        }
+        UserCommand::SelectTagFilter(_) => DirtyModels::TOP | DirtyModels::LEFT,
+        UserCommand::CopyPath(_) | UserCommand::ShowInExplorer(_) | UserCommand::SaveAsPdf(_) => {
+            DirtyModels::NONE
+        }
+        _ => DirtyModels::ALL,
+    }
+}
+
+/// Computes the conservative [`DirtyModels`] mask for one [`InboundMessage`].
+fn dirty_for_inbound(message: &InboundMessage) -> DirtyModels {
+    match message {
+        InboundMessage::Agent(event) => dirty_for_agent_event(event.as_ref()),
+        InboundMessage::AgentBatch(events) => {
+            events.iter().fold(DirtyModels::NONE, |acc, event| {
+                acc | dirty_for_agent_event(event.as_ref())
+            })
+        }
+        InboundMessage::FileChanged(_)
+        | InboundMessage::FileChangedBatch(_)
+        | InboundMessage::DirectoryChanged(_)
+        | InboundMessage::DirectoryChangedBatch(_) => {
+            DirtyModels::TOP
+                | DirtyModels::LEFT
+                | DirtyModels::CENTER
+                | DirtyModels::DOCUMENT
+                | DirtyModels::FIND
+        }
+        InboundMessage::EventsDropped { .. } => DirtyModels::AGENT | DirtyModels::LOGS,
+        InboundMessage::QuestionsRequested(_) => DirtyModels::ASK_QUESTIONS | DirtyModels::OVERLAY,
+        InboundMessage::ConfigArrived(_)
+        | InboundMessage::Background(_)
+        | InboundMessage::BackgroundBatch(_) => DirtyModels::ALL,
+    }
+}
+
+/// Computes the minimal [`DirtyModels`] mask for one `AgentEvent`.
+fn dirty_for_agent_event(event: &crate::bus::events::AgentEvent) -> DirtyModels {
+    use crate::bus::events::AgentEvent;
+    match event {
+        AgentEvent::ContentDelta { .. }
+        | AgentEvent::Thinking { .. }
+        | AgentEvent::ToolCallStarted { .. }
+        | AgentEvent::ToolResult { .. } => DirtyModels::AGENT,
+        AgentEvent::DebugEntry { .. } => DirtyModels::DEBUG,
+        AgentEvent::SessionStarted { .. }
+        | AgentEvent::Status { .. }
+        | AgentEvent::TokenUsage { .. } => DirtyModels::AGENT,
+        AgentEvent::SessionFinished { .. } | AgentEvent::Failed { .. } => {
+            DirtyModels::AGENT
+                | DirtyModels::ASK_QUESTIONS
+                | DirtyModels::OVERLAY
+                | DirtyModels::TOOLS
+        }
+        AgentEvent::ToolSideEffect { .. } => DirtyModels::ALL,
+    }
 }
 
 // ───────────────────────── movable Band-1 utility cards ──────────────────────
@@ -210,6 +406,7 @@ fn reduce_movable(state: &mut AppState, message: MovableMessage) -> Task<Message
         surfaces,
         utility_focus,
         cursor,
+        cursor_slot,
         ..
     } = &mut state.overlay;
 
@@ -238,9 +435,13 @@ fn reduce_movable(state: &mut AppState, message: MovableMessage) -> Task<Message
     let at = match &message {
         MovableMessage::Moved { at: point, .. } => {
             *cursor = Some(*point);
+            cursor_slot.set(Some(*point));
             *point
         }
-        _ => cursor.unwrap_or_else(|| host.card().position()),
+        _ => cursor_slot
+            .get()
+            .or(*cursor)
+            .unwrap_or_else(|| host.card().position()),
     };
 
     let (phase, target) = match &message {
@@ -373,6 +574,8 @@ fn reduce_overlay(state: &mut AppState, message: OverlayMessage) {
 
             if dismissed {
                 tooltip.active_tooltip = None;
+                tooltip.visible = false;
+                tooltip.tick_generation = tooltip.tick_generation.wrapping_add(1);
                 tooltip.tools_error_tooltip = None;
                 tooltip.tools_error_anchor = None;
                 // Suppress until pointer exits - the controllers' suppress flag handles this
@@ -415,13 +618,17 @@ fn finish_frame(state: &mut AppState) -> Vec<Task<Message>> {
     let mut tasks = Vec::new();
 
     refresh_tree_cache(state);
-    prune_hovered_row(state);
+    if prune_hovered_row(state) {
+        state.dirty.insert(DirtyModels::LEFT);
+    }
     state.app.orchestrator.handle_file_selection();
-    join_finished_batch(state);
+    if join_finished_batch(state) {
+        state.dirty.insert(DirtyModels::BATCH);
+    }
 
     tick_tooltips(state);
 
-    state.rebuild_view_models();
+    state.flush_dirty_models();
     tasks.extend(follow_scroll_tasks(state));
     if let Some(scroll_task) = consume_search_scroll_task(state) {
         tasks.push(scroll_task);
@@ -431,18 +638,16 @@ fn finish_frame(state: &mut AppState) -> Vec<Task<Message>> {
     tasks
 }
 
-/// Ticks all tooltip hover-delay controllers and records warm-handoff state.
+/// Ticks all tooltip hover-delay controllers, records warm-handoff state, and
+/// caches the active tooltip's visibility on [`TooltipState::visible`] so
+/// `view()` never calls `TimeMs::now()`.
 fn tick_tooltips(state: &mut AppState) {
-    // Tooltip subsystem: tick all controllers with the current frame time.
-    // This drives the hover-delay state machines and updates visibility.
     let now = TimeMs::now();
     let tooltip = &mut state.overlay.tooltip;
     let search_trigger_vis = tooltip.search_trigger_controller.tick(now);
     let search_clear_vis = tooltip.search_clear_controller.tick(now);
     let tools_error_vis = tooltip.tools_error_controller.tick(now);
 
-    // If any tooltip is visible, note it in the warm session for cross-control
-    // warm handoff (100ms window per time.delay.tooltip_warm).
     if search_trigger_vis.is_visible() {
         tooltip.warm_session.note_visible(now);
     }
@@ -452,6 +657,13 @@ fn tick_tooltips(state: &mut AppState) {
     if tools_error_vis.is_visible() {
         tooltip.warm_session.note_visible(now);
     }
+
+    tooltip.visible = match tooltip.active_tooltip {
+        Some(TooltipId::SearchTrigger) => search_trigger_vis.is_visible(),
+        Some(TooltipId::SearchClear) => search_clear_vis.is_visible(),
+        Some(TooltipId::ToolsError) => tools_error_vis.is_visible(),
+        None => false,
+    };
 }
 
 /// Drop a hover pointer that no longer names a row the tree can render
@@ -479,14 +691,16 @@ fn tick_tooltips(state: &mut AppState) {
 /// into the snapshot.
 ///
 /// Purity: mutates only `state.overlay.hovered_tree_row`.
-fn prune_hovered_row(state: &mut AppState) {
+fn prune_hovered_row(state: &mut AppState) -> bool {
     let Some(hovered) = state.overlay.hovered_tree_row.as_deref() else {
-        return;
+        return false;
     };
     let rows = crate::ui_iced::panels::left::tree_rows(&state.app);
     if !rows.iter().any(|row| row.path.as_path() == hovered) {
         state.overlay.hovered_tree_row = None;
+        return true;
     }
+    false
 }
 
 /// Tree-row cache transition: incrementally add newly discovered paths to the
@@ -582,13 +796,39 @@ fn refresh_tree_cache(state: &mut AppState) {
         cache.indexed_file_count = file_count;
         cache.indexed_dir_count = dir_count;
         cache.reset_revision = Some(reset_revision);
-        cache.library_roots = library_roots;
+        cache.library_roots = library_roots.clone();
     }
 
     let rows = if selected_tag.is_some() {
-        let filtered_tree = crate::ui_iced::panels::left::build_workspace_tree(&state.app);
+        let cache_hit = state
+            .tag_filtered_tree_cache
+            .as_ref()
+            .is_some_and(|cached| {
+                cached.selected_tag == selected_tag
+                    && cached.file_count == file_count
+                    && cached.dir_count == dir_count
+                    && cached.reset_revision == reset_revision
+                    && cached.library_roots == library_roots
+            });
+        if !cache_hit {
+            let filtered_tree = crate::ui_iced::panels::left::build_workspace_tree(&state.app);
+            state.tag_filtered_tree_cache = Some(TagFilteredTreeCache {
+                selected_tag: selected_tag.clone(),
+                file_count,
+                dir_count,
+                reset_revision,
+                library_roots,
+                tree: Box::new(filtered_tree),
+            });
+        }
+        let filtered_tree = state
+            .tag_filtered_tree_cache
+            .as_ref()
+            .expect("tag-filtered tree cache populated above")
+            .tree
+            .as_ref();
         flatten_workspace_tree(
-            &filtered_tree,
+            filtered_tree,
             &state.app.orchestrator.selection.expanded_dirs,
         )
     } else {
@@ -604,6 +844,7 @@ fn refresh_tree_cache(state: &mut AppState) {
     state.app.cached_tree_rows = Some(rows);
     state.app.workspace_tree_cache.row_tag_filter = selected_tag;
     state.app.orchestrator.selection.tree_dirty = false;
+    state.dirty.insert(DirtyModels::LEFT);
 }
 
 fn flatten_workspace_tree(
@@ -618,7 +859,8 @@ fn flatten_workspace_tree(
 }
 
 /// Join a batch thread that has finished and drop its cancel flag.
-fn join_finished_batch(state: &mut AppState) {
+/// Returns `true` when a batch completed and was joined.
+fn join_finished_batch(state: &mut AppState) -> bool {
     if let Some(handle) = state.app.orchestrator.dialogs.batch_handle.take() {
         if handle.thread.is_finished() {
             let result = handle.join();
@@ -628,33 +870,50 @@ fn join_finished_batch(state: &mut AppState) {
                 result = ?result,
                 "Batch completed"
             );
+            return true;
         } else {
             state.app.orchestrator.dialogs.batch_handle = Some(handle);
         }
     }
+    false
 }
 
-/// Dispatches the stick-to-bottom scroll operations the [`logs::should_follow`]
-/// rule decided for each of the three streaming lists.
-///
-/// With no viewport report yet `should_follow` is `false`, so a freshly
-/// booted app never scrolls anything blind.
-fn follow_scroll_tasks(state: &AppState) -> Vec<Task<Message>> {
+/// Dispatches stick-to-bottom scroll operations ONLY when the target viewer is
+/// visible, follow mode is enabled, AND its content/entry revision changed
+/// since the last emitted snap.
+fn follow_scroll_tasks(state: &mut AppState) -> Vec<Task<Message>> {
     let mut tasks = Vec::new();
 
-    if state.models.logs.follow_intent(state.overlay.logs_scroll) {
-        tasks.push(snap_to_end(LOG_SCROLLABLE_ID));
+    if state.models.logs.visible && state.models.logs.follow_intent(state.overlay.logs_scroll) {
+        let rev = state
+            .logs_cache
+            .live_revision()
+            .unwrap_or(state.models.logs.total_entries as u64);
+        if state.last_logs_follow_rev != Some(rev) {
+            state.last_logs_follow_rev = Some(rev);
+            tasks.push(snap_to_end(LOG_SCROLLABLE_ID));
+        }
     }
+
     if state.models.agent.auto_scroll
         && state
             .overlay
             .agent_scroll
             .is_some_and(|snapshot| logs::should_follow(true, Some(snapshot)))
     {
-        tasks.push(snap_to_end(AGENT_TRANSCRIPT_SCROLLABLE_ID));
+        let rev = state.app.orchestrator.agent_transcript.content_revision;
+        if state.last_agent_follow_rev != Some(rev) {
+            state.last_agent_follow_rev = Some(rev);
+            tasks.push(snap_to_end(AGENT_TRANSCRIPT_SCROLLABLE_ID));
+        }
     }
-    if state.models.debug.follow_intent(state.overlay.debug_scroll) {
-        tasks.push(snap_to_end(DEBUG_SCROLLABLE_ID));
+
+    if state.models.debug.visible && state.models.debug.follow_intent(state.overlay.debug_scroll) {
+        let len = state.models.debug.rows.len();
+        if state.last_debug_follow_len != Some(len) {
+            state.last_debug_follow_len = Some(len);
+            tasks.push(snap_to_end(DEBUG_SCROLLABLE_ID));
+        }
     }
 
     tasks
@@ -714,7 +973,7 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
                 .overlay
                 .dialog
                 .open(DialogKind::DeleteConfirm { path });
-            state.overlay.dialog_anchor = state.overlay.cursor;
+            state.overlay.dialog_anchor = state.overlay.live_cursor();
             Vec::new()
         }
         UserCommand::Rename(path) => {
@@ -730,14 +989,14 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
                     .unwrap_or(""),
             );
             state.overlay.dialog.set_name(initial);
-            state.overlay.dialog_anchor = state.overlay.cursor;
+            state.overlay.dialog_anchor = state.overlay.live_cursor();
             Vec::new()
         }
         UserCommand::Move(path) => {
             let destinations = visible_directories(state);
             publish_and_drain(state, UserCommand::Move(path.clone()));
             state.overlay.dialog.open_move(path, destinations);
-            state.overlay.dialog_anchor = state.overlay.cursor;
+            state.overlay.dialog_anchor = state.overlay.live_cursor();
             Vec::new()
         }
         UserCommand::CreateDirectory { parent } => {
@@ -751,7 +1010,7 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
                 .overlay
                 .dialog
                 .open(DialogKind::CreateDirectory { parent });
-            state.overlay.dialog_anchor = state.overlay.cursor;
+            state.overlay.dialog_anchor = state.overlay.live_cursor();
             Vec::new()
         }
         UserCommand::CreateDocument { parent } => {
@@ -765,7 +1024,7 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
                 .overlay
                 .dialog
                 .open(DialogKind::CreateDocument { parent });
-            state.overlay.dialog_anchor = state.overlay.cursor;
+            state.overlay.dialog_anchor = state.overlay.live_cursor();
             Vec::new()
         }
         UserCommand::OpenBatchDialog => {
@@ -811,6 +1070,11 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
             state.overlay.options.open(&config);
             Vec::new()
         }
+        UserCommand::OpenFindDialog if state.overlay.editor.is_some() => {
+            // Ignore Ctrl+F while editing in the modal inline editor so the
+            // viewer's find bar does not open behind the modal scrim.
+            Vec::new()
+        }
         command @ (UserCommand::OpenFindDialog
         | UserCommand::CloseFindDialog
         | UserCommand::SetFindQuery(_)
@@ -828,6 +1092,28 @@ fn route_command(state: &mut AppState, command: UserCommand) -> Vec<Task<Message
                 ));
             }
             tasks
+        }
+        UserCommand::CopyPath(path) => {
+            vec![iced::clipboard::write::<Message>(
+                path.to_string_lossy().into_owned(),
+            )]
+        }
+        UserCommand::SaveAsPdf(path) => {
+            if !fastmd_pdf::is_typst_available() {
+                tracing::warn!("SaveAsPdf requested but Typst CLI is not available in PATH");
+                return Vec::new();
+            }
+            vec![save_as_pdf_dialog_task(state, path)]
+        }
+        UserCommand::SelectTagFilter(tag) => {
+            state.tag_filtered_tree_cache = None;
+            publish_and_drain(state, UserCommand::SelectTagFilter(tag));
+            Vec::new()
+        }
+        UserCommand::ConfirmRename { path, new_name } => {
+            state.tag_filtered_tree_cache = None;
+            publish_and_drain(state, UserCommand::ConfirmRename { path, new_name });
+            Vec::new()
         }
         UserCommand::CancelBatch => {
             publish_and_drain(state, UserCommand::CancelBatch);
@@ -908,24 +1194,56 @@ fn batch_prompt_discovery_task(config: crate::config::AppConfig, generation: u64
     )
 }
 
+/// Runs the native PDF save-file dialog on a background thread so the UI thread
+/// never blocks on modal OS I/O ([FMD-060], [FMD-061]), and submits the export
+/// directly to the `UserFileOperationWorker` when the user confirms a target.
+fn save_as_pdf_dialog_task(state: &AppState, markdown_path: PathBuf) -> Task<Message> {
+    let worker_sender = state.app.orchestrator.user_file_operation_worker.sender();
+    Task::perform(
+        async move {
+            let (done_tx, done_rx) = futures::channel::oneshot::channel();
+            std::thread::Builder::new()
+                .name("fastmd-pdf-save-dialog".to_string())
+                .spawn(move || {
+                    let default_dir = markdown_path.parent().map(Path::to_path_buf);
+                    let default_name = markdown_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("document");
+                    let target = rfd::FileDialog::new()
+                        .set_directory(default_dir.as_deref().unwrap_or(Path::new(".")))
+                        .set_file_name(default_name)
+                        .add_filter("PDF document", &["pdf"])
+                        .save_file();
+                    if let Some(output_path) = target {
+                        let _ =
+                            worker_sender.send(crate::background::UserFileOperation::SaveAsPdf {
+                                markdown_path,
+                                output_path,
+                            });
+                    }
+                    let _ = done_tx.send(());
+                })
+                .ok();
+            let _ = done_rx.await;
+        },
+        |()| Message::Boot(BootMessage::FontLoadFinished(None)),
+    )
+}
+
 /// Lifts the `TextBuffer` the executor just populated into an
-/// [`EditorViewModel`].
-///
-/// `TextBuffer::content` holds the parsed body and the front matter is
-/// preserved alongside it; rebuilding the raw text through
-/// [`DocumentContent`]'s `Display` avoids a second read from disk while
-/// giving [`EditorViewModel::open`] exactly the bytes it expects.
+/// [`EditorViewModel`], reusing the parsed [`DocumentContent`] directly to
+/// avoid a second front-matter parse.
 fn open_editor_from_buffer(state: &mut AppState, path: &Path) {
     let buffer = &state.app.orchestrator.text_buffer;
     if !buffer.is_open {
         return;
     }
-    let raw = DocumentContent {
+    let document = DocumentContent {
         front_matter: buffer.front_matter.clone(),
         body: buffer.content.clone(),
-    }
-    .to_string();
-    state.overlay.editor = Some(EditorViewModel::open(path, &raw));
+    };
+    state.overlay.editor = Some(EditorViewModel::open_with_document(path, document));
 }
 
 /// The directory rows currently visible in the tree — the move dialog's
@@ -1044,7 +1362,7 @@ fn reduce_window(state: &mut AppState, message: WindowMessage) -> Task<Message> 
 }
 
 /// Pane-geometry and cursor reductions.
-fn reduce_layout(state: &mut AppState, message: LayoutMessage) {
+fn reduce_layout(state: &mut AppState, message: LayoutMessage) -> Vec<Task<Message>> {
     match message {
         LayoutMessage::PaneResized(event) => {
             // Reduce the drag onto the UI-016-clamped widths, replay the
@@ -1060,149 +1378,157 @@ fn reduce_layout(state: &mut AppState, message: LayoutMessage) {
                 state.app.persisted_ui_state.left_panel_width = state.app.layout.left_panel_width;
                 state.app.persisted_ui_state.right_panel_width = state.app.layout.right_panel_width;
             }
+            Vec::new()
         }
         LayoutMessage::TreeAutoFit => {
             auto_fit_tree(state);
+            Vec::new()
         }
         LayoutMessage::TocAutoFit => {
             auto_fit_toc(state);
+            Vec::new()
         }
         LayoutMessage::CursorMoved { point } => {
             state.overlay.cursor = Some(point);
+            state.overlay.cursor_slot.set(Some(point));
+            Vec::new()
+        }
+        LayoutMessage::DocumentScrolled {
+            offset_y,
+            viewport_height,
+        } => {
+            state.overlay.doc_scroll =
+                crate::ui_iced::render::ScrollSnapshot::new(offset_y, viewport_height);
+            Vec::new()
+        }
+        LayoutMessage::TooltipTick { generation } => {
+            if generation == state.overlay.tooltip.tick_generation {
+                tick_tooltips(state);
+            }
+            Vec::new()
         }
         LayoutMessage::TooltipHoverEnter { id, tooltip_text } => {
             let now = TimeMs::now();
+            let tooltip = &mut state.overlay.tooltip;
+            tooltip.tick_generation = tooltip.tick_generation.wrapping_add(1);
+            let generation = tooltip.tick_generation;
+            let warmth = tooltip.warm_session.warmth_for(now);
             match id {
                 TooltipId::SearchTrigger => {
-                    state
-                        .overlay
-                        .tooltip
+                    tooltip
                         .search_trigger_controller
-                        .pointer_enter_warm(
-                            now,
-                            state.overlay.tooltip.warm_session.warmth_for(now),
-                        );
-                    state.overlay.tooltip.active_tooltip = Some(TooltipId::SearchTrigger);
+                        .pointer_enter_warm(now, warmth);
+                    tooltip.active_tooltip = Some(TooltipId::SearchTrigger);
                 }
                 TooltipId::SearchClear => {
-                    state
-                        .overlay
-                        .tooltip
+                    tooltip
                         .search_clear_controller
-                        .pointer_enter_warm(
-                            now,
-                            state.overlay.tooltip.warm_session.warmth_for(now),
-                        );
-                    state.overlay.tooltip.active_tooltip = Some(TooltipId::SearchClear);
+                        .pointer_enter_warm(now, warmth);
+                    tooltip.active_tooltip = Some(TooltipId::SearchClear);
                 }
                 TooltipId::ToolsError => {
-                    state
-                        .overlay
-                        .tooltip
+                    tooltip
                         .tools_error_controller
-                        .pointer_enter_warm(
-                            now,
-                            state.overlay.tooltip.warm_session.warmth_for(now),
-                        );
-                    state.overlay.tooltip.active_tooltip = Some(TooltipId::ToolsError);
+                        .pointer_enter_warm(now, warmth);
+                    tooltip.active_tooltip = Some(TooltipId::ToolsError);
                     if let Some(text) = tooltip_text {
-                        state.overlay.tooltip.tools_error_tooltip = Some(text);
+                        tooltip.tools_error_tooltip = Some(text);
                     }
                 }
             }
+            tick_tooltips(state);
+            if !state.overlay.tooltip.visible {
+                return vec![Task::perform(
+                    crate::ui_iced::timer::delay(TOOLTIP_HOVER_DELAY),
+                    move |()| Message::Layout(LayoutMessage::TooltipTick { generation }),
+                )];
+            }
+            Vec::new()
         }
-        LayoutMessage::TooltipHoverExit { id } => match id {
-            TooltipId::SearchTrigger => {
-                state
-                    .overlay
-                    .tooltip
-                    .search_trigger_controller
-                    .pointer_exit();
-                if state.overlay.tooltip.active_tooltip == Some(TooltipId::SearchTrigger) {
-                    state.overlay.tooltip.active_tooltip = None;
+        LayoutMessage::TooltipHoverExit { id } => {
+            let tooltip = &mut state.overlay.tooltip;
+            tooltip.tick_generation = tooltip.tick_generation.wrapping_add(1);
+            match id {
+                TooltipId::SearchTrigger => {
+                    tooltip.search_trigger_controller.pointer_exit();
+                    if tooltip.active_tooltip == Some(TooltipId::SearchTrigger) {
+                        tooltip.active_tooltip = None;
+                        tooltip.visible = false;
+                    }
+                }
+                TooltipId::SearchClear => {
+                    tooltip.search_clear_controller.pointer_exit();
+                    if tooltip.active_tooltip == Some(TooltipId::SearchClear) {
+                        tooltip.active_tooltip = None;
+                        tooltip.visible = false;
+                    }
+                }
+                TooltipId::ToolsError => {
+                    tooltip.tools_error_controller.pointer_exit();
+                    if tooltip.active_tooltip == Some(TooltipId::ToolsError) {
+                        tooltip.active_tooltip = None;
+                        tooltip.visible = false;
+                    }
+                    tooltip.tools_error_tooltip = None;
+                    tooltip.tools_error_anchor = None;
                 }
             }
-            TooltipId::SearchClear => {
-                state.overlay.tooltip.search_clear_controller.pointer_exit();
-                if state.overlay.tooltip.active_tooltip == Some(TooltipId::SearchClear) {
-                    state.overlay.tooltip.active_tooltip = None;
-                }
-            }
-            TooltipId::ToolsError => {
-                state.overlay.tooltip.tools_error_controller.pointer_exit();
-                if state.overlay.tooltip.active_tooltip == Some(TooltipId::ToolsError) {
-                    state.overlay.tooltip.active_tooltip = None;
-                }
-                state.overlay.tooltip.tools_error_tooltip = None;
-                state.overlay.tooltip.tools_error_anchor = None;
-            }
-        },
+            Vec::new()
+        }
         LayoutMessage::TooltipFocusEnter { id, tooltip_text } => {
             let now = TimeMs::now();
+            let tooltip = &mut state.overlay.tooltip;
+            tooltip.tick_generation = tooltip.tick_generation.wrapping_add(1);
             match id {
                 TooltipId::SearchTrigger => {
-                    state
-                        .overlay
-                        .tooltip
-                        .search_trigger_controller
-                        .keyboard_focus_enter(now);
-                    state.overlay.tooltip.active_tooltip = Some(TooltipId::SearchTrigger);
+                    tooltip.search_trigger_controller.keyboard_focus_enter(now);
+                    tooltip.active_tooltip = Some(TooltipId::SearchTrigger);
                 }
                 TooltipId::SearchClear => {
-                    state
-                        .overlay
-                        .tooltip
-                        .search_clear_controller
-                        .keyboard_focus_enter(now);
-                    state.overlay.tooltip.active_tooltip = Some(TooltipId::SearchClear);
+                    tooltip.search_clear_controller.keyboard_focus_enter(now);
+                    tooltip.active_tooltip = Some(TooltipId::SearchClear);
                 }
                 TooltipId::ToolsError => {
-                    state
-                        .overlay
-                        .tooltip
-                        .tools_error_controller
-                        .keyboard_focus_enter(now);
-                    state.overlay.tooltip.active_tooltip = Some(TooltipId::ToolsError);
+                    tooltip.tools_error_controller.keyboard_focus_enter(now);
+                    tooltip.active_tooltip = Some(TooltipId::ToolsError);
                     if let Some(text) = tooltip_text {
-                        state.overlay.tooltip.tools_error_tooltip = Some(text);
+                        tooltip.tools_error_tooltip = Some(text);
                     }
                 }
             }
+            tick_tooltips(state);
+            Vec::new()
         }
-        LayoutMessage::TooltipFocusExit { id } => match id {
-            TooltipId::SearchTrigger => {
-                state
-                    .overlay
-                    .tooltip
-                    .search_trigger_controller
-                    .keyboard_focus_exit();
-                if state.overlay.tooltip.active_tooltip == Some(TooltipId::SearchTrigger) {
-                    state.overlay.tooltip.active_tooltip = None;
+        LayoutMessage::TooltipFocusExit { id } => {
+            let tooltip = &mut state.overlay.tooltip;
+            tooltip.tick_generation = tooltip.tick_generation.wrapping_add(1);
+            match id {
+                TooltipId::SearchTrigger => {
+                    tooltip.search_trigger_controller.keyboard_focus_exit();
+                    if tooltip.active_tooltip == Some(TooltipId::SearchTrigger) {
+                        tooltip.active_tooltip = None;
+                        tooltip.visible = false;
+                    }
+                }
+                TooltipId::SearchClear => {
+                    tooltip.search_clear_controller.keyboard_focus_exit();
+                    if tooltip.active_tooltip == Some(TooltipId::SearchClear) {
+                        tooltip.active_tooltip = None;
+                        tooltip.visible = false;
+                    }
+                }
+                TooltipId::ToolsError => {
+                    tooltip.tools_error_controller.keyboard_focus_exit();
+                    if tooltip.active_tooltip == Some(TooltipId::ToolsError) {
+                        tooltip.active_tooltip = None;
+                        tooltip.visible = false;
+                    }
+                    tooltip.tools_error_tooltip = None;
+                    tooltip.tools_error_anchor = None;
                 }
             }
-            TooltipId::SearchClear => {
-                state
-                    .overlay
-                    .tooltip
-                    .search_clear_controller
-                    .keyboard_focus_exit();
-                if state.overlay.tooltip.active_tooltip == Some(TooltipId::SearchClear) {
-                    state.overlay.tooltip.active_tooltip = None;
-                }
-            }
-            TooltipId::ToolsError => {
-                state
-                    .overlay
-                    .tooltip
-                    .tools_error_controller
-                    .keyboard_focus_exit();
-                if state.overlay.tooltip.active_tooltip == Some(TooltipId::ToolsError) {
-                    state.overlay.tooltip.active_tooltip = None;
-                }
-                state.overlay.tooltip.tools_error_tooltip = None;
-                state.overlay.tooltip.tools_error_anchor = None;
-            }
-        },
+            Vec::new()
+        }
     }
 }
 
@@ -1431,7 +1757,7 @@ fn open_tree_context_menu(state: &mut AppState, path: &PathBuf) {
 /// `ERROR` for failures, and a menu that opens in the wrong corner is a
 /// degradation, not a refusal.
 fn anchored_cursor_or_origin(state: &AppState, trigger: &'static str) -> Point {
-    if let Some(cursor) = state.overlay.cursor {
+    if let Some(cursor) = state.overlay.live_cursor() {
         return cursor;
     }
     let viewport = state.viewport;
@@ -2234,6 +2560,7 @@ fn reduce_agent(state: &mut AppState, message: AgentMessage) -> Vec<Task<Message
             };
             state.overlay.prompt_recalled = false;
             let commands = submit_commands(state.app.agent().state().running, &submitted);
+            let mut tasks = Vec::new();
             if !commands.is_empty() {
                 state
                     .app
@@ -2248,20 +2575,40 @@ fn reduce_agent(state: &mut AppState, message: AgentMessage) -> Vec<Task<Message
                     .prompt_history
                     .entries()
                     .to_vec();
-                if let Err(error) =
-                    persisted::save_ui_state(state.storage.as_ref(), &state.app.persisted_ui_state)
-                {
-                    tracing::error!(
-                        name = persisted::UI_STATE_SAVE_ERROR_CODE,
-                        %error,
-                        "Failed to persist agent prompt history"
-                    );
+                if state.storage.is_in_memory() {
+                    if let Err(error) = persisted::save_ui_state(
+                        state.storage.as_ref(),
+                        &state.app.persisted_ui_state,
+                    ) {
+                        tracing::error!(
+                            name = persisted::UI_STATE_SAVE_ERROR_CODE,
+                            %error,
+                            "Failed to persist agent prompt history"
+                        );
+                    }
+                } else {
+                    let storage = Arc::clone(&state.storage);
+                    let snapshot = state.app.persisted_ui_state.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            if let Err(error) =
+                                persisted::save_ui_state(storage.as_ref(), &snapshot)
+                            {
+                                tracing::error!(
+                                    name = persisted::UI_STATE_SAVE_ERROR_CODE,
+                                    %error,
+                                    "Failed to persist agent prompt history"
+                                );
+                            }
+                        },
+                        |()| Message::Boot(BootMessage::FontLoadFinished(None)),
+                    ));
                 }
             }
             for command in commands {
                 publish_and_drain(state, command);
             }
-            Vec::new()
+            tasks
         }
         AgentMessage::ThinkingToggled { expanded } => {
             state.overlay.thinking_expanded = expanded;
@@ -2423,6 +2770,7 @@ fn reduce_render(state: &mut AppState, message: RenderMessage) -> Vec<Task<Messa
                     task_index,
                     checked,
                 );
+                state.app.orchestrator.tabs.sync_document_if_stale();
             }
             Vec::new()
         }
@@ -2509,6 +2857,7 @@ fn reduce_dialog(state: &mut AppState, message: DialogMessage) -> Vec<Task<Messa
                     DialogKind::DiscardEditorChanges { .. } => close_editor(state),
                     kind => {
                         if let Some(command) = confirmed_command(&kind, name, destination) {
+                            state.tag_filtered_tree_cache = None;
                             publish_and_drain(state, command);
                         }
                     }
@@ -2673,6 +3022,14 @@ fn reduce_options(state: &mut AppState, message: OptionsDialogMessage) {
             state.overlay.options.close();
         }
         OptionsOutcome::Save(update) => {
+            state.tag_filtered_tree_cache = None;
+            state.dirty.insert(
+                DirtyModels::TOP
+                    | DirtyModels::LEFT
+                    | DirtyModels::CENTER
+                    | DirtyModels::DOCUMENT
+                    | DirtyModels::TOOLS,
+            );
             publish_and_drain(state, UserCommand::SaveOptions(update));
             state.overlay.options.close();
         }
@@ -2745,6 +3102,7 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
             for entry in &event.files {
                 state.skill_cache.invalidate_if_affects(&entry.path);
             }
+            state.tag_filtered_tree_cache = None;
             state.app.orchestrator.apply_file_changed(event);
             state.app.orchestrator.process_file_events();
         }
@@ -2758,10 +3116,12 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
                 }
                 state.app.orchestrator.apply_file_changed(event);
             }
+            state.tag_filtered_tree_cache = None;
             state.app.orchestrator.process_file_events();
         }
         InboundMessage::DirectoryChanged(event) => {
             state.skill_cache.invalidate_if_affects(&event.path);
+            state.tag_filtered_tree_cache = None;
             state.app.orchestrator.apply_directory_changed(event);
             state.app.orchestrator.process_file_events();
         }
@@ -2773,18 +3133,19 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
                 state.skill_cache.invalidate_if_affects(&event.path);
                 state.app.orchestrator.apply_directory_changed(event);
             }
+            state.tag_filtered_tree_cache = None;
             state.app.orchestrator.process_file_events();
         }
         InboundMessage::Agent(event) => {
-            state.app.orchestrator.drain_agent_event_bus();
+            // Single inbound path: apply the event carried by the bridge
+            // directly instead of draining a duplicate `BusReader<AgentEvent>`.
+            state.app.orchestrator.apply_agent_event(event.as_ref());
             if should_cancel_ask_questions(event.as_ref()) {
                 state.overlay.ask_questions.cancel_if_open();
             }
         }
         InboundMessage::AgentBatch(events) => {
-            // Same semantics as the single-event arm: the whole burst lands
-            // in one drain call.
-            state.app.orchestrator.drain_agent_event_bus();
+            state.app.orchestrator.apply_agent_events(&events);
             if events
                 .iter()
                 .any(|e| should_cancel_ask_questions(e.as_ref()))
@@ -2813,7 +3174,10 @@ fn reduce_inbound(state: &mut AppState, message: InboundMessage) {
 /// single and batched [`InboundMessage::Background`] arms share.
 fn apply_background_event(state: &mut AppState, event: &BackgroundEvent) {
     match event {
-        BackgroundEvent::Fs(fs_event) => state.app.orchestrator.handle_fs_event(fs_event.clone()),
+        BackgroundEvent::Fs(fs_event) => {
+            state.tag_filtered_tree_cache = None;
+            state.app.orchestrator.handle_fs_event(fs_event.clone());
+        }
         BackgroundEvent::Process(ProcessEvent::UserFileOperationCompleted(
             crate::background::UserFileOperationResult::PromptLoaded {
                 content: Ok(content),
@@ -2935,6 +3299,7 @@ fn apply_config_arrival(state: &mut AppState, config: &AppConfig) {
     state.app.orchestrator.config = config.clone();
     state.app.orchestrator.refresh_llm_auth_status();
     state.skill_cache.invalidate();
+    state.tag_filtered_tree_cache = None;
     tracing::info!(
         name = "config.arrived",
         "FastMdApp populated from ConfigArrived event"

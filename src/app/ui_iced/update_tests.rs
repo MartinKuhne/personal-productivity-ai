@@ -447,14 +447,18 @@ fn test_cursor_moved_records_position_without_rebuilding_view_models() {
         "CursorMoved must not run finish_frame / rebuild_view_models"
     );
 
+    let viewport = state.viewport;
     let _ = update(
         &mut state,
-        Message::Boot(BootMessage::FontLoadFinished(None)),
+        Message::Window(WindowMessage::Resized {
+            id: iced::window::Id::unique(),
+            size: viewport,
+        }),
     );
     assert_eq!(
         state.models.center.tabs.len(),
         tabs_before + 1,
-        "a subsequent normal message must rebuild the view-models"
+        "a subsequent center-dirtying message must rebuild the center view-model"
     );
 }
 
@@ -1900,11 +1904,13 @@ fn inspect_live_table(state: &AppState, n_cols: usize) -> LiveTableSnapshot {
                 }
             }
             Candidate::Scrollable {
-                id: None,
+                id: Some(found),
                 bounds,
                 content_bounds,
                 ..
-            } => {
+            } if *found
+                == iced::widget::Id::from(crate::ui_iced::render::table::table_scroll_id(0)) =>
+            {
                 if let Ok(mut list) = sc_sink.lock() {
                     list.push((bounds, content_bounds));
                 }
@@ -2321,13 +2327,16 @@ fn test_big_tall_table_sticky_scrollbar_is_draggable_in_live_view_when_bottom_is
     // Verify the table's bottom is genuinely off-screen below the viewer.
     let table_scroll: Arc<Mutex<Option<(Rectangle, Rectangle)>>> = Arc::new(Mutex::new(None));
     let ts_sink = Arc::clone(&table_scroll);
+    let table_id = iced::widget::Id::from(crate::ui_iced::render::table::table_scroll_id(0));
+    let table_id_first = table_id.clone();
     let _ = ui.find(move |candidate: Candidate<'_>| {
         if let Candidate::Scrollable {
-            id: None,
+            id: Some(found),
             bounds,
             content_bounds,
             ..
         } = candidate
+            && *found == table_id_first
             && content_bounds.width > bounds.width + 1.0
             && bounds.y >= viewer_bounds.y - 1.0
             && let Ok(mut slot) = ts_sink.lock()
@@ -2368,12 +2377,13 @@ fn test_big_tall_table_sticky_scrollbar_is_draggable_in_live_view_when_bottom_is
     let sx_sink = Arc::clone(&scrolled_x);
     let _ = ui.find(move |candidate: Candidate<'_>| {
         if let Candidate::Scrollable {
-            id: None,
+            id: Some(found),
             bounds,
             content_bounds,
             translation,
             ..
         } = candidate
+            && *found == table_id
             && content_bounds.width > bounds.width + 1.0
             && bounds.y >= viewer_bounds.y - 1.0
             && let Ok(mut slot) = sx_sink.lock()
@@ -4602,15 +4612,19 @@ fn test_every_update_rebuilds_the_view_models() {
         .tabs
         .tabs
         .push(PathBuf::from("/notes/a.md"));
+    let viewport = state.viewport;
     let _ = update(
         &mut state,
-        Message::Boot(BootMessage::FontLoadFinished(None)),
+        Message::Window(WindowMessage::Resized {
+            id: iced::window::Id::unique(),
+            size: viewport,
+        }),
     );
 
     assert_eq!(
         state.models.center.tabs.len(),
         before + 1,
-        "a domain change must be visible in the view-model after one message"
+        "a center-dirtying domain update must be visible in the view-model after one message"
     );
 }
 
@@ -7275,39 +7289,41 @@ fn test_inbound_agent_arms_drain_the_agent_event_bus() {
 
     let _ = update(
         &mut state,
+        Message::Inbound(InboundMessage::Agent(std::sync::Arc::new(
+            crate::bus::events::AgentEvent::SessionStarted { session_id },
+        ))),
+    );
+    let _ = update(
+        &mut state,
         Message::Inbound(InboundMessage::Agent(std::sync::Arc::new(second))),
     );
 
-    let reader = state
-        .app
-        .orchestrator
-        .agent_event_reader
-        .as_mut()
-        .expect("the harness wires an agent event reader");
     assert!(
-        reader.try_recv().is_err(),
-        "the agent arm must drain the bus instead of leaving events queued"
+        state.app.orchestrator.agent_event_reader.is_none(),
+        "the iced build must not hold a duplicate BusReader<AgentEvent>"
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .agent_transcript
+            .thinking
+            .contains("step two"),
+        "the agent arm must apply events carried by InboundMessage::Agent directly"
     );
 
-    // The batch arm drains the same single reader.
-    state
-        .app
-        .orchestrator
-        .agent_event_bus
-        .publish(first.clone());
     let _ = update(
         &mut state,
         Message::Inbound(InboundMessage::AgentBatch(vec![std::sync::Arc::new(first)])),
     );
-    let reader = state
-        .app
-        .orchestrator
-        .agent_event_reader
-        .as_mut()
-        .expect("the harness wires an agent event reader");
     assert!(
-        reader.try_recv().is_err(),
-        "the batched agent arm must drain the bus as well"
+        state
+            .app
+            .orchestrator
+            .agent_transcript
+            .thinking
+            .contains("step one"),
+        "the batched agent arm must apply events directly without a duplicate reader"
     );
 }
 
@@ -7502,11 +7518,11 @@ fn test_transcript_cache_skips_reparsing_on_unrelated_updates() {
         "unchanged transcript content must not be re-parsed"
     );
 
-    // Changing transcript content triggers exactly one re-parse.
+    // Changing transcript content triggers exactly one re-parse on an agent update.
     state.app.orchestrator.agent_transcript.content = "**User:** ping\n\npong".to_string();
     let _ = update(
         &mut state,
-        Message::Boot(BootMessage::FontLoadFinished(None)),
+        Message::Agent(AgentMessage::ThinkingToggled { expanded: false }),
     );
     assert_eq!(state.transcript_cache.rebuild_count(), 2);
     assert_eq!(state.models.agent.turns.len(), 2);
@@ -7514,7 +7530,180 @@ fn test_transcript_cache_skips_reparsing_on_unrelated_updates() {
     // Another unrelated update hits the cache again.
     let _ = update(
         &mut state,
-        Message::Boot(BootMessage::FontLoadFinished(None)),
+        Message::Agent(AgentMessage::ThinkingToggled { expanded: true }),
     );
     assert_eq!(state.transcript_cache.rebuild_count(), 2);
+}
+
+#[test]
+fn test_open_find_dialog_is_ignored_while_inline_editor_is_open() {
+    let (mut state, _storage) = fresh_state();
+    state.overlay.editor = Some(EditorViewModel::open("/notes/a.md", "# Editing\n\nbody"));
+    state.rebuild_view_models();
+    assert!(!state.models.find.open);
+
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+
+    assert!(
+        !state.app.orchestrator.dialogs.find_dialog_open,
+        "Ctrl+F / OpenFindDialog must be ignored while the inline editor modal is open"
+    );
+    assert!(
+        !state.overlay.find_open,
+        "overlay.find_open must stay false while editing"
+    );
+    assert!(
+        !state.models.find.open,
+        "find dialog view-model must remain closed behind the editor scrim"
+    );
+}
+
+#[test]
+fn test_dirty_models_selective_rebuild_matches_full_rebuild() {
+    let (mut state, _storage) = fresh_state();
+    let note = PathBuf::from("/notes/alpha.md");
+    state.app.orchestrator.workspace.add_file(note.clone());
+    state.app.orchestrator.selection.tree_dirty = true;
+    let _ = update(
+        &mut state,
+        Message::Tree(TreeMessage::RowEntered { path: note.clone() }),
+    );
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::InputChanged {
+            text: "hello agent".to_string(),
+        }),
+    );
+    let _ = update(
+        &mut state,
+        Message::Search(SearchMessage::QueryChanged {
+            text: "alpha".to_string(),
+        }),
+    );
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SetFindQuery("hello".to_string())),
+    );
+    let _ = update(
+        &mut state,
+        Message::Logs(LogsMessage::SearchChanged {
+            text: "warn".to_string(),
+        }),
+    );
+
+    let selective_left_query = state.models.left.query.value.clone();
+    let selective_hovered = state.models.left.hovered_row.clone();
+    let selective_agent_input = state.models.agent.command_input.value.clone();
+    let selective_find_open = state.models.find.open;
+    let selective_find_query = state.models.find.query.clone();
+    let selective_logs_search = state.models.logs.search_text.clone();
+    let selective_logs_visible = state.models.logs.visible;
+    let selective_top_logs_visible = state.models.top.show_background_logs;
+
+    // Now force a full rebuild and confirm every field matches exactly.
+    state.rebuild_view_models();
+    assert_eq!(selective_left_query, state.models.left.query.value);
+    assert_eq!(selective_hovered, state.models.left.hovered_row);
+    assert_eq!(
+        selective_agent_input,
+        state.models.agent.command_input.value
+    );
+    assert_eq!(selective_find_open, state.models.find.open);
+    assert_eq!(selective_find_query, state.models.find.query);
+    assert_eq!(selective_logs_search, state.models.logs.search_text);
+    assert_eq!(selective_logs_visible, state.models.logs.visible);
+    assert_eq!(
+        selective_top_logs_visible,
+        state.models.top.show_background_logs
+    );
+}
+
+#[test]
+fn test_tag_filtered_tree_cache_reused_on_expand_collapse() {
+    let (mut state, _storage) = fresh_state();
+    let dir = PathBuf::from("/notes/folder");
+    let file = dir.join("tagged.md");
+    state.app.orchestrator.workspace.add_dir(dir.clone());
+    state.app.orchestrator.workspace.add_file(file.clone());
+    state
+        .app
+        .orchestrator
+        .tags
+        .add_tags(file, vec!["project".to_string()]);
+    state.app.orchestrator.tags.rebuild();
+
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SelectTagFilter(Some("project".to_string()))),
+    );
+    let ptr_before = state
+        .tag_filtered_tree_cache
+        .as_ref()
+        .expect("tag-filtered tree cache must be populated")
+        .tree
+        .as_ref() as *const _;
+
+    // Expanding/collapsing a folder re-flattens without rebuilding the cached
+    // tag-filtered TreeNode.
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SelectDirectory {
+            path: dir.clone(),
+            toggle_expand: true,
+        }),
+    );
+    let ptr_after = state
+        .tag_filtered_tree_cache
+        .as_ref()
+        .expect("tag-filtered tree cache must remain populated on expand")
+        .tree
+        .as_ref() as *const _;
+    assert_eq!(
+        ptr_before, ptr_after,
+        "expanding a folder must reuse the cached tag-filtered TreeNode"
+    );
+}
+
+#[test]
+fn test_tooltip_hover_enter_and_exit_bump_generation_and_clear_visibility() {
+    let (mut state, _storage) = fresh_state();
+    let initial_gen = state.overlay.tooltip.tick_generation;
+
+    let _ = update(
+        &mut state,
+        Message::Layout(LayoutMessage::TooltipHoverEnter {
+            id: crate::ui_iced::app::TooltipId::SearchTrigger,
+            tooltip_text: None,
+        }),
+    );
+    let enter_gen = state.overlay.tooltip.tick_generation;
+    assert!(enter_gen > initial_gen);
+    assert_eq!(
+        state.overlay.tooltip.active_tooltip,
+        Some(crate::ui_iced::app::TooltipId::SearchTrigger)
+    );
+    assert!(
+        !state.overlay.tooltip.visible,
+        "cold hover must wait for the 400ms delay before becoming visible"
+    );
+
+    let _ = update(
+        &mut state,
+        Message::Layout(LayoutMessage::TooltipHoverExit {
+            id: crate::ui_iced::app::TooltipId::SearchTrigger,
+        }),
+    );
+    assert!(state.overlay.tooltip.tick_generation > enter_gen);
+    assert_eq!(state.overlay.tooltip.active_tooltip, None);
+    assert!(!state.overlay.tooltip.visible);
+
+    // A stale tick from before exit must be a no-op.
+    let _ = update(
+        &mut state,
+        Message::Layout(LayoutMessage::TooltipTick {
+            generation: enter_gen,
+        }),
+    );
+    assert!(!state.overlay.tooltip.visible);
 }

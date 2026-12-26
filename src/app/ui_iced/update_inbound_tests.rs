@@ -297,20 +297,29 @@ fn an_unfinished_batch_thread_is_put_back_rather_than_joined() {
 #[test]
 fn follow_scroll_tasks_snaps_exactly_the_lists_that_are_being_followed() {
     let (mut state, _storage) = fresh_state();
+    state.models.logs.visible = true;
     state.models.logs.auto_scroll = true;
     state.overlay.logs_scroll = Some(at_the_bottom());
     state.models.agent.auto_scroll = true;
     state.overlay.agent_scroll = Some(at_the_bottom());
+    state.models.debug.visible = true;
     state.models.debug.auto_scroll = true;
     state.overlay.debug_scroll = Some(at_the_bottom());
 
-    let tasks = follow_scroll_tasks(&state);
+    let tasks = follow_scroll_tasks(&mut state);
 
     assert_eq!(
         tasks.len(),
         3,
-        "all three lists are at their end with auto-scroll on, so all three \
-         must be snapped"
+        "all three lists are visible and at their end with auto-scroll on, so all three \
+         must be snapped on the first changed revision"
+    );
+
+    // Calling again with unchanged revisions must emit zero snap tasks.
+    let repeat_tasks = follow_scroll_tasks(&mut state);
+    assert!(
+        repeat_tasks.is_empty(),
+        "unchanged content/entry revisions must not re-emit snap_to_end"
     );
 }
 
@@ -319,11 +328,13 @@ fn follow_scroll_tasks_snaps_exactly_the_lists_that_are_being_followed() {
 #[test]
 fn follow_scroll_tasks_snaps_nothing_without_a_viewport_report() {
     let (mut state, _storage) = fresh_state();
+    state.models.logs.visible = true;
     state.models.logs.auto_scroll = true;
     state.models.agent.auto_scroll = true;
+    state.models.debug.visible = true;
     state.models.debug.auto_scroll = true;
 
-    let tasks = follow_scroll_tasks(&state);
+    let tasks = follow_scroll_tasks(&mut state);
 
     assert!(
         tasks.is_empty(),
@@ -337,14 +348,16 @@ fn follow_scroll_tasks_snaps_nothing_without_a_viewport_report() {
 #[test]
 fn follow_scroll_tasks_leave_a_list_always_scrolled_away_or_unpreferred() {
     let (mut state, _storage) = fresh_state();
+    state.models.logs.visible = true;
     state.models.logs.auto_scroll = false;
     state.overlay.logs_scroll = Some(at_the_bottom());
     state.models.agent.auto_scroll = true;
     state.overlay.agent_scroll = Some(scrolled_away());
+    state.models.debug.visible = true;
     state.models.debug.auto_scroll = true;
     state.overlay.debug_scroll = Some(scrolled_away());
 
-    let tasks = follow_scroll_tasks(&state);
+    let tasks = follow_scroll_tasks(&mut state);
 
     assert!(
         tasks.is_empty(),

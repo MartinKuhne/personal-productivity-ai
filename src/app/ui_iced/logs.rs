@@ -645,6 +645,44 @@ impl BackgroundLogsCache {
         }
     }
 
+    /// Reads the live log-viewer visibility flag without acquiring the mutex
+    /// once handles have been captured.
+    #[must_use]
+    pub fn is_visible(&self, shared_logs: &SharedBackgroundLogs) -> bool {
+        if let Some(flag) = &self.visible_handle {
+            return flag.load(Ordering::Acquire);
+        }
+        shared_logs
+            .lock()
+            .map(|guard| guard.show_background_logs)
+            .unwrap_or(false)
+    }
+
+    /// Returns the live log-buffer revision atomically when handles have been
+    /// captured.
+    #[must_use]
+    pub fn live_revision(&self) -> Option<u64> {
+        self.revision_handle
+            .as_ref()
+            .map(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Returns `true` when the log viewer is open and the ring buffer revision
+    /// differs from the last cached snapshot.
+    #[must_use]
+    pub fn needs_refresh(&self) -> bool {
+        let Some(visible_flag) = &self.visible_handle else {
+            return true;
+        };
+        if !visible_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let (Some(rev_flag), Some(key)) = (&self.revision_handle, &self.cached_key) else {
+            return true;
+        };
+        rev_flag.load(Ordering::Acquire) != key.revision
+    }
+
     /// Resolves a [`BackgroundLogsViewModel`] from `shared_logs`, avoiding the
     /// mutex lock whenever the cached visibility atomic says the viewer is closed
     /// and reusing cached filtered rows when `(revision, category, search_text)`

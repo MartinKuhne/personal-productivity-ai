@@ -131,3 +131,52 @@ fn test_case_insensitive_md_extension() {
     tracker.process_discovered(std::slice::from_ref(&md_path));
     assert!(tracker.is_pdf_backed(&md_path));
 }
+
+#[test]
+fn test_process_discovered_from_events_handles_md_and_pdf_in_either_order_without_disk() {
+    let tracker = PdfBackingTracker::new();
+    let md_first = PathBuf::from("/virtual/a.md");
+    let pdf_first = PathBuf::from("/virtual/a.pdf");
+    let pdf_second = PathBuf::from("/virtual/b.PDF");
+    let md_second = PathBuf::from("/virtual/B.md");
+
+    // md arrives first, pdf arrives second.
+    assert!(!tracker.process_discovered_from_events(std::slice::from_ref(&md_first)));
+    assert!(!tracker.is_pdf_backed(&md_first));
+    assert!(tracker.process_discovered_from_events(std::slice::from_ref(&pdf_first)));
+    assert!(tracker.is_pdf_backed(&md_first));
+
+    // pdf arrives first, md arrives second (case-insensitive stem & ext).
+    assert!(!tracker.process_discovered_from_events(std::slice::from_ref(&pdf_second)));
+    assert!(tracker.process_discovered_from_events(std::slice::from_ref(&md_second)));
+    assert!(tracker.is_pdf_backed(&md_second));
+    assert_eq!(tracker.len(), 2);
+
+    // Removing the md path drops it from the backed set.
+    assert!(tracker.process_removed(std::slice::from_ref(&md_first)));
+    assert!(!tracker.is_pdf_backed(&md_first));
+    assert_eq!(tracker.len(), 1);
+}
+
+#[test]
+fn test_snapshot_is_revision_cached_and_reused_until_membership_changes() {
+    let tracker = PdfBackingTracker::new();
+    let (rev0, snap0) = tracker.snapshot();
+    let (rev0_again, snap0_again) = tracker.snapshot();
+    assert_eq!(rev0, rev0_again);
+    assert!(Arc::ptr_eq(&snap0, &snap0_again));
+    assert!(snap0.is_empty());
+
+    let md = PathBuf::from("/virtual/report.md");
+    let pdf = PathBuf::from("/virtual/report.pdf");
+    tracker.process_discovered_from_events(&[md.clone(), pdf]);
+    let (rev1, snap1) = tracker.snapshot();
+    assert_ne!(rev0, rev1);
+    assert!(snap1.contains(&md));
+
+    // Duplicate discovery must not bump revision or allocate a new snapshot.
+    assert!(!tracker.process_discovered_from_events(std::slice::from_ref(&md)));
+    let (rev1_again, snap1_again) = tracker.snapshot();
+    assert_eq!(rev1, rev1_again);
+    assert!(Arc::ptr_eq(&snap1, &snap1_again));
+}

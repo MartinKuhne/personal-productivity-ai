@@ -599,13 +599,17 @@ fn test_tab_right_click_mounts_a_live_context_menu() {
     let _ = ui.simulate([cursor_moved(click_point)]);
     let _ = ui.simulate(right_click());
     let emitted = messages(ui);
-    let anchor = emitted
-        .iter()
-        .find_map(|message| match message {
-            Message::Layout(LayoutMessage::CursorMoved { point }) => Some(*point),
-            _ => None,
-        })
-        .expect("right-click reports the root-space cursor position");
+    assert!(
+        emitted
+            .iter()
+            .all(|message| !matches!(message, Message::Layout(LayoutMessage::CursorMoved { .. }))),
+        "CursorTracker must not emit CursorMoved messages on idle pointer motion"
+    );
+    let anchor = state
+        .overlay
+        .cursor_slot
+        .get()
+        .expect("CursorTracker records the root-space cursor position");
     assert_eq!(
         anchor, click_point,
         "tab anchor is in full-window coordinates"
@@ -616,10 +620,6 @@ fn test_tab_right_click_mounts_a_live_context_menu() {
         "right-clicking the tab opens its context menu",
     );
 
-    let _ = update(
-        &mut state,
-        Message::Layout(LayoutMessage::CursorMoved { point: anchor }),
-    );
     let _ = update(
         &mut state,
         Message::Tab(crate::ui_iced::message::TabMessage::ContextMenuOpened { index: 0 }),
@@ -1603,13 +1603,17 @@ fn test_tree_pointer_motion_emits_the_cursor_anchor() {
     let _ = ui.simulate([cursor_moved(pointer)]);
 
     let emitted = messages(ui);
-    let anchor = emitted
-        .iter()
-        .find_map(|m| match m {
-            Message::Layout(LayoutMessage::CursorMoved { point }) => Some(*point),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("pointer motion must report the menu anchor, got {emitted:?}"));
+    assert!(
+        emitted
+            .iter()
+            .all(|m| !matches!(m, Message::Layout(LayoutMessage::CursorMoved { .. }))),
+        "CursorTracker must emit zero CursorMoved messages, got {emitted:?}"
+    );
+    let anchor = state
+        .overlay
+        .cursor_slot
+        .get()
+        .expect("CursorTracker must record the root-space menu anchor in CursorSlot");
 
     assert!(
         anchor == pointer,

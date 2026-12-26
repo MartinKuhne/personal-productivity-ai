@@ -148,6 +148,106 @@ pub const UI_STATE_PATH_ENV: &str = "FASTMD_ICED_UI_STATE_PATH";
 /// live launch chain never reads it (see [`launch_presets`]).
 pub const LAUNCH_PRESET_DEFAULT: &str = "default";
 
+/// Bitflags describing which [`ViewModels`] slices and derived caches need
+/// refreshing at the end of an `update()` call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirtyModels(u16);
+
+impl DirtyModels {
+    /// No view-models or caches need rebuilding.
+    pub const NONE: Self = Self(0);
+    /// Top toolbar snapshot.
+    pub const TOP: Self = Self(1 << 0);
+    /// Left file-tree / search panel snapshot.
+    pub const LEFT: Self = Self(1 << 1);
+    /// Center tab strip and viewer shell snapshot.
+    pub const CENTER: Self = Self(1 << 2);
+    /// Right-pane agent dialog panel snapshot.
+    pub const AGENT: Self = Self(1 << 3);
+    /// Background-operations log viewer snapshot.
+    pub const LOGS: Self = Self(1 << 4);
+    /// Agent debug inspector snapshot.
+    pub const DEBUG: Self = Self(1 << 5);
+    /// Tools dialog snapshot.
+    pub const TOOLS: Self = Self(1 << 6);
+    /// Options dialog snapshot.
+    pub const OPTIONS: Self = Self(1 << 7);
+    /// Batch prompt dialog snapshot.
+    pub const BATCH: Self = Self(1 << 8);
+    /// Interactive `ask_questions` modal snapshot.
+    pub const ASK_QUESTIONS: Self = Self(1 << 9);
+    /// About / attributions snapshot.
+    pub const ABOUT: Self = Self(1 << 10);
+    /// In-document find overlay snapshot.
+    pub const FIND: Self = Self(1 << 11);
+    /// Parsed & FTWA-solved `DocumentRenderCache`.
+    pub const DOCUMENT: Self = Self(1 << 12);
+    /// Overlay geometry sync (`hamburger_rects`, `context_rects`, movable hosts).
+    pub const OVERLAY: Self = Self(1 << 13);
+    /// Every view-model slice, document cache, and overlay sync flag.
+    pub const ALL: Self = Self((1 << 14) - 1);
+
+    /// Inserts all bits in `other` into `self`.
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Returns `true` when any bit in `other` is set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns `true` when no bits are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns the union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Clears all dirty bits.
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
+
+impl std::ops::BitOr for DirtyModels {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for DirtyModels {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Cached tag-filtered workspace [`TreeNode`](crate::ui::TreeNode) so simple
+/// folder expand/collapse clicks only re-flatten instead of re-filtering the
+/// entire workspace.
+pub struct TagFilteredTreeCache {
+    /// Active tag filter when this tree was built.
+    pub selected_tag: Option<String>,
+    /// Workspace file count cursor when this tree was built.
+    pub file_count: usize,
+    /// Workspace dir count cursor when this tree was built.
+    pub dir_count: usize,
+    /// Workspace tree reset revision when this tree was built.
+    pub reset_revision: u64,
+    /// Library roots `(name, root_folder)` when this tree was built.
+    pub library_roots: Vec<(String, PathBuf)>,
+    /// Cached filtered tree hierarchy.
+    pub tree: Box<crate::ui::TreeNode>,
+}
+
 /// The iced application state.
 ///
 /// A thin wrapper: the framework-free [`FastMdApp`] domain state plus the
@@ -202,6 +302,19 @@ pub struct AppState {
     /// Cached filtered background log rows paired with lock-free visibility and
     /// revision atomics.
     pub logs_cache: BackgroundLogsCache,
+    /// Cached in-document find match summary (`FindMatchCache`).
+    pub find_cache: crate::ui::find_dialog::FindMatchCache,
+    /// Bitflags indicating which view-model slices and caches need flushing at
+    /// the end of the current `update()` call.
+    pub dirty: DirtyModels,
+    /// Cached tag-filtered workspace tree so expand/collapse only re-flattens.
+    pub tag_filtered_tree_cache: Option<TagFilteredTreeCache>,
+    /// Last log-buffer revision for which `follow_scroll_tasks` emitted a snap.
+    pub last_logs_follow_rev: Option<u64>,
+    /// Last transcript content revision for which `follow_scroll_tasks` emitted a snap.
+    pub last_agent_follow_rev: Option<u64>,
+    /// Last debug-entry count for which `follow_scroll_tasks` emitted a snap.
+    pub last_debug_follow_len: Option<usize>,
     /// Reducer-owned floating-window state.
     pub overlay: OverlayState,
 }
@@ -296,34 +409,182 @@ impl AppState {
     /// Re-snapshots every view-model from the domain state and the
     /// reducer-held overlay state.
     ///
-    /// This is how the view-model lifetime problem is resolved: every panel
-    /// function returns an `Element<'_, Message>` that **borrows** its
-    /// view-model, so a view-model built inside `view` cannot outlive the
-    /// call (E0515). Building them at the end of `update` instead — where
-    /// the domain state has just finished mutating — lets `view` stay a pure
-    /// borrow over `&AppState`.
+    /// Sets [`DirtyModels::ALL`] and delegates to [`Self::flush_dirty_models`]
+    /// so boot and tests that call `rebuild_view_models()` directly always get
+    /// a full snapshot.
     pub fn rebuild_view_models(&mut self) {
-        self.models = ViewModels::from_app_cached(
-            &self.app,
-            &mut self.overlay,
-            &mut self.skill_cache,
-            &mut self.transcript_cache,
-            &mut self.logs_cache,
-        );
-        self.overlay.find_open = self.models.find.open;
-        self.refresh_document_cache();
-        self.refresh_hamburger_rects();
-        self.refresh_context_rects();
-        self.sync_movable_hosts();
+        self.dirty = DirtyModels::ALL;
+        self.flush_dirty_models();
+    }
+
+    /// Rebuilds only the [`ViewModels`] slices and derived caches marked in
+    /// [`Self::dirty`], skipping closed dialogs and unchanged panels.
+    pub fn flush_dirty_models(&mut self) {
+        if self.logs_cache.needs_refresh() {
+            self.dirty.insert(DirtyModels::LOGS);
+        }
+
+        let dirty = self.dirty;
+        if dirty.is_empty() {
+            return;
+        }
+        self.dirty.clear();
+
+        let prev_logs_visible = self.models.logs.visible;
+        let prev_debug_visible = self.models.debug.visible;
+        let logs_visible_now = self
+            .logs_cache
+            .is_visible(&self.app.orchestrator.background_manager);
+
+        let need_skills = dirty.contains(DirtyModels::LEFT) || dirty.contains(DirtyModels::CENTER);
+        let (folder_skills, note_skills) = if need_skills {
+            let (f, n) = self.skill_cache.resolve(&self.app);
+            (f.to_vec(), n.to_vec())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        if dirty.contains(DirtyModels::TOP) || logs_visible_now != prev_logs_visible {
+            self.models.top =
+                TopBarViewModel::from_app_with_logs_visible(&self.app, logs_visible_now);
+        }
+
+        if dirty.contains(DirtyModels::LEFT) {
+            let (_pdf_rev, pdf_backed) = self.app.orchestrator.pdf_backing_tracker.snapshot();
+            let mut left = LeftPanelViewModel::from_app_with_skills_and_pdf_backed(
+                &self.app,
+                folder_skills,
+                note_skills.clone(),
+                pdf_backed,
+            );
+            left.set_query(self.overlay.search.query());
+            left.is_searching = self.overlay.search.is_filtering();
+            left.results = self.overlay.search.results_arc();
+            left.multi_select = self.overlay.modifiers.shift();
+            left.hovered_row = self.overlay.hovered_tree_row.clone();
+            self.models.left = left;
+        }
+
+        if dirty.contains(DirtyModels::CENTER) {
+            self.models.center =
+                CenterPanelViewModel::from_app_with_note_skills(&self.app, note_skills);
+        }
+
+        if dirty.contains(DirtyModels::AGENT) {
+            let turns = self.transcript_cache.get_or_parse_with_revision(
+                self.app.orchestrator.agent_transcript.content_revision,
+                &self.app.orchestrator.agent_transcript.content,
+            );
+            self.models.agent = AgentPanelViewModel::from_app_with_turns(&self.app, turns)
+                .with_thinking_expanded(self.overlay.thinking_expanded);
+        }
+
+        if dirty.contains(DirtyModels::LOGS) {
+            self.models.logs = self.logs_cache.resolve(
+                &self.app.orchestrator.background_manager,
+                self.overlay.logs_scroll,
+            );
+        }
+
+        if dirty.contains(DirtyModels::DEBUG) {
+            let mut debug_state = std::mem::take(&mut self.overlay.debug);
+            self.models.debug = AgentDebugViewModel::from_app_cached(
+                &self.app,
+                &mut debug_state,
+                self.overlay.debug_scroll,
+            );
+            self.overlay.debug = debug_state;
+        }
+
+        if dirty.contains(DirtyModels::BATCH) {
+            self.models.batch = if self.overlay.batch.is_open() {
+                self.overlay
+                    .batch
+                    .model()
+                    .clone()
+                    .with_status(batch_run_status(&self.app.orchestrator.dialogs))
+            } else {
+                BatchDialogViewModel::cached_empty()
+                    .clone()
+                    .with_status(batch_run_status(&self.app.orchestrator.dialogs))
+            };
+        }
+
+        if dirty.contains(DirtyModels::TOOLS) {
+            self.models.tools = if self.overlay.tools.is_open() {
+                ToolsDialogViewModel::from_app(&self.app)
+            } else {
+                ToolsDialogViewModel::empty()
+            };
+        }
+
+        if dirty.contains(DirtyModels::OPTIONS) {
+            self.models.options = if self.overlay.options.is_open() {
+                OptionsDialogViewModel::from_state(&self.overlay.options)
+            } else {
+                OptionsDialogViewModel::cached_empty().clone()
+            };
+        }
+
+        if dirty.contains(DirtyModels::ASK_QUESTIONS) {
+            self.models.ask_questions = if self.overlay.ask_questions.is_open() {
+                AskQuestionsViewModel::from_state(&self.overlay.ask_questions)
+            } else {
+                AskQuestionsViewModel::empty()
+            };
+        }
+
+        if dirty.contains(DirtyModels::ABOUT) {
+            self.models.about = AboutViewModel::shared_from_build().clone();
+            self.models.attributions = AttributionsViewModel::from_catalog();
+        }
+
+        if dirty.contains(DirtyModels::FIND) {
+            self.models.find = FindDialogViewModel::from_app_cached(
+                &self.app,
+                self.overlay.modifiers.shift(),
+                &mut self.find_cache,
+            );
+            self.overlay.find_open = self.models.find.open;
+        }
+
+        // Clear stale scroll snapshots & follow revisions when movable viewers close.
+        if prev_logs_visible && !self.models.logs.visible {
+            self.overlay.logs_scroll = None;
+            self.last_logs_follow_rev = None;
+        }
+        if prev_debug_visible && !self.models.debug.visible {
+            self.overlay.debug_scroll = None;
+            self.last_debug_follow_len = None;
+        }
+
+        if dirty.contains(DirtyModels::DOCUMENT)
+            || dirty.contains(DirtyModels::CENTER)
+            || dirty.contains(DirtyModels::FIND)
+        {
+            self.refresh_document_cache();
+        }
+
+        if dirty.contains(DirtyModels::OVERLAY)
+            || dirty.contains(DirtyModels::TOP)
+            || dirty.contains(DirtyModels::LOGS)
+            || dirty.contains(DirtyModels::DEBUG)
+        {
+            self.refresh_hamburger_rects();
+            self.refresh_context_rects();
+            self.sync_movable_hosts();
+        }
     }
 
     /// Refreshes [`Self::document_cache`] when the visible document's inputs
-    /// have changed (`TBL-044`), skipping parsing and FTWA layout on cache
-    /// hits and whenever the empty state owns the center pane.
+    /// have changed (`TBL-044`), reusing the parsed `Arc<Document>` revision
+    /// on `Tabs` when available and skipping work when the empty state owns
+    /// the center pane.
     fn refresh_document_cache(&mut self) {
         if !self.models.center.has_tabs() {
             return;
         }
+        self.app.orchestrator.tabs.sync_document_if_stale();
         let width = crate::ui_iced::view::document_width(self);
         let tabs = &self.app.orchestrator.tabs;
         let strategy = self.app.orchestrator.config.deficit_strategy();
@@ -332,13 +593,18 @@ impl AppState {
             tabs.loaded_path.clone(),
             &self.models.find,
         );
-        self.document_cache.refresh(
-            &tabs.current_markdown,
-            tabs.current_yaml.as_ref(),
-            tabs.loaded_path.as_ref(),
-            width,
-            &ctx,
-        );
+        if let (Some(rev), Some(doc)) = (tabs.current_doc_revision(), tabs.current_document()) {
+            self.document_cache
+                .refresh_with_doc(rev, doc, tabs.loaded_path.as_ref(), width, &ctx);
+        } else {
+            self.document_cache.refresh(
+                &tabs.current_markdown,
+                tabs.current_yaml.as_ref(),
+                tabs.loaded_path.as_ref(),
+                width,
+                &ctx,
+            );
+        }
     }
 
     /// Reconcile the two Band-1 movable hosts with the visibility the
@@ -368,6 +634,7 @@ impl AppState {
         let debug_visible = self.models.debug.visible;
 
         let OverlayState {
+            debug,
             debug_movable,
             logs_movable,
             logs_visible: logs_visible_flag,
@@ -376,26 +643,31 @@ impl AppState {
             ..
         } = &mut self.overlay;
 
-        *logs_visible_flag = self.models.logs.visible;
+        *logs_visible_flag = logs_visible;
+        if debug_visible {
+            debug.open();
+        } else {
+            debug.close();
+        }
 
         let mut storage =
             UiStateGeometryStorage::new(&mut self.app.persisted_ui_state, self.storage.as_ref());
 
         sync_one_movable_host(
-            debug_movable,
-            SURFACE_ID_AGENT_DEBUG,
-            strings::AGENT_DEBUG_WINDOW,
-            debug_visible,
+            logs_movable,
+            SURFACE_ID_LOGS,
+            strings::BACKGROUND_LOGS_WINDOW,
+            logs_visible,
             viewport,
             utility_focus,
             surfaces,
             &mut storage,
         );
         sync_one_movable_host(
-            logs_movable,
-            SURFACE_ID_LOGS,
-            strings::BACKGROUND_LOGS_WINDOW,
-            logs_visible,
+            debug_movable,
+            SURFACE_ID_AGENT_DEBUG,
+            strings::AGENT_DEBUG_WINDOW,
+            debug_visible,
             viewport,
             utility_focus,
             surfaces,
@@ -642,6 +914,12 @@ pub struct TooltipState {
     pub warm_session: WarmSession,
     /// The currently active tooltip, if any.
     pub active_tooltip: Option<TooltipId>,
+    /// Reducer-computed visibility for the active tooltip so `view()` never
+    /// reads wall-clock time (`TimeMs::now()`).
+    pub visible: bool,
+    /// Monotonic generation bumped on every enter/exit so stale delayed ticks
+    /// from `ui_iced::timer::delay` are ignored.
+    pub tick_generation: u64,
 }
 
 /// Which tooltip is currently active.
@@ -803,6 +1081,12 @@ pub struct OverlayState {
     pub search: SearchViewModel,
     /// Last reported pointer position, the anchor source for context menus.
     pub cursor: Option<iced::Point>,
+    /// Zero-message lock-free pointer slot updated by
+    /// [`CursorTracker`](crate::ui_iced::pointer_area::CursorTracker) inside
+    /// `view::base_bands`.
+    pub cursor_slot: crate::ui_iced::pointer_area::CursorSlot,
+    /// Last reported center document viewer viewport for virtualized rendering.
+    pub doc_scroll: crate::ui_iced::render::ScrollSnapshot,
     /// The agent transcript's "Thinking Process" disclosure state.
     pub thinking_expanded: bool,
     /// Last reported background-logs viewport.
@@ -990,6 +1274,8 @@ impl Default for OverlayState {
             utility_focus: FocusState::new(),
             search: SearchViewModel::new(),
             cursor: None,
+            cursor_slot: crate::ui_iced::pointer_area::CursorSlot::new(),
+            doc_scroll: crate::ui_iced::render::ScrollSnapshot::default(),
             thinking_expanded: true,
             logs_scroll: None,
             agent_scroll: None,
@@ -1126,6 +1412,14 @@ fn cancel_drag_capture(_capture: &DragCapture) -> bool {
 }
 
 impl OverlayState {
+    /// Returns the latest pointer position from the zero-message
+    /// [`CursorSlot`](crate::ui_iced::pointer_area::CursorSlot), falling back
+    /// to [`Self::cursor`] for reducer/test paths that write it directly.
+    #[must_use]
+    pub fn live_cursor(&self) -> Option<Point> {
+        self.cursor_slot.get().or(self.cursor)
+    }
+
     /// Reconciles the derived [`SurfaceRegistry`] against the
     /// reducer-held window-state fields (`UIF-ZORD-*`, `UIF-WIN-003`).
     ///
@@ -1777,11 +2071,32 @@ pub const SURFACE_ID_LOGS: &str = "overlay.logs";
 /// Registry id of the modeless in-document find overlay (Ctrl+F).
 pub const SURFACE_ID_FIND_DIALOG: &str = "overlay.find_dialog";
 
+/// Returns the Band-1 movable utility draw order (`[bottom, top]`) derived
+/// from [`OverlayState::surfaces`], so click-to-raise visually promotes the
+/// clicked card above the other.
+#[must_use]
+pub fn band1_order(overlay: &OverlayState) -> [OverlayLayer; 2] {
+    let mut logs_pos = None;
+    let mut debug_pos = None;
+    for (idx, surface) in overlay.surfaces.surfaces().iter().enumerate() {
+        match surface.id().as_str() {
+            SURFACE_ID_LOGS => logs_pos = Some(idx),
+            SURFACE_ID_AGENT_DEBUG => debug_pos = Some(idx),
+            _ => {}
+        }
+    }
+    match (logs_pos, debug_pos) {
+        (Some(l), Some(d)) if l > d => [OverlayLayer::AgentDebug, OverlayLayer::Logs],
+        _ => [OverlayLayer::Logs, OverlayLayer::AgentDebug],
+    }
+}
+
 /// The z-ordered set of showing layers, bottom-most first.
 ///
 /// The order is the draw order: the context menu sits above the panels, the
-/// editor above that, then the small dialogs, the log viewer, the debug
-/// window, the tools dialog, the identity window and the batch dialog last.
+/// editor above that, then the small dialogs, the Band-1 movable cards
+/// ordered by [`band1_order`], the find dialog, the tools dialog, options,
+/// about, batch, and ask-questions last.
 ///
 /// [RUST-020]: pure.
 #[must_use]
@@ -1796,11 +2111,14 @@ pub fn mounted_layers(overlay: &OverlayState, models: &ViewModels) -> Vec<Overla
     if overlay.dialog.is_open() {
         layers.push(OverlayLayer::Dialog);
     }
-    if models.logs.visible {
-        layers.push(OverlayLayer::Logs);
-    }
-    if models.debug.visible {
-        layers.push(OverlayLayer::AgentDebug);
+    for card in band1_order(overlay) {
+        match card {
+            OverlayLayer::Logs if models.logs.visible => layers.push(OverlayLayer::Logs),
+            OverlayLayer::AgentDebug if models.debug.visible => {
+                layers.push(OverlayLayer::AgentDebug)
+            }
+            _ => {}
+        }
     }
     if models.find.open {
         layers.push(OverlayLayer::FindDialog);
@@ -1914,11 +2232,13 @@ impl ViewModels {
         );
         let mut scratch_debug = overlay.debug.clone();
         let mut scratch_logs = BackgroundLogsCache::default();
+        let mut scratch_find = crate::ui::find_dialog::FindMatchCache::default();
         Self::build(
             app,
             overlay,
             &mut scratch_debug,
             &mut scratch_logs,
+            &mut scratch_find,
             folder_skills,
             note_skills,
             turns,
@@ -1936,6 +2256,28 @@ impl ViewModels {
         transcript_cache: &mut AgentTranscriptCache,
         logs_cache: &mut BackgroundLogsCache,
     ) -> Self {
+        let mut scratch_find = crate::ui::find_dialog::FindMatchCache::default();
+        Self::from_app_cached_with_find(
+            app,
+            overlay,
+            skill_cache,
+            transcript_cache,
+            logs_cache,
+            &mut scratch_find,
+        )
+    }
+
+    /// Like [`Self::from_app_cached`], also reusing a caller-owned
+    /// [`FindMatchCache`](crate::ui::find_dialog::FindMatchCache).
+    #[must_use]
+    pub fn from_app_cached_with_find(
+        app: &FastMdApp,
+        overlay: &mut OverlayState,
+        skill_cache: &mut SkillListingCache,
+        transcript_cache: &mut AgentTranscriptCache,
+        logs_cache: &mut BackgroundLogsCache,
+        find_cache: &mut crate::ui::find_dialog::FindMatchCache,
+    ) -> Self {
         let (folder_skills, note_skills) = skill_cache.resolve(app);
         let folder_skills = folder_skills.to_vec();
         let note_skills = note_skills.to_vec();
@@ -1949,6 +2291,7 @@ impl ViewModels {
             overlay,
             &mut debug,
             logs_cache,
+            find_cache,
             folder_skills,
             note_skills,
             turns,
@@ -1959,17 +2302,24 @@ impl ViewModels {
 
     /// Shared view-model assembly given pre-resolved skill listings and parsed
     /// transcript turns.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         app: &FastMdApp,
         overlay: &OverlayState,
         debug_state: &mut AgentDebugWindowState,
         logs_cache: &mut BackgroundLogsCache,
+        find_cache: &mut crate::ui::find_dialog::FindMatchCache,
         folder_skills: Vec<SkillFile>,
         note_skills: Vec<SkillFile>,
         turns: std::sync::Arc<Vec<crate::ui_iced::agent::panel_state::TranscriptTurn>>,
     ) -> Self {
-        let mut left =
-            LeftPanelViewModel::from_app_with_skills(app, folder_skills, note_skills.clone());
+        let (_pdf_rev, pdf_backed) = app.orchestrator.pdf_backing_tracker.snapshot();
+        let mut left = LeftPanelViewModel::from_app_with_skills_and_pdf_backed(
+            app,
+            folder_skills,
+            note_skills.clone(),
+            pdf_backed,
+        );
         left.set_query(overlay.search.query());
         left.is_searching = overlay.search.is_filtering();
         left.results = overlay.search.results_arc();
@@ -1989,7 +2339,7 @@ impl ViewModels {
         let batch = if overlay.batch.is_open() {
             overlay.batch.model().clone()
         } else {
-            BatchDialogViewModel::from_config(&app.orchestrator.dialogs.batch_dialog_config)
+            BatchDialogViewModel::cached_empty().clone()
         }
         .with_status(batch_run_status(&app.orchestrator.dialogs));
 
@@ -2006,7 +2356,7 @@ impl ViewModels {
         let options = if overlay.options.is_open() {
             OptionsDialogViewModel::from_state(&overlay.options)
         } else {
-            OptionsDialogViewModel::empty()
+            OptionsDialogViewModel::cached_empty().clone()
         };
 
         let ask_questions = if overlay.ask_questions.is_open() {
@@ -2015,8 +2365,10 @@ impl ViewModels {
             AskQuestionsViewModel::empty()
         };
 
+        let logs_visible = logs_cache.is_visible(&app.orchestrator.background_manager);
+
         Self {
-            top: TopBarViewModel::from_app(app),
+            top: TopBarViewModel::from_app_with_logs_visible(app, logs_visible),
             left,
             center,
             agent,
@@ -2026,9 +2378,9 @@ impl ViewModels {
             options,
             batch,
             ask_questions,
-            about: AboutViewModel::from_build(),
+            about: AboutViewModel::shared_from_build().clone(),
             attributions: AttributionsViewModel::from_catalog(),
-            find: FindDialogViewModel::from_app(app, overlay.modifiers.shift()),
+            find: FindDialogViewModel::from_app_cached(app, overlay.modifiers.shift(), find_cache),
         }
     }
 }
@@ -2071,6 +2423,7 @@ impl core::fmt::Debug for AppState {
             .field("skill_cache", &self.skill_cache)
             .field("transcript_cache", &self.transcript_cache)
             .field("logs_cache", &self.logs_cache)
+            .field("dirty", &self.dirty)
             .field("overlay", &self.overlay)
             .finish()
     }
@@ -2167,9 +2520,10 @@ pub fn build_state(
 
     // The agent's streaming-event bus + observer fan-out (bus observer for
     // the UI, conversation logger for disk), so the UI sees the same
-    // `AgentEvent` stream the session produces.
+    // `AgentEvent` stream the session produces. The subscription bridge owns
+    // delivery, so the orchestrator's own reader stays `None` (no double
+    // subscription).
     let agent_event_bus = Bus::new();
-    let agent_event_reader = agent_event_bus.subscribe();
     let agent_event_bus_clone = agent_event_bus.clone();
     let observer_factory: crate::agent::events::AgentObserverFactory =
         std::sync::Arc::new(move |session_id| {
@@ -2356,7 +2710,11 @@ pub fn build_state(
             finished_watcher_slot,
             tool_context,
             agent_event_bus,
-            agent_event_reader: Some(agent_event_reader),
+            // Single inbound path: the [`BusReceivers`] bridge owns
+            // `Bus<AgentEvent>` delivery and the reducer applies each
+            // `Inbound(Agent | AgentBatch)` payload through
+            // `AppOrchestrator::apply_agent_event(s)`.
+            agent_event_reader: None,
             agent_event_lagged: false,
             agent_transcript: AgentTranscript::new(uuid::Uuid::nil()),
             agent_panel_state,
@@ -2375,12 +2733,14 @@ pub fn build_state(
     let mut skill_cache = SkillListingCache::default();
     let mut transcript_cache = AgentTranscriptCache::default();
     let mut logs_cache = BackgroundLogsCache::default();
-    let models = ViewModels::from_app_cached(
+    let mut find_cache = crate::ui::find_dialog::FindMatchCache::default();
+    let models = ViewModels::from_app_cached_with_find(
         &app,
         &mut overlay,
         &mut skill_cache,
         &mut transcript_cache,
         &mut logs_cache,
+        &mut find_cache,
     );
 
     AppState {
@@ -2397,6 +2757,12 @@ pub fn build_state(
         skill_cache,
         transcript_cache,
         logs_cache,
+        find_cache,
+        dirty: DirtyModels::NONE,
+        tag_filtered_tree_cache: None,
+        last_logs_follow_rev: None,
+        last_agent_follow_rev: None,
+        last_debug_follow_len: None,
         overlay,
     }
 }

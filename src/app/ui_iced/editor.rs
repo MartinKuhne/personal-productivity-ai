@@ -646,7 +646,13 @@ impl EditorViewModel {
     /// which is what makes the *first* keystroke undoable.
     #[must_use]
     pub fn open(path: impl Into<PathBuf>, raw_content: &str) -> Self {
-        let document = DocumentContent::parse(raw_content);
+        Self::open_with_document(path, DocumentContent::parse(raw_content))
+    }
+
+    /// Opens an editor directly from an already-parsed [`DocumentContent`],
+    /// avoiding a second front-matter parse when lifting from `TextBuffer`.
+    #[must_use]
+    pub fn open_with_document(path: impl Into<PathBuf>, document: DocumentContent) -> Self {
         let body = document.body;
         let validation_error = validate_markdown(&body).err();
 

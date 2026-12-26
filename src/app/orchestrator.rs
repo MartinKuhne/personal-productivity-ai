@@ -184,7 +184,8 @@ impl AppOrchestrator {
         let paths = changed.paths();
         match changed.kind {
             FileChangedKind::Added => {
-                self.pdf_backing_tracker.process_discovered(&paths);
+                self.pdf_backing_tracker
+                    .process_discovered_from_events(&paths);
                 for p in &paths {
                     if Self::is_workspace_file(p) {
                         self.workspace.add_file(p.clone());
@@ -427,74 +428,128 @@ impl AppOrchestrator {
     /// and authoritative tag extraction stays delegated to the background tag
     /// manager. Handles `Lagged(n)` by emitting a visible
     /// truncation marker into the transcript.
+    /// Applies one `AgentEvent` directly to `AgentState` and
+    /// `AgentTranscript`, running any deferred side effects (LLM auth refresh,
+    /// tool side-effect publish, or next queued prompt start).
+    ///
+    /// Used by the iced subscription bridge (`InboundMessage::Agent`) so the
+    /// UI never needs a duplicate `BusReader<AgentEvent>`.
+    pub fn apply_agent_event(&mut self, event: &SeamAgentEvent) {
+        let mut next_prompt: Option<String> = None;
+        let mut side_effects: Vec<ToolSideEffect> = Vec::new();
+        let mut should_refresh_llm_auth = false;
+        self.fold_agent_event(
+            event,
+            &mut next_prompt,
+            &mut side_effects,
+            &mut should_refresh_llm_auth,
+        );
+        self.finish_agent_event_batch(next_prompt, &side_effects, should_refresh_llm_auth);
+    }
+
+    /// Applies a coalesced burst of `AgentEvent`s directly, running deferred
+    /// side effects once after the whole batch folds in.
+    pub fn apply_agent_events(&mut self, events: &[Arc<SeamAgentEvent>]) {
+        let mut next_prompt: Option<String> = None;
+        let mut side_effects: Vec<ToolSideEffect> = Vec::new();
+        let mut should_refresh_llm_auth = false;
+        for event in events {
+            self.fold_agent_event(
+                event.as_ref(),
+                &mut next_prompt,
+                &mut side_effects,
+                &mut should_refresh_llm_auth,
+            );
+        }
+        self.finish_agent_event_batch(next_prompt, &side_effects, should_refresh_llm_auth);
+    }
+
+    fn fold_agent_event(
+        &mut self,
+        event: &SeamAgentEvent,
+        next_prompt: &mut Option<String>,
+        side_effects: &mut Vec<ToolSideEffect>,
+        should_refresh_llm_auth: &mut bool,
+    ) {
+        // Re-sync on SessionStarted / Status boundary after a lag.
+        if self.agent_event_lagged {
+            match event {
+                SeamAgentEvent::SessionStarted { .. } | SeamAgentEvent::Status { .. } => {
+                    self.agent_event_lagged = false;
+                }
+                _ => {}
+            }
+        }
+        match event {
+            SeamAgentEvent::SessionStarted { session_id } => {
+                if self.agent_transcript.session_id != *session_id {
+                    self.agent_transcript =
+                        crate::ui::agent::transcript::AgentTranscript::new(*session_id);
+                }
+            }
+            SeamAgentEvent::SessionFinished { history, .. } => {
+                self.agent.set_running(false);
+                self.agent.set_history(Some(history.clone()));
+                *next_prompt = self.agent.take_next_queued_prompt();
+            }
+            SeamAgentEvent::Status { status, .. } => {
+                self.agent.set_status(status.display_string().to_string());
+            }
+            SeamAgentEvent::Failed { error, .. } => {
+                self.agent.set_running(false);
+                self.agent.set_status(format!("Error: {}", error));
+                self.agent.clear_queued_prompts();
+                *should_refresh_llm_auth = true;
+            }
+            SeamAgentEvent::TokenUsage { usage, .. } => {
+                self.agent.apply_token_usage(usage.clone());
+            }
+            SeamAgentEvent::DebugEntry { entry, .. } => {
+                self.agent.push_debug_entry(entry.clone());
+            }
+            SeamAgentEvent::ToolSideEffect { effect, .. } => {
+                side_effects.push(effect.clone());
+            }
+            // Transcript-building events:
+            SeamAgentEvent::ContentDelta { .. }
+            | SeamAgentEvent::Thinking { .. }
+            | SeamAgentEvent::ToolCallStarted { .. }
+            | SeamAgentEvent::ToolResult { .. } => {
+                self.agent_transcript.apply_event(event);
+            }
+        }
+    }
+
+    fn finish_agent_event_batch(
+        &mut self,
+        next_prompt: Option<String>,
+        side_effects: &[ToolSideEffect],
+        should_refresh_llm_auth: bool,
+    ) {
+        if should_refresh_llm_auth {
+            self.refresh_llm_auth_status();
+        }
+        for effect in side_effects {
+            self.publish_tool_side_effect(effect);
+        }
+        if let Some(prompt) = next_prompt {
+            self.start_agent_session(prompt);
+        }
+    }
+
     #[tracing::instrument(skip_all, name = "orchestrator.drain_agent_event_bus", level = "debug")]
     pub fn drain_agent_event_bus(&mut self) {
         let Some(reader) = self.agent_event_reader.as_mut() else {
             return;
         };
-        // Collect events into a buffer so we can release the reader borrow
-        // before calling `self.handle_fs_event` (which needs `&mut self`).
-        let mut next_prompt: Option<String> = None;
-        // Tool side effects are buffered for the same reason: publishing them
-        // needs `&self`, which the `agent_event_reader` borrow forbids until the
-        // drain has finished ([FR-007]).
-        let mut side_effects: Vec<ToolSideEffect> = Vec::new();
-        let mut should_refresh_llm_auth = false;
+        let mut events: Vec<Option<SeamAgentEvent>> = Vec::new();
+        let mut closed = false;
         loop {
             match reader.try_recv_exposing_lag() {
-                Ok(event) => {
-                    // Re-sync on SessionStarted / Status boundary after a lag.
-                    if self.agent_event_lagged {
-                        match &event {
-                            SeamAgentEvent::SessionStarted { .. }
-                            | SeamAgentEvent::Status { .. } => {
-                                self.agent_event_lagged = false;
-                            }
-                            _ => {}
-                        }
-                    }
-                    match &event {
-                        SeamAgentEvent::SessionStarted { session_id } => {
-                            if self.agent_transcript.session_id != *session_id {
-                                self.agent_transcript =
-                                    crate::ui::agent::transcript::AgentTranscript::new(*session_id);
-                            }
-                        }
-                        SeamAgentEvent::SessionFinished { history, .. } => {
-                            self.agent.set_running(false);
-                            self.agent.set_history(Some(history.clone()));
-                            next_prompt = self.agent.take_next_queued_prompt();
-                        }
-                        SeamAgentEvent::Status { status, .. } => {
-                            self.agent.set_status(status.display_string().to_string());
-                        }
-                        SeamAgentEvent::Failed { error, .. } => {
-                            self.agent.set_running(false);
-                            self.agent.set_status(format!("Error: {}", error));
-                            self.agent.clear_queued_prompts();
-                            should_refresh_llm_auth = true;
-                        }
-                        SeamAgentEvent::TokenUsage { usage, .. } => {
-                            self.agent.apply_token_usage(usage.clone());
-                        }
-                        SeamAgentEvent::DebugEntry { entry, .. } => {
-                            self.agent.push_debug_entry(entry.clone());
-                        }
-                        SeamAgentEvent::ToolSideEffect { effect, .. } => {
-                            side_effects.push(effect.clone());
-                        }
-                        // Transcript-building events:
-                        SeamAgentEvent::ContentDelta { .. }
-                        | SeamAgentEvent::Thinking { .. }
-                        | SeamAgentEvent::ToolCallStarted { .. }
-                        | SeamAgentEvent::ToolResult { .. } => {
-                            self.agent_transcript.apply_event(&event);
-                        }
-                    }
-                }
+                Ok(event) => events.push(Some(event)),
                 Err(BroadcastRecvError::Empty) => break,
                 Err(BroadcastRecvError::Closed) => {
-                    self.agent_event_reader = None;
+                    closed = true;
                     break;
                 }
                 Err(BroadcastRecvError::Lagged(n)) => {
@@ -503,26 +558,36 @@ impl AppOrchestrator {
                         lagged_events = n,
                         "BusReader<AgentEvent> lagged — UI fell behind the agent; truncating output"
                     );
+                    events.push(None);
+                    continue;
+                }
+            }
+        }
+        if closed {
+            self.agent_event_reader = None;
+        }
+        let mut next_prompt: Option<String> = None;
+        let mut side_effects: Vec<ToolSideEffect> = Vec::new();
+        let mut should_refresh_llm_auth = false;
+        for item in &events {
+            match item {
+                Some(event) => self.fold_agent_event(
+                    event,
+                    &mut next_prompt,
+                    &mut side_effects,
+                    &mut should_refresh_llm_auth,
+                ),
+                None => {
                     self.agent_event_lagged = true;
-                    // Emit a visible truncation marker into the transcript.
                     self.agent_transcript.content.push_str("\n\n");
                     self.agent_transcript
                         .content
                         .push_str(LAG_TRUNCATION_MARKER);
                     self.agent_transcript.content.push_str("\n\n");
-                    continue;
                 }
             }
         }
-        if should_refresh_llm_auth {
-            self.refresh_llm_auth_status();
-        }
-        for effect in &side_effects {
-            self.publish_tool_side_effect(effect);
-        }
-        if let Some(prompt) = next_prompt {
-            self.start_agent_session(prompt);
-        }
+        self.finish_agent_event_batch(next_prompt, &side_effects, should_refresh_llm_auth);
     }
 
     /// Re-issue one tool file side effect as `FsEvent::FileModified` ([FR-007]).
@@ -675,13 +740,11 @@ impl AppOrchestrator {
             );
             return;
         }
-        // Parse the file once into a `Document` and pull both the front matter
-        // and the body from it. Avoids the previous two-step
-        // `parse_front_matter` + manual body copy.
-        let doc = Document::new(content);
-        self.tabs.current_yaml = doc.yaml().cloned();
-        self.tabs.current_markdown = doc.body().to_string();
-        self.tabs.invalidate_heading_ids_cache();
+        // Parse the file once into an `Arc<Document>` and install it on `Tabs`
+        // so downstream caches (`DocumentRenderCache`, `FindMatchCache`) reuse
+        // its parsed events and revision without re-parsing.
+        let doc = Arc::new(Document::new(content));
+        self.tabs.set_current_document(doc);
         self.tabs.loaded_path = Some(path.to_path_buf());
         self.tabs.toc = crate::markdown::build_toc(&self.tabs.current_markdown);
         self.tabs.scroll_to_header_id = None;

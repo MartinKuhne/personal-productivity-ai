@@ -279,6 +279,18 @@ pub enum LayoutMessage {
         /// Which tooltip control lost focus.
         id: TooltipId,
     },
+    /// Delayed tooltip hover-timer tick fired by `ui_iced::timer::delay`.
+    TooltipTick {
+        /// Monotonic generation token so stale timer wakes are ignored.
+        generation: u64,
+    },
+    /// The center document viewer scrollable reported its live viewport.
+    DocumentScrolled {
+        /// Vertical scroll offset in logical pixels.
+        offset_y: f32,
+        /// Visible viewport height in logical pixels.
+        viewport_height: f32,
+    },
 }
 
 /// Field-wise equality for [`LayoutMessage`].
@@ -319,6 +331,17 @@ impl PartialEq for LayoutMessage {
                 },
             ) => a == b && ta == tb,
             (Self::TooltipFocusExit { id: a }, Self::TooltipFocusExit { id: b }) => a == b,
+            (Self::TooltipTick { generation: a }, Self::TooltipTick { generation: b }) => a == b,
+            (
+                Self::DocumentScrolled {
+                    offset_y: ay,
+                    viewport_height: ah,
+                },
+                Self::DocumentScrolled {
+                    offset_y: by,
+                    viewport_height: bh,
+                },
+            ) => ay == by && ah == bh,
             _ => false,
         }
     }
