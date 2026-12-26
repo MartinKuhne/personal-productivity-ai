@@ -324,6 +324,17 @@ impl PartialEq for LayoutMessage {
     }
 }
 
+/// Payload for [`TreeMessage::SkillRunRequested`], boxed to keep `Message` compact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillRunRequest {
+    /// Path of the skill file to read.
+    pub skill: PathBuf,
+    /// Directory the skill runs against — set for folder skills.
+    pub target_dir: Option<PathBuf>,
+    /// File the skill runs against — set for note skills.
+    pub target_file: Option<PathBuf>,
+}
+
 /// File-tree panel channel.
 ///
 /// Deliberately thin: row selection and directory expansion are *user
@@ -387,16 +398,10 @@ pub enum TreeMessage {
     },
     /// A skill row was picked from a directory or file context menu
     /// (VFS-121 note skills, VFS-122 folder skills). The reducer reads
-    /// `skill` and publishes `RunSkillPrompt { content, target_dir,
-    /// target_file }`.
-    SkillRunRequested {
-        /// Path of the skill file to read.
-        skill: PathBuf,
-        /// Directory the skill runs against — set for folder skills.
-        target_dir: Option<PathBuf>,
-        /// File the skill runs against — set for note skills.
-        target_file: Option<PathBuf>,
-    },
+    /// `skill` and publishes `RunSkillPrompt`.
+    ///
+    /// Boxed to keep `Message` compact.
+    SkillRunRequested(Box<SkillRunRequest>),
     /// "Print…" on a file row (UI-014). There is **no** `UserCommand::Print`,
     /// so the reducer owns the whole job.
     ///

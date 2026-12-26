@@ -5,15 +5,13 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::channel::mpsc::unbounded;
 use iced::futures::StreamExt;
 use uuid::Uuid;
 
 use super::{
-    BackgroundReceiver, BusReceivers, InboundBusEvent, SharedReceiver, agent_stream,
-    background_stream, bus_event_to_message, close_request_to_message, config_stream, dir_stream,
-    escape_to_message, file_stream, keyboard_events, modifiers_to_message, resize_event_to_message,
-    subscription,
+    BusReceivers, InboundBusEvent, SharedReceiver, agent_stream, background_stream,
+    bus_event_to_message, close_request_to_message, config_stream, dir_stream, escape_to_message,
+    file_stream, keyboard_events, modifiers_to_message, resize_event_to_message, subscription,
 };
 use crate::agent::events::{
     AgentDebugEntry, AgentStatus, DebugEntryKind, DebugEntryRow, TokenUsageInfo, ToolSideEffect,
@@ -432,9 +430,22 @@ fn test_distinct_shared_receivers_have_distinct_identities() {
 
 #[test]
 fn test_background_receiver_clones_share_one_identity() {
-    let (_sender, receiver) = unbounded::<BackgroundEvent>();
-    let handle = BackgroundReceiver::from_futures(receiver);
+    let (_sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
+    let handle = SharedReceiver::new(receiver);
     assert_eq!(hash_of(&handle), hash_of(&handle.clone()));
+}
+
+#[test]
+fn test_distinct_background_receivers_have_distinct_identities() {
+    let (sender, rx_a) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
+    let rx_b = sender.subscribe();
+    let first = SharedReceiver::new(rx_a);
+    let second = SharedReceiver::new(rx_b);
+    assert_ne!(
+        hash_of(&first),
+        hash_of(&second),
+        "retiring BackgroundReceiver fixes the TypeId hash collision"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -520,10 +531,10 @@ async fn test_agent_stream_delivers_the_mapped_message() {
 
 #[tokio::test]
 async fn test_background_stream_delivers_the_mapped_message() {
-    let (sender, receiver) = unbounded::<BackgroundEvent>();
-    let handle = BackgroundReceiver::from_futures(receiver);
+    let (sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
+    let handle = SharedReceiver::new(receiver);
     sender
-        .unbounded_send(BackgroundEvent::Fs(FsEvent::Finished))
+        .send(BackgroundEvent::Fs(FsEvent::Finished))
         .expect("send");
 
     let message = background_stream(&handle)
@@ -538,8 +549,8 @@ async fn test_background_stream_delivers_the_mapped_message() {
 
 #[tokio::test]
 async fn test_background_stream_ends_when_the_sender_is_dropped() {
-    let (sender, receiver) = unbounded::<BackgroundEvent>();
-    let handle = BackgroundReceiver::from_futures(receiver);
+    let (sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
+    let handle = SharedReceiver::new(receiver);
     drop(sender);
 
     let mut stream = background_stream(&handle);
@@ -601,8 +612,8 @@ async fn test_file_stream_coalesces_events_queued_while_it_sleeps() {
 
 #[tokio::test]
 async fn test_background_stream_coalesces_a_queued_burst() {
-    let (sender, receiver) = unbounded::<BackgroundEvent>();
-    let handle = BackgroundReceiver::from_futures(receiver);
+    let (sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
+    let handle = SharedReceiver::new(receiver);
     let burst = vec![
         BackgroundEvent::Fs(FsEvent::DirParsed {
             path: PathBuf::from("dir"),
@@ -614,7 +625,7 @@ async fn test_background_stream_coalesces_a_queued_burst() {
         BackgroundEvent::Fs(FsEvent::Finished),
     ];
     for event in burst.clone() {
-        sender.unbounded_send(event).expect("send");
+        sender.send(event).expect("send");
     }
 
     let mut stream = background_stream(&handle);
@@ -641,7 +652,7 @@ async fn test_background_stream_coalesces_a_queued_burst() {
 
 #[test]
 fn test_subscription_builds_from_receivers() {
-    let (sender, receiver) = unbounded::<BackgroundEvent>();
+    let (sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
     drop(sender);
     let receivers = BusReceivers::new(
         &Bus::<ConfigArrived>::new(),
@@ -665,12 +676,12 @@ fn test_subscription_builds_from_receivers() {
     assert_send_static::<SharedReceiver<FileChanged>>();
     assert_send_static::<SharedReceiver<DirectoryChanged>>();
     assert_send_static::<SharedReceiver<AgentEvent>>();
-    assert_send_static::<BackgroundReceiver>();
+    assert_send_static::<SharedReceiver<BackgroundEvent>>();
 }
 
 #[test]
 fn test_bus_receivers_clone_keeps_every_identity_stable() {
-    let (sender, receiver) = unbounded::<BackgroundEvent>();
+    let (sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
     drop(sender);
     let receivers = BusReceivers::new(
         &Bus::<ConfigArrived>::new(),
@@ -842,10 +853,12 @@ fn test_escape_ignores_non_keyboard_events() {
     }
 }
 
-/// UI-022: a key event with Shift held reports `shift: true`.
+/// UI-022: `ModifiersChanged` with Shift held reports `shift: true`.
 #[test]
 fn test_modifier_mapper_reports_shift_held() {
-    let event = pressed(letter_a(), iced::keyboard::Modifiers::SHIFT);
+    let event = iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+        iced::keyboard::Modifiers::SHIFT,
+    ));
     assert_eq!(
         modifiers_to_message(
             event,
@@ -859,15 +872,16 @@ fn test_modifier_mapper_reports_shift_held() {
     );
 }
 
-/// UI-022: the same mapper on a key event without Shift reports `false`,
-/// which is what clears the tracked bit on release.
+/// UI-022: `ModifiersChanged` without Shift reports `false`, clearing the bit.
 #[test]
 fn test_modifier_mapper_reports_shift_not_held() {
-    let event = pressed(letter_a(), iced::keyboard::Modifiers::empty());
+    let event = iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+        iced::keyboard::Modifiers::empty(),
+    ));
     assert_eq!(
         modifiers_to_message(
             event,
-            iced::event::Status::Ignored,
+            iced::event::Status::Captured,
             iced::window::Id::unique()
         ),
         Some(Message::Overlay(OverlayMessage::ModifiersChanged {
@@ -877,36 +891,46 @@ fn test_modifier_mapper_reports_shift_not_held() {
     );
 }
 
-/// UI-022: releases are mapped too, and report the event's own bit rather
-/// than an edge — that is what makes the tracked value self-correcting
-/// after a missed release.
+/// UI-022: losing window focus resets Shift to `false` so releasing Shift
+/// outside the app cannot leave multi-select stuck on.
 #[test]
-fn test_modifier_mapper_tracks_releases_with_their_own_bit() {
+fn test_modifier_mapper_resets_shift_on_window_unfocused() {
     assert_eq!(
         modifiers_to_message(
-            released(letter_a(), iced::keyboard::Modifiers::SHIFT),
-            iced::event::Status::Captured,
-            iced::window::Id::unique(),
-        ),
-        Some(Message::Overlay(OverlayMessage::ModifiersChanged {
-            shift: true
-        })),
-        "a release still carrying SHIFT must report true"
-    );
-    assert_eq!(
-        modifiers_to_message(
-            released(escape(), iced::keyboard::Modifiers::empty()),
+            iced::Event::Window(iced::window::Event::Unfocused),
             iced::event::Status::Ignored,
             iced::window::Id::unique(),
         ),
         Some(Message::Overlay(OverlayMessage::ModifiersChanged {
             shift: false
         })),
-        "even an Escape release refreshes the tracked bit"
+        "Unfocused must reset tracked Shift state to false"
     );
 }
 
-/// UI-022: only keyboard events carry a modifier report.
+/// UI-022: ordinary `KeyPressed` / `KeyReleased` typing events must emit
+/// nothing — only `ModifiersChanged` and `Unfocused` drive the bit.
+#[test]
+fn test_modifier_mapper_ignores_key_press_and_release_events() {
+    for event in [
+        pressed(letter_a(), iced::keyboard::Modifiers::empty()),
+        pressed(letter_a(), iced::keyboard::Modifiers::SHIFT),
+        released(letter_a(), iced::keyboard::Modifiers::SHIFT),
+        released(escape(), iced::keyboard::Modifiers::empty()),
+    ] {
+        assert_eq!(
+            modifiers_to_message(
+                event.clone(),
+                iced::event::Status::Ignored,
+                iced::window::Id::unique(),
+            ),
+            None,
+            "typing event must not emit redundant modifier message: {event:?}"
+        );
+    }
+}
+
+/// UI-022: unrelated mouse and window events carry no modifier report.
 #[test]
 fn test_modifier_mapper_ignores_non_keyboard_events() {
     let events = [
@@ -921,7 +945,7 @@ fn test_modifier_mapper_ignores_non_keyboard_events() {
                 iced::window::Id::unique()
             ),
             None,
-            "a non-keyboard event carries no modifier report: {event:?}"
+            "an unrelated event carries no modifier report: {event:?}"
         );
     }
 }
@@ -934,7 +958,7 @@ fn test_keyboard_lane_builds_and_merges_into_the_main_subscription() {
     let lane = keyboard_events();
     drop(lane);
 
-    let (sender, receiver) = unbounded::<BackgroundEvent>();
+    let (sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
     drop(sender);
     let receivers = BusReceivers::new(
         &Bus::<ConfigArrived>::new(),
@@ -1350,6 +1374,76 @@ async fn test_agent_lane_reports_a_lag_with_its_own_source() {
     }
 }
 
+/// Regression: the background lane must surface `RecvError::Lagged(n)` as
+/// [`InboundMessage::EventsDropped`] and continue delivering subsequent
+/// events instead of terminating the stream.
+#[tokio::test]
+async fn test_background_lane_reports_a_lag_as_events_dropped() {
+    let (handle, tx) = lagged_receiver(vec![
+        BackgroundEvent::Fs(FsEvent::DirParsed {
+            path: PathBuf::from("a"),
+        }),
+        BackgroundEvent::Fs(FsEvent::DirParsed {
+            path: PathBuf::from("b"),
+        }),
+        BackgroundEvent::Fs(FsEvent::Finished),
+    ]);
+
+    let mut stream = background_stream(&handle);
+    let message = stream
+        .next()
+        .await
+        .expect("a dropped-event report must reach the UI");
+    match message {
+        Message::Inbound(InboundMessage::EventsDropped { source, count }) => {
+            assert_eq!(
+                source,
+                BusSource::Background,
+                "the background lane must name itself"
+            );
+            assert!(count >= 1, "the report must carry a non-zero count");
+        }
+        other => panic!("expected Inbound(EventsDropped), got {other:?}"),
+    }
+
+    let surviving = stream
+        .next()
+        .await
+        .expect("a lag is not a disconnect: the background lane must keep running");
+    assert!(
+        matches!(
+            surviving,
+            Message::Inbound(InboundMessage::Background(_))
+                | Message::Inbound(InboundMessage::BackgroundBatch(_))
+        ),
+        "expected surviving background event(s), got {surviving:?}"
+    );
+
+    let sentinel = PathBuf::from("after-lag.md");
+    tx.send(BackgroundEvent::Fs(FsEvent::FileParsed {
+        path: sentinel.clone(),
+        tags: vec![],
+    }))
+    .expect("post-lag send");
+
+    let next = stream
+        .next()
+        .await
+        .expect("post-lag events must keep arriving");
+    match next {
+        Message::Inbound(InboundMessage::Background(event)) => {
+            assert!(
+                matches!(
+                    &*event,
+                    BackgroundEvent::Fs(FsEvent::FileParsed { path, .. }) if path == &sentinel
+                ),
+                "expected sentinel event, got {event:?}"
+            );
+        }
+        other => panic!("expected post-lag Background event, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Closed channels — every lane must terminate instead of spinning
 // ---------------------------------------------------------------------------
@@ -1398,13 +1492,13 @@ async fn test_agent_lane_ends_when_the_bus_is_closed() {
 /// disconnected error rather than the empty one.
 #[tokio::test]
 async fn test_background_stream_drains_a_queued_burst_before_a_closed_channel() {
-    let (sender, receiver) = unbounded::<BackgroundEvent>();
-    let handle = BackgroundReceiver::from_futures(receiver);
+    let (sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
+    let handle = SharedReceiver::new(receiver);
     sender
-        .unbounded_send(BackgroundEvent::Fs(FsEvent::Finished))
+        .send(BackgroundEvent::Fs(FsEvent::Finished))
         .expect("send");
     sender
-        .unbounded_send(BackgroundEvent::Fs(FsEvent::FinishedWithoutWatcher))
+        .send(BackgroundEvent::Fs(FsEvent::FinishedWithoutWatcher))
         .expect("send");
     drop(sender);
 
@@ -1463,7 +1557,7 @@ async fn test_shared_receiver_lock_reads_the_shared_channel() {
 /// lanes.
 #[test]
 fn test_menu_keyboard_lane_merges_into_the_app_subscription() {
-    let (sender, receiver) = unbounded::<BackgroundEvent>();
+    let (sender, receiver) = tokio::sync::broadcast::channel::<BackgroundEvent>(8);
     drop(sender);
     let receivers = BusReceivers::new(
         &Bus::<ConfigArrived>::new(),

@@ -566,10 +566,12 @@ pub fn index_of_selected<'list, T: PartialEq>(
 pub fn start_message(view_model: &BatchDialogViewModel) -> Option<Message> {
     let config = view_model.build_batch_config()?;
     let prompt_text = view_model.selected_prompt()?.content.clone();
-    Some(Message::Command(UserCommand::StartBatch {
-        config,
-        prompt_text,
-    }))
+    Some(Message::Command(UserCommand::StartBatch(Box::new(
+        crate::bus::events::user_command::StartBatchCommand {
+            config,
+            prompt_text,
+        },
+    ))))
 }
 
 /// The Cancel button, the Close button and the scrim/Escape dismiss all

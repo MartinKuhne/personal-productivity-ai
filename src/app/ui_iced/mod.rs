@@ -180,6 +180,7 @@ pub mod table_width;
 #[cfg(test)]
 pub mod test_helpers;
 pub mod theme;
+pub mod timer;
 #[cfg(test)]
 pub mod token_guard_tests;
 pub mod token_lint_gate;

@@ -39,10 +39,8 @@
 //! Note that iced's default executor for this build is
 //! `futures::executor::ThreadPool` (`iced_futures-0.14.0/src/backend/native/thread_pool.rs:4`),
 //! **not** tokio — iced's `tokio` feature is off. The `tokio::sync::*`
-//! primitives used here (broadcast, mutex, unbounded mpsc) are
-//! reactor-free and poll correctly on any executor, but `tokio::task::*`
-//! would panic, so the `std::sync::mpsc` background channel is bridged by a
-//! dedicated forwarding thread rather than `spawn_blocking`.
+//! primitives used here (broadcast, mutex) are reactor-free and poll
+//! correctly on any executor; `tokio::task::*` is not used.
 //!
 //! # Event → `Message` mapping
 //!
@@ -56,11 +54,11 @@
 //! | `Bus<DirectoryChanged>` | `[DirectoryChanged] { path, kind }` | `Message::Inbound(InboundMessage::DirectoryChanged(event))` |
 //! | `Bus<AgentEvent>` | all 11 `AgentEvent` variants | `Message::Inbound(InboundMessage::Agent(Arc<AgentEvent>))` |
 //! | `Bus<AgentEvent>` | coalesced burst | `Message::Inbound(InboundMessage::AgentBatch(Vec<Arc<AgentEvent>>))` |
-//! | `std::sync::mpsc<BackgroundEvent>` | `Fs(..)` / `Process(..)` / `McpAuth(..)` | `Message::Inbound(InboundMessage::Background(Arc<BackgroundEvent>))` |
+//! | `broadcast::Receiver<BackgroundEvent>` | `Fs(..)` / `Process(..)` / `McpAuth(..)` / `LlmAuth(..)` | `Message::Inbound(InboundMessage::Background(Arc<BackgroundEvent>))` |
 //! | any bus, on `Lagged(n)` | dropped-event report | `Message::Inbound(InboundMessage::EventsDropped { source, count })` |
 //! | winit window events | `CloseRequested(id)` / `Resized(id, size)` | `Message::Window(WindowMessage::CloseRequested(id))` / `Message::Window(WindowMessage::Resized { id, size })` — the `close_requests()` / `resize_events()` lanes; with `exit_on_close_request: false` the close lane is the only path to the save-and-close reduction |
 //! | runtime keyboard events | `KeyPressed { Escape }` | `Message::Overlay(OverlayMessage::EscapePressed)` — the `escape_to_message` lane; accepted under **both** `Status::Ignored` and `Status::Captured` so `Esc` still dismisses a modal while a `text_editor` holds focus (UI-056) |
-//! | runtime keyboard events | `KeyPressed` / `KeyReleased` `modifiers.shift()` | `Message::Overlay(OverlayMessage::ModifiersChanged { shift })` — the `modifiers_to_message` lane, the UI-022 multi-select input |
+//! | runtime keyboard/window events | `ModifiersChanged(modifiers)` / `window::Event::Unfocused` | `Message::Overlay(OverlayMessage::ModifiersChanged { shift })` — the `modifiers_to_message` lane, the UI-022 multi-select input |
 //!
 //! The keyboard lane is the one part of this bridge that reads the iced
 //! **event stream** rather than a producer channel; see the
@@ -246,44 +244,6 @@ impl<T: Clone + Send + 'static> Hash for SharedReceiver<T> {
     }
 }
 
-/// Handle to the futures-compatible background-event channel.
-///
-/// Background workers send via `tokio::sync::broadcast::Sender` (never blocks).
-/// A dedicated tokio bridge task forwards events to a `futures::channel::mpsc` channel.
-/// The subscription polls the `UnboundedReceiver` on the iced executor (futures executor).
-/// Uses `Arc<FuturesMutex<...>>` so that clones share the same receiver.
-pub struct BackgroundReceiver {
-    inner: Arc<FuturesMutex<UnboundedReceiver<BackgroundEvent>>>,
-}
-
-impl BackgroundReceiver {
-    /// Wraps a futures-compatible receiver.
-    pub fn from_futures(receiver: UnboundedReceiver<BackgroundEvent>) -> Self {
-        Self {
-            inner: Arc::new(FuturesMutex::new(receiver)),
-        }
-    }
-}
-
-/// We need Clone for Subscription::run_with - clones share the same receiver.
-impl Clone for BackgroundReceiver {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
-/// Address-based identity for [`BackgroundReceiver`] — see
-/// [`SharedReceiver`]'s `Hash` docs for the same reasoning.
-impl Hash for BackgroundReceiver {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        // Hash based on the receiver's internal state
-        // Since we can't get a stable pointer, use TypeId
-        std::any::TypeId::of::<BackgroundEvent>().hash(state);
-    }
-}
-
 /// Handle to the futures-compatible interactive question-request channel.
 ///
 /// Uses `Arc<FuturesMutex<...>>` and hashes by `Arc::as_ptr` so clones share
@@ -331,8 +291,8 @@ pub struct BusReceivers {
     pub dir: SharedReceiver<DirectoryChanged>,
     /// `Bus<AgentEvent>` — the agent's streaming turn events.
     pub agent: SharedReceiver<AgentEvent>,
-    /// The `futures::channel::mpsc<BackgroundEvent>` channel.
-    pub background: BackgroundReceiver,
+    /// The broadcast receiver for typed background events.
+    pub background: SharedReceiver<BackgroundEvent>,
     /// Optional `futures::channel::mpsc<PendingQuestions>` channel.
     pub questions: Option<QuestionReceiver>,
 }
@@ -344,14 +304,14 @@ impl BusReceivers {
         file_bus: &Bus<FileChanged>,
         dir_bus: &Bus<DirectoryChanged>,
         agent_bus: &Bus<AgentEvent>,
-        background_rx: UnboundedReceiver<BackgroundEvent>,
+        background_rx: broadcast::Receiver<BackgroundEvent>,
     ) -> Self {
         Self {
             config: SharedReceiver::from_bus(config_bus),
             file: SharedReceiver::from_bus(file_bus),
             dir: SharedReceiver::from_bus(dir_bus),
             agent: SharedReceiver::from_bus(agent_bus),
-            background: BackgroundReceiver::from_futures(background_rx),
+            background: SharedReceiver::new(background_rx),
             questions: None,
         }
     }
@@ -616,26 +576,18 @@ fn escape_to_message(
 /// fixed `Message` and cannot carry the modifier state
 /// (`iced_widget-0.14.2/src/mouse_area.rs:68-71`), and
 /// `mouse::Event::ButtonPressed` carries none
-/// (`iced_core-0.14.0/src/mouse/event.rs:26`). The only place the Shift
-/// bit is observable is the keyboard event's own `modifiers` field
-/// (`iced_core-0.14.0/src/keyboard/event.rs:12-53`), so it is mirrored
+/// (`iced_core-0.14.0/src/mouse/event.rs:26`). The tracked bit is mirrored
 /// onto [`OverlayState::modifiers`](crate::ui_iced::app::OverlayState::modifiers)
-/// here.
+/// from [`iced::keyboard::Event::ModifiersChanged`], avoiding redundant
+/// messages on ordinary `KeyPressed`/`KeyReleased` typing events.
 ///
-/// **Both** `KeyPressed` and `KeyReleased` are mapped, and both report the
-/// event's *current* Shift bit rather than an edge. That makes the tracked
-/// value self-correcting: a missed release (focus stolen mid-press) is
-/// repaired by the next key event instead of leaving the tree stuck in
-/// multi-select.
-///
-/// **Ordering note (why this is correct for a Shift+click):** the Shift
-/// keydown is delivered and reduced before the row-click message produced by
-/// the subsequent mouse press, so `overlay.modifiers` already reads
-/// `SHIFT` by the time `ViewModels::from_app` projects it into
-/// `LeftPanelViewModel::multi_select`.
+/// [`iced::window::Event::Unfocused`] resets `shift` to `false` so releasing
+/// Shift while the window does not have focus cannot leave the tree stuck in
+/// multi-select mode.
 ///
 /// The status and window id are irrelevant to the modifier state — a key
-/// the widgets captured still changed the keyboard — so both are ignored.
+/// change observed by widgets still changed the keyboard — so both are
+/// ignored.
 ///
 /// [RUST-020]: pure.
 #[must_use]
@@ -645,10 +597,10 @@ fn modifiers_to_message(
     _window: iced::window::Id,
 ) -> Option<Message> {
     let shift = match event {
-        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { modifiers, .. })
-        | iced::Event::Keyboard(iced::keyboard::Event::KeyReleased { modifiers, .. }) => {
+        iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
             modifiers.shift()
         }
+        iced::Event::Window(iced::window::Event::Unfocused) => false,
         _ => return None,
     };
     Some(Message::Overlay(OverlayMessage::ModifiersChanged { shift }))
@@ -856,46 +808,34 @@ where
     .boxed()
 }
 
+/// Pure batch → message mapping for the background lane, fed to
+/// [`coalesced_bus_lane`]: a one-element batch rides the plain
+/// [`InboundMessage::Background`] arm so the common case keeps its shape.
+#[must_use]
+fn map_background_batch(mut batch: Vec<BackgroundEvent>) -> Message {
+    let event = if batch.len() == 1 {
+        InboundBusEvent::Background(batch.remove(0))
+    } else {
+        InboundBusEvent::BackgroundBatch(batch)
+    };
+    bus_event_to_message(event).expect("background mapping is total")
+}
+
 /// The `BackgroundEvent` lane (indexer / watcher progress, worker logs,
-/// file-load results, MCP OAuth completions).
+/// file-load results, MCP/LLM OAuth completions).
 ///
-/// Like the file lane, every event already queued when the stream wakes is
-/// coalesced into one [`InboundMessage::BackgroundBatch`] so indexer
-/// progress storms cost one reduction instead of one per event.
+/// Shares [`coalesced_bus_lane`] with the other broadcast buses so queued
+/// bursts coalesce into one [`InboundMessage::BackgroundBatch`] and
+/// `RecvError::Lagged(n)` surfaces as [`InboundMessage::EventsDropped`]
+/// without terminating the lane ([FMD-072]).
 fn background_stream(
-    handle: &BackgroundReceiver,
+    handle: &SharedReceiver<BackgroundEvent>,
 ) -> iced::futures::stream::BoxStream<'static, Message> {
-    let inner = Arc::clone(&handle.inner);
-    iced::futures::stream::unfold(inner, |inner| async move {
-        // next() returns Option; on channel closed (None), return None to end stream
-        let first = {
-            let mut receiver = inner.lock().await;
-            match receiver.next().await {
-                Some(event) => event,
-                None => return None, // Channel closed, end the stream
-            }
-        };
-        let mut batch = vec![first];
-        {
-            let mut receiver = inner.lock().await;
-            // Try to drain additional events that are already queued
-            loop {
-                match receiver.try_recv() {
-                    Ok(extra) => batch.push(extra),
-                    Err(e) if e.is_empty() => break,
-                    Err(_) => break, // Disconnected or other error
-                }
-            }
-        }
-        let event = if batch.len() == 1 {
-            InboundBusEvent::Background(batch.remove(0))
-        } else {
-            InboundBusEvent::BackgroundBatch(batch)
-        };
-        Some((bus_event_to_message(event), inner))
-    })
-    .filter_map(iced::futures::future::ready)
-    .boxed()
+    coalesced_bus_lane(
+        Arc::clone(&handle.inner),
+        BusSource::Background,
+        map_background_batch,
+    )
 }
 
 /// The interactive `ask_questions` request lane.

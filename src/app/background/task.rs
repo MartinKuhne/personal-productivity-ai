@@ -16,12 +16,14 @@ use crate::bus::events::typed::{BackgroundEvent, BackgroundEventSender};
 use crate::bus::router::BusRouter;
 use crate::config::AppConfig;
 use crate::workspace::watcher::FileWatcher;
-use futures::channel::mpsc::UnboundedReceiver;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
+
+/// Broadcast channel capacity for typed background events (matches `bus::core::BUS_CAPACITY`).
+const BACKGROUND_EVENT_CAPACITY: usize = 8192;
 
 const TAG_FLUSH_FAILURE_MESSAGE: &str =
     "Tag extraction did not complete before indexing finished; some tags may be missing.";
@@ -30,9 +32,12 @@ const TAG_FLUSH_FAILURE_MESSAGE: &str =
 pub struct Task {
     /// Broadcast sender handed to every background worker.
     pub tx: BackgroundEventSender,
-    /// Futures-compatible receiver for the iced subscription bridge.
-    /// This is fed by a tokio bridge task that forwards from the broadcast channel.
-    pub rx_futures: UnboundedReceiver<BackgroundEvent>,
+    /// Broadcast receiver handed directly to the iced subscription bridge.
+    ///
+    /// Reading this directly through [`crate::ui_iced::subscription::SharedReceiver`]
+    /// surfaces `RecvError::Lagged(n)` instead of stopping on lag, and avoids
+    /// spawning an extra forwarding OS thread and Tokio runtime.
+    pub rx_background: broadcast::Receiver<BackgroundEvent>,
     /// File-event bus — payload `[FileChanged]`, shared by background workers
     /// and the UI ([REQ-330..334]).
     pub file_event_bus: Bus<FileChanged>,
@@ -50,8 +55,8 @@ pub struct Task {
 impl Task {
     /// Wait for configuration, then spawn the background workers.
     pub fn new(config_bus: Bus<ConfigArrived>) -> Self {
-        // Use broadcast channel like other buses (ConfigArrived, FileChanged, DirectoryChanged, AgentEvent)
-        let (tx_broadcast, rx_broadcast) = broadcast::channel(1024);
+        // Use the same broadcast capacity as the other application buses.
+        let (tx_broadcast, rx_broadcast) = broadcast::channel(BACKGROUND_EVENT_CAPACITY);
         let tx = BackgroundEventSender::new(tx_broadcast);
         let tx_clone = tx.clone();
         let file_event_bus: Bus<FileChanged> = Bus::new();
@@ -68,28 +73,6 @@ impl Task {
         let finished_watcher_for_worker = finished_watcher.clone();
         #[cfg(feature = "vector-search")]
         let vector_search_service_for_thread = vector_search_service.clone();
-
-        // Create a futures-compatible channel for the iced subscription bridge.
-        // A tokio bridge task will forward events from the broadcast channel to this sender.
-        let (futures_tx, futures_rx) = futures::channel::mpsc::unbounded::<BackgroundEvent>();
-        let futures_tx_for_bridge = futures_tx.clone();
-
-        // Spawn the tokio bridge task that forwards from broadcast to futures channel.
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime for broadcast->futures bridge");
-            rt.block_on(async move {
-                let mut rx = rx_broadcast;
-                while let Ok(event) = rx.recv().await {
-                    if futures_tx_for_bridge.unbounded_send(event).is_err() {
-                        // Receiver dropped, bridge can stop
-                        break;
-                    }
-                }
-            });
-        });
 
         std::thread::spawn(move || {
             #[cfg(feature = "vector-search")]
@@ -125,7 +108,7 @@ impl Task {
 
         Self {
             tx,
-            rx_futures: futures_rx,
+            rx_background: rx_broadcast,
             file_event_bus,
             dir_event_bus,
             finished_watcher,

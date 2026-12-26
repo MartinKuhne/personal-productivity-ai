@@ -49,6 +49,70 @@ fn test_background_task_new_no_libraries() {
 }
 
 #[test]
+fn test_background_task_lag_does_not_drop_channel() {
+    let config = AppConfig::default();
+    let mut task = Task::new_for_test(config);
+    // Wait for initialization so worker events do not race our burst.
+    let _ = wait_for_finished(&task, 5);
+
+    // Flood past the 8192-event capacity without draining to force RecvError::Lagged.
+    for _ in 0..(BACKGROUND_EVENT_CAPACITY + 50) {
+        let _ = task.tx.send(FsEvent::FinishedWithoutWatcher.into());
+    }
+
+    // Send a sentinel event after the lag burst.
+    let sentinel_path = PathBuf::from("after-lag.md");
+    let _ = task.tx.send(
+        FsEvent::FileParsed {
+            path: sentinel_path.clone(),
+            tags: vec![],
+        }
+        .into(),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (saw_lag, saw_sentinel) = rt.block_on(async move {
+        let mut saw_lag = false;
+        let mut saw_sentinel = false;
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(
+                tokio::time::Duration::from_millis(200),
+                task.rx_background.recv(),
+            )
+            .await
+            {
+                Ok(Err(broadcast::error::RecvError::Lagged(count))) => {
+                    assert!(count >= 1);
+                    saw_lag = true;
+                }
+                Ok(Ok(BackgroundEvent::Fs(FsEvent::FileParsed { path, .. })))
+                    if path == sentinel_path =>
+                {
+                    saw_sentinel = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+        (saw_lag, saw_sentinel)
+    });
+    assert!(
+        saw_lag,
+        "overflowing the broadcast channel must surface RecvError::Lagged"
+    );
+    assert!(
+        saw_sentinel,
+        "BackgroundEvent delivery must continue after lag"
+    );
+}
+
+#[test]
 fn indexing_completion_continues_when_the_initial_tag_flush_fails() {
     let (event_tx, _) = broadcast::channel(8);
     let tx = BackgroundEventSender::new(event_tx);

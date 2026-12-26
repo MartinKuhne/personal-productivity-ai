@@ -2250,7 +2250,7 @@ pub fn build_state(
         &event_bus,
         &dir_event_bus,
         &agent_event_bus,
-        background_task.rx_futures,
+        background_task.rx_background,
     )
     .with_questions(questions_rx);
 

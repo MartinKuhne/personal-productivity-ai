@@ -471,16 +471,20 @@ fn test_tree_deferred_intent_variants_are_all_distinct() {
         Message::Tree(TreeMessage::DeleteSelectedRequested {
             paths: vec![sample_path()],
         }),
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: PathBuf::from("fixture-workspace/Skills/Note/summarize.md"),
-            target_dir: None,
-            target_file: Some(sample_path()),
-        }),
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: PathBuf::from("fixture-workspace/Skills/Folder/tidy.md"),
-            target_dir: Some(sample_path()),
-            target_file: Some(sample_path()),
-        }),
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            super::SkillRunRequest {
+                skill: PathBuf::from("fixture-workspace/Skills/Note/summarize.md"),
+                target_dir: None,
+                target_file: Some(sample_path()),
+            },
+        ))),
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            super::SkillRunRequest {
+                skill: PathBuf::from("fixture-workspace/Skills/Folder/tidy.md"),
+                target_dir: Some(sample_path()),
+                target_file: Some(sample_path()),
+            },
+        ))),
     ];
 
     for (i, a) in deferred.iter().enumerate() {
@@ -1677,4 +1681,13 @@ fn test_options_dialog_message_clone_equality_and_secret_redaction() {
     ));
     assert_eq!(m1.clone(), m1);
     assert_ne!(m1, m2);
+}
+
+#[test]
+fn test_message_size_is_compact() {
+    let size = std::mem::size_of::<Message>();
+    assert!(
+        size <= 96,
+        "Message enum size {size} bytes exceeds 96-byte budget (reduced from 120 bytes)"
+    );
 }

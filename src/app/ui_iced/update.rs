@@ -318,7 +318,7 @@ fn dismisses_context_menu(message: &Message) -> bool {
         Message::Tree(message) => matches!(
             message,
             TreeMessage::RunAsPromptRequested { .. }
-                | TreeMessage::SkillRunRequested { .. }
+                | TreeMessage::SkillRunRequested(_)
                 | TreeMessage::PrintRequested { .. }
                 | TreeMessage::DeleteSelectedRequested { .. }
         ),
@@ -1333,11 +1333,12 @@ fn reduce_tree(state: &mut AppState, message: TreeMessage) -> Vec<Task<Message>>
             );
             Vec::new()
         }
-        TreeMessage::SkillRunRequested {
-            skill,
-            target_dir,
-            target_file,
-        } => {
+        TreeMessage::SkillRunRequested(req) => {
+            let crate::ui_iced::message::SkillRunRequest {
+                skill,
+                target_dir,
+                target_file,
+            } = *req;
             let _queued = state.app.orchestrator.queue_user_file_operation(
                 crate::background::UserFileOperation::LoadPrompt {
                     path: skill,
@@ -2818,11 +2819,13 @@ fn apply_background_event(state: &mut AppState, event: &BackgroundEvent) {
         )) => {
             publish_and_drain(
                 state,
-                UserCommand::RunSkillPrompt {
-                    content: content.clone(),
-                    target_dir: target_dir.clone(),
-                    target_file: target_file.clone(),
-                },
+                UserCommand::RunSkillPrompt(Box::new(
+                    crate::bus::events::user_command::RunSkillPromptCommand {
+                        content: content.clone(),
+                        target_dir: target_dir.clone(),
+                        target_file: target_file.clone(),
+                    },
+                )),
             );
         }
         BackgroundEvent::Process(process_event @ ProcessEvent::UserFileOperationCompleted(_)) => {

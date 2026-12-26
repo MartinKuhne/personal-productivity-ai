@@ -603,7 +603,12 @@ pub fn middle_band<'a, Message: 'a>(
 ) -> iced::Element<'a, Message> {
     let grid: iced::Element<'a, Message> =
         pane_grid::PaneGrid::new(panes, move |_pane, kind, _is_maximized| {
-            pane_grid::Content::new(pane_body(kind, left(), center(), right()))
+            let body = match kind {
+                PaneKind::Left => left(),
+                PaneKind::Center => center(),
+                PaneKind::Right => right(),
+            };
+            pane_grid::Content::new(fill_pane(body))
         })
         .spacing(PANE_SPACING_PIXELS)
         .on_resize(RESIZE_LEEWAY_PIXELS, on_resize)
@@ -647,20 +652,6 @@ pub fn pane_canvas_style(_theme: &iced::Theme) -> ContainerStyle {
     ContainerStyle {
         background: Some(Background::Color(pane_canvas_fill())),
         ..ContainerStyle::default()
-    }
-}
-
-/// Renders the body of one middle-band pane.
-fn pane_body<'a, Message: 'a>(
-    kind: &PaneKind,
-    left: iced::Element<'a, Message>,
-    center: iced::Element<'a, Message>,
-    right: iced::Element<'a, Message>,
-) -> iced::Element<'a, Message> {
-    match kind {
-        PaneKind::Left => fill_pane(left),
-        PaneKind::Center => fill_pane(center),
-        PaneKind::Right => fill_pane(right),
     }
 }
 

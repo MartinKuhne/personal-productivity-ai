@@ -537,10 +537,12 @@ fn start_message_carries_the_selected_prompt_body_and_config_on_the_command_chan
     let expected_config = model.build_batch_config().expect("valid");
     assert_eq!(
         start_message(&model),
-        Some(Message::Command(UserCommand::StartBatch {
-            config: expected_config,
-            prompt_text: "selected Beta prompt body".to_string(),
-        }))
+        Some(Message::Command(UserCommand::StartBatch(Box::new(
+            crate::bus::events::user_command::StartBatchCommand {
+                config: expected_config,
+                prompt_text: "selected Beta prompt body".to_string(),
+            },
+        ))))
     );
 }
 

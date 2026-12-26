@@ -181,11 +181,13 @@ impl ContextRow {
             key: format!("{SKILL_KEY_PREFIX}{}", skill.path.display()),
             label: skill.name.clone(),
             group: ContextGroup::Automation,
-            message: Message::Tree(TreeMessage::SkillRunRequested {
-                skill: skill.path.clone(),
-                target_dir,
-                target_file: Some(target_file.to_path_buf()),
-            }),
+            message: Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+                crate::ui_iced::message::SkillRunRequest {
+                    skill: skill.path.clone(),
+                    target_dir,
+                    target_file: Some(target_file.to_path_buf()),
+                },
+            ))),
         }
     }
 

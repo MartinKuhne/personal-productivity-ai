@@ -336,19 +336,23 @@ fn tab_context_menu_note_skill_rows_map_to_deferred_skill_runs() {
     assert_eq!(items.len(), 9, "seven fixed rows plus one per skill");
     assert_eq!(
         message_for(&items, "FormatMarkdown"),
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: PathBuf::from("C:\\sys\\Skills\\Note\\FormatMarkdown.md"),
-            target_dir: None,
-            target_file: Some(PathBuf::from("lib/note.md")),
-        })
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: PathBuf::from("C:\\sys\\Skills\\Note\\FormatMarkdown.md"),
+                target_dir: None,
+                target_file: Some(PathBuf::from("lib/note.md")),
+            },
+        )))
     );
     assert_eq!(
         message_for(&items, "summarize"),
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: PathBuf::from("C:\\sys\\Skills\\Note\\summarize.md"),
-            target_dir: None,
-            target_file: Some(PathBuf::from("lib/note.md")),
-        })
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: PathBuf::from("C:\\sys\\Skills\\Note\\summarize.md"),
+                target_dir: None,
+                target_file: Some(PathBuf::from("lib/note.md")),
+            },
+        )))
     );
 }
 
@@ -524,11 +528,13 @@ fn from_app_reads_note_skills_from_the_system_library_read_only() {
         .expect("FormatMarkdown row (UI-033)");
     assert_eq!(
         format_row.message,
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: note_dir.join("FormatMarkdown.md"),
-            target_dir: None,
-            target_file: Some(PathBuf::from("docs/note.md")),
-        })
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: note_dir.join("FormatMarkdown.md"),
+                target_dir: None,
+                target_file: Some(PathBuf::from("docs/note.md")),
+            },
+        )))
     );
 }
 

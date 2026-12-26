@@ -1239,11 +1239,11 @@ fn dismisses_context_menu_covers_the_row_message_vocabulary() {
         }
     )));
     assert!(dismisses_context_menu(&Message::Tree(
-        TreeMessage::SkillRunRequested {
+        TreeMessage::SkillRunRequested(Box::new(crate::ui_iced::message::SkillRunRequest {
             skill: PathBuf::from("/skills/s.md"),
             target_dir: None,
             target_file: None,
-        }
+        }))
     )));
     assert!(dismisses_context_menu(&Message::Tree(
         TreeMessage::PrintRequested {
@@ -1292,14 +1292,16 @@ fn test_run_as_prompt_reads_the_body_and_runs_it_against_the_file() {
 
     assert_eq!(
         drained(&spy),
-        vec![UserCommand::RunSkillPrompt {
-            // the reducer publishes `DocumentContent::parse(&raw).body` verbatim
-            // (`ui/tree/render.rs:145`), and that body keeps the newline the
-            // parser leaves after the closing `---`.
-            content: "\nSummarise this\n".to_string(),
-            target_dir: None,
-            target_file: Some(path),
-        }],
+        vec![UserCommand::RunSkillPrompt(Box::new(
+            crate::bus::events::user_command::RunSkillPromptCommand {
+                // the reducer publishes `DocumentContent::parse(&raw).body` verbatim
+                // (`ui/tree/render.rs:145`), and that body keeps the newline the
+                // parser leaves after the closing `---`.
+                content: "\nSummarise this\n".to_string(),
+                target_dir: None,
+                target_file: Some(path),
+            },
+        ))],
         "front matter is stripped and the body becomes the prompt"
     );
 }
@@ -1363,22 +1365,26 @@ fn test_skill_run_carries_its_target_through_to_the_command() {
 
     let _ = update(
         &mut state,
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: skill.clone(),
-            target_dir: Some(target.clone()),
-            target_file: None,
-        }),
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: skill.clone(),
+                target_dir: Some(target.clone()),
+                target_file: None,
+            },
+        ))),
     );
     let event = receive_user_file_operation(&mut events);
     apply_user_file_operation(&mut state, event);
 
     assert_eq!(
         drained(&spy),
-        vec![UserCommand::RunSkillPrompt {
-            content: "Do the thing".to_string(),
-            target_dir: Some(target),
-            target_file: None,
-        }]
+        vec![UserCommand::RunSkillPrompt(Box::new(
+            crate::bus::events::user_command::RunSkillPromptCommand {
+                content: "Do the thing".to_string(),
+                target_dir: Some(target),
+                target_file: None,
+            },
+        ))]
     );
 }
 

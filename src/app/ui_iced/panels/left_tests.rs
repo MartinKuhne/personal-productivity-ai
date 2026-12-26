@@ -417,11 +417,13 @@ fn folder_skills_run_against_the_directory_they_were_opened_on() {
     assert_eq!(items[2].label, "tidy");
     assert_eq!(
         items[2].message,
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: PathBuf::from("/sys/Skills/Folder/tidy.md"),
-            target_dir: Some(PathBuf::from("/lib/Work")),
-            target_file: Some(PathBuf::from("/lib/Work")),
-        })
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: PathBuf::from("/sys/Skills/Folder/tidy.md"),
+                target_dir: Some(PathBuf::from("/lib/Work")),
+                target_file: Some(PathBuf::from("/lib/Work")),
+            },
+        )))
     );
     assert_eq!(
         items[2].group,
@@ -487,11 +489,13 @@ fn note_skills_run_against_the_file_only() {
     assert_eq!(items[3].label, "summarize");
     assert_eq!(
         items[3].message,
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: PathBuf::from("/sys/Skills/Note/summarize.md"),
-            target_dir: None,
-            target_file: Some(PathBuf::from("/lib/note.md")),
-        })
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: PathBuf::from("/sys/Skills/Note/summarize.md"),
+                target_dir: None,
+                target_file: Some(PathBuf::from("/lib/note.md")),
+            },
+        )))
     );
     assert_eq!(items[3].group, ContextGroup::Automation);
 }

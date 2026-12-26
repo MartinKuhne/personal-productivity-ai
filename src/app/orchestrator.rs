@@ -734,11 +734,13 @@ impl AppOrchestrator {
                 target_dir,
                 target_file,
             } => {
-                self.apply_user_command(UserCommand::RunSkillPrompt {
-                    content,
-                    target_dir,
-                    target_file,
-                });
+                self.apply_user_command(UserCommand::RunSkillPrompt(Box::new(
+                    crate::bus::events::user_command::RunSkillPromptCommand {
+                        content,
+                        target_dir,
+                        target_file,
+                    },
+                )));
             }
             UserFileOperationResult::PromptLoaded {
                 content: Err(error),

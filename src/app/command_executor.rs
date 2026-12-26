@@ -316,11 +316,12 @@ impl AppOrchestrator {
                 self.dialogs.create_document_parent = Some(parent);
                 self.dialogs.create_document_dialog_open = true;
             }
-            UserCommand::RunSkillPrompt {
-                content,
-                target_dir,
-                target_file,
-            } => {
+            UserCommand::RunSkillPrompt(cmd) => {
+                let crate::bus::events::user_command::RunSkillPromptCommand {
+                    content,
+                    target_dir,
+                    target_file,
+                } = *cmd;
                 if let Some(f) = target_file {
                     self.selection.selected_files.clear();
                     self.selection.selected_files.insert(f.clone());
@@ -655,10 +656,11 @@ impl AppOrchestrator {
                     self.record_llm_auth_log(crate::ui::strings::LLM_OAUTH_SIGNED_OUT.to_string());
                 }
             }
-            UserCommand::StartBatch {
-                config,
-                prompt_text,
-            } => {
+            UserCommand::StartBatch(cmd) => {
+                let crate::bus::events::user_command::StartBatchCommand {
+                    config,
+                    prompt_text,
+                } = *cmd;
                 if self.dialogs.batch_handle.is_none() {
                     let (coordinator, cancel_flag) = crate::agent::batch::BatchCoordinator::new(
                         config,
