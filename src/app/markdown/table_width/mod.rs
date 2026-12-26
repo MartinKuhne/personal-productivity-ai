@@ -732,98 +732,284 @@ pub struct CellTokens {
 ///
 /// Each cell's breakpoints represent its wrap-cost curve. The column's
 /// breakpoints are the sum of extra_lines across all cells at each width
-/// (Decision 1: Σ across all cells). The result is sorted by width ascending.
+/// (Decision 1: Σ across all cells). Uses an O(W log W) sweep-line merge over
+/// per-cell transition deltas (where W is the total number of cell
+/// breakpoints). The result is sorted by width ascending.
 pub fn compute_column_breakpoints(cell_tokens: &[CellTokens], space_width: f32) -> Vec<Breakpoint> {
     if cell_tokens.is_empty() {
         return Vec::new();
     }
 
-    // Compute breakpoints for each cell.
-    let mut all_cell_bps: Vec<Vec<Breakpoint>> = Vec::with_capacity(cell_tokens.len());
+    // Collect step-function deltas while sweeping width from high to low:
+    // each cell jumps from 0 -> bps[last].extra_lines at bps[last].width, and
+    // from bps[i + 1].extra_lines -> bps[i].extra_lines at bps[i].width.
+    let mut events: Vec<(f32, i32)> = Vec::new();
     for ct in cell_tokens {
-        all_cell_bps.push(cell_breakpoints(&ct.token_widths, space_width));
-    }
-
-    // Merge: collect all distinct widths across all cells, then sum extra_lines.
-    let mut width_set: Vec<f32> = Vec::new();
-    for bps in &all_cell_bps {
-        for bp in bps {
-            width_set.push(bp.width);
+        let bps = cell_breakpoints(&ct.token_widths, space_width);
+        let len = bps.len();
+        for (i, bp) in bps.iter().enumerate() {
+            let higher_extra = if i + 1 < len {
+                bps[i + 1].extra_lines
+            } else {
+                0
+            };
+            events.push((bp.width, bp.extra_lines - higher_extra));
         }
     }
-    width_set.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    width_set.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
 
-    let mut merged = Vec::with_capacity(width_set.len());
-    for w in width_set {
-        let total_lines: i32 = all_cell_bps
-            .iter()
-            .map(|bps| extra_lines_at_width(bps, w))
-            .sum();
-        if total_lines > 0 {
+    if events.is_empty() {
+        return Vec::new();
+    }
+
+    events.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut merged: Vec<Breakpoint> = Vec::with_capacity(events.len());
+    let mut running_extra = 0_i32;
+    let mut idx = 0;
+    while idx < events.len() {
+        let cluster_start_w = events[idx].0;
+        let mut representative_w = cluster_start_w;
+        while idx < events.len() && (cluster_start_w - events[idx].0).abs() < 1e-6 {
+            running_extra += events[idx].1;
+            representative_w = events[idx].0;
+            idx += 1;
+        }
+        if running_extra > 0 {
             merged.push(Breakpoint {
-                width: w,
-                extra_lines: total_lines,
+                width: representative_w,
+                extra_lines: running_extra,
             });
         }
     }
 
+    merged.reverse();
     merged
+}
+
+/// Compute only the single widest first-wrap target strictly below
+/// `max_col_width` for a column, in O(k) time per cell, for
+/// [`DeficitStrategy::HybridMinPenaltyWaterFill`].
+///
+/// Mirrors the exact contract consumed by [`solve_hybrid`]:
+/// - Returns an empty vector when no cell in the column wraps.
+/// - Returns a single breakpoint at the widest first-wrap width strictly below
+///   `max_col_width - 1e-6` when one exists.
+/// - Returns a sentinel breakpoint at `max_col_width` when at least one cell
+///   wraps but no breakpoint lies strictly below `max_col_width - 1e-6`, so
+///   [`solve_hybrid`] falls back to `min_content` rather than `max_content`.
+pub(crate) fn first_wrap_column_breakpoint(
+    cell_tokens: &[CellTokens],
+    space_width: f32,
+    max_col_width: f32,
+) -> Vec<Breakpoint> {
+    let limit = max_col_width - 1e-6;
+    let mut has_wrapping_cell = false;
+    let mut best_below_limit: Option<f32> = None;
+
+    for ct in cell_tokens {
+        let tokens = &ct.token_widths;
+        let k = tokens.len();
+        if k < 2 {
+            continue;
+        }
+
+        let mut total = tokens[0];
+        let mut max_tok = tokens[0];
+        for &tw in &tokens[1..] {
+            total += space_width + tw;
+            if tw > max_tok {
+                max_tok = tw;
+            }
+        }
+        if total <= max_tok + 1e-6 {
+            continue;
+        }
+
+        has_wrapping_cell = true;
+        let candidate = if total < limit {
+            Some(total)
+        } else {
+            second_wrap_width(tokens, space_width).filter(|&w| w < limit)
+        };
+
+        if let Some(w) = candidate {
+            best_below_limit = Some(best_below_limit.map_or(w, |cur| cur.max(w)));
+        }
+    }
+
+    if !has_wrapping_cell {
+        Vec::new()
+    } else if let Some(w) = best_below_limit {
+        vec![Breakpoint {
+            width: w,
+            extra_lines: 1,
+        }]
+    } else {
+        vec![Breakpoint {
+            width: max_col_width,
+            extra_lines: 1,
+        }]
+    }
+}
+
+/// Computes the exact width of the `2 -> 3` line transition for a cell in O(k)
+/// time using prefix sums, matching [`cell_breakpoints`] (including
+/// unbreakable single-token lines overflowing without a phantom line).
+fn second_wrap_width(token_widths: &[f32], space_width: f32) -> Option<f32> {
+    let k = token_widths.len();
+    if k < 3 {
+        return None;
+    }
+
+    let mut prefix = Vec::with_capacity(k);
+    let mut acc = 0.0_f32;
+    for (i, &tw) in token_widths.iter().enumerate() {
+        if i > 0 {
+            acc += space_width;
+        }
+        acc += tw;
+        prefix.push(acc);
+    }
+
+    let mut suffix = vec![0.0_f32; k];
+    let mut sacc = 0.0_f32;
+    for i in (0..k).rev() {
+        if i + 1 < k {
+            sacc += space_width;
+        }
+        sacc += token_widths[i];
+        suffix[i] = sacc;
+    }
+
+    let mut best_w2 = f32::INFINITY;
+    for s in 1..k {
+        let left_req = if s == 1 { 0.0 } else { prefix[s - 1] };
+        let right_req = if k - s == 1 { 0.0 } else { suffix[s] };
+        best_w2 = best_w2.min(left_req.max(right_req));
+    }
+
+    if best_w2.is_finite()
+        && best_w2 > 0.0
+        && greedy_line_count(token_widths, space_width, step_below(best_w2)) >= 3
+    {
+        Some(best_w2)
+    } else {
+        None
+    }
+}
+
+/// Returns the largest `f32` value strictly below `w - 1e-6`, falling back to
+/// subtracting one ULP when `w` is large enough that `1e-5` rounds away.
+fn step_below(w: f32) -> f32 {
+    let stepped = w - 1e-5;
+    if stepped + 1e-6 >= w && w > 0.0 {
+        f32::from_bits(w.to_bits() - 1)
+    } else {
+        stepped.max(0.0)
+    }
 }
 
 /// Compute breakpoints for a single cell from its token widths.
 ///
-/// Uses O(k³) approach: for each of O(k²) candidate line widths, simulate
-/// greedy left-to-right packing to get line count. With k ≤ 15 tokens per
-/// cell, this is fast enough.
+/// Uses an O(k²) event-driven sweep over greedy packings with O(1) extra
+/// memory (no O(k²) candidate array or sort): at each packing, the widest
+/// multi-token line is the exact next width below which the greedy layout
+/// changes.
 fn cell_breakpoints(token_widths: &[f32], space_width: f32) -> Vec<Breakpoint> {
-    if token_widths.is_empty() {
+    if token_widths.len() < 2 {
         return Vec::new();
     }
 
-    let k = token_widths.len();
-
-    // Generate all candidate widths: sum of tokens i..j + spaces between them.
-    let mut candidates: Vec<f32> = Vec::with_capacity(k * k);
-    for i in 0..k {
-        let mut line_w = token_widths[i];
-        candidates.push(line_w);
-        for &tw in &token_widths[(i + 1)..] {
-            line_w += space_width + tw;
-            candidates.push(line_w);
-        }
+    let mut total = token_widths[0];
+    for &tw in &token_widths[1..] {
+        total += space_width + tw;
     }
 
-    // Deduplicate and sort descending.
-    candidates.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-    candidates.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-
-    // For each candidate width, simulate greedy pack to get line count.
-    // Record the width at which extra_lines *becomes* > 0 (the transition point).
     let mut breakpoints = Vec::new();
-    let mut prev_extra = 0;
-    for (idx, &w) in candidates.iter().enumerate() {
-        let lines = greedy_line_count(token_widths, space_width, w);
+    let mut prev_extra = 0_i32;
+    let mut cur_w = total;
+    let mut prev_bp_w = total;
+
+    loop {
+        let (lines, max_multi_token_w) = greedy_pack_max_line(token_widths, space_width, cur_w);
         let extra = lines - 1;
         if extra > prev_extra {
-            // Transition detected: extra_lines increased from prev_extra to extra.
-            // The breakpoint is at the previous width (where extra_lines was lower).
-            let bp_width = if idx == 0 { w } else { candidates[idx - 1] };
             breakpoints.push(Breakpoint {
-                width: bp_width,
+                width: prev_bp_w,
                 extra_lines: extra,
             });
             prev_extra = extra;
         }
+
+        let Some(next_bp) = max_multi_token_w else {
+            break;
+        };
+
+        // Step strictly below `next_bp - 1e-6` so `greedy_pack_max_line`'s
+        // `line_w + space + tw > col_width + 1e-6` check actually splits the
+        // widest multi-token line on the next pass.
+        let mut next_w = next_bp - 2e-6;
+        if next_w + 1e-6 >= next_bp || next_w >= cur_w {
+            if next_bp > 0.0 {
+                next_w = f32::from_bits(next_bp.to_bits() - 1);
+            } else {
+                break;
+            }
+        }
+        if next_w >= cur_w {
+            if cur_w > 0.0 {
+                next_w = f32::from_bits(cur_w.to_bits() - 1);
+            } else {
+                break;
+            }
+        }
+        if next_w < 0.0 {
+            break;
+        }
+        prev_bp_w = next_bp;
+        cur_w = next_w;
     }
 
-    // Sort by width ascending.
-    breakpoints.sort_by(|a, b| {
-        a.width
-            .partial_cmp(&b.width)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    breakpoints.reverse();
     breakpoints
+}
+
+/// Simulates greedy left-to-right packing and returns `(line_count, max_multi_token_line_width)`.
+///
+/// Matches [`greedy_line_count`]'s exact break condition.
+fn greedy_pack_max_line(
+    token_widths: &[f32],
+    space_width: f32,
+    col_width: f32,
+) -> (i32, Option<f32>) {
+    if token_widths.is_empty() {
+        return (1, None);
+    }
+    let mut lines = 1_i32;
+    let mut line_w = 0.0_f32;
+    let mut line_tokens = 0_usize;
+    let mut max_multi: Option<f32> = None;
+
+    for &tw in token_widths {
+        if line_tokens > 0 && line_w + space_width + tw > col_width + 1e-6 {
+            if line_tokens >= 2 {
+                max_multi = Some(max_multi.map_or(line_w, |m| m.max(line_w)));
+            }
+            lines += 1;
+            line_w = tw;
+            line_tokens = 1;
+        } else if line_tokens > 0 {
+            line_w += space_width + tw;
+            line_tokens += 1;
+        } else {
+            line_w = tw;
+            line_tokens = 1;
+        }
+    }
+    if line_tokens >= 2 {
+        max_multi = Some(max_multi.map_or(line_w, |m| m.max(line_w)));
+    }
+    (lines, max_multi)
 }
 
 /// Simulate greedy left-to-right line packing and return the line count.

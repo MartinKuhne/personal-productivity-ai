@@ -1765,3 +1765,198 @@ fn hybrid_uses_real_first_wrap_boundary_from_token_breakpoints() {
         d.widths
     );
 }
+
+/// Reference O(k³) implementation pinned inside tests to prove exact
+/// equivalence with the optimized O(k²) `cell_breakpoints`.
+fn reference_cell_breakpoints(token_widths: &[f32], space_width: f32) -> Vec<Breakpoint> {
+    if token_widths.is_empty() {
+        return Vec::new();
+    }
+    let k = token_widths.len();
+    let mut candidates: Vec<f32> = Vec::with_capacity(k * k);
+    for i in 0..k {
+        let mut line_w = token_widths[i];
+        candidates.push(line_w);
+        for &tw in &token_widths[(i + 1)..] {
+            line_w += space_width + tw;
+            candidates.push(line_w);
+        }
+    }
+    candidates.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+
+    let mut breakpoints = Vec::new();
+    let mut prev_extra = 0;
+    for (idx, &w) in candidates.iter().enumerate() {
+        let extra = greedy_line_count(token_widths, space_width, w) - 1;
+        if extra > prev_extra {
+            let bp_width = if idx == 0 { w } else { candidates[idx - 1] };
+            breakpoints.push(Breakpoint {
+                width: bp_width,
+                extra_lines: extra,
+            });
+            prev_extra = extra;
+        }
+    }
+    breakpoints.sort_by(|a, b| {
+        a.width
+            .partial_cmp(&b.width)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    breakpoints
+}
+
+/// Reference O(R²·k log k) column merge pinned inside tests to prove exact
+/// equivalence with the O(W log W) sweep-line `compute_column_breakpoints`.
+fn reference_column_breakpoints(cell_tokens: &[CellTokens], space_width: f32) -> Vec<Breakpoint> {
+    if cell_tokens.is_empty() {
+        return Vec::new();
+    }
+    let all_cell_bps: Vec<Vec<Breakpoint>> = cell_tokens
+        .iter()
+        .map(|ct| reference_cell_breakpoints(&ct.token_widths, space_width))
+        .collect();
+    let mut width_set: Vec<f32> = all_cell_bps
+        .iter()
+        .flat_map(|bps| bps.iter().map(|bp| bp.width))
+        .collect();
+    width_set.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    width_set.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    width_set
+        .into_iter()
+        .filter_map(|w| {
+            let total_lines: i32 = all_cell_bps
+                .iter()
+                .map(|bps| extra_lines_at_width(bps, w))
+                .sum();
+            (total_lines > 0).then_some(Breakpoint {
+                width: w,
+                extra_lines: total_lines,
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn optimized_cell_and_column_breakpoints_match_reference() {
+    let cases: &[(&[f32], f32)] = &[
+        (&[], 5.0),
+        (&[42.0], 5.0),
+        (&[30.0, 30.0], 10.0),
+        (&[20.0, 20.0, 20.0], 10.0),
+        (&[10.0, 5.0, 20.0], 5.0),
+        (&[10.0, 20.0, 30.0], 5.0),
+        (&[10.0, 10.0, 1.0, 10.0], 0.0),
+        (&[200.0, 10.0], 10.0),
+        (&[200.0, 20.0, 20.0], 10.0),
+        (&[1.0, 200.0, 1.0], 5.0),
+        (&[10.0, 0.0, 10.0], 0.0),
+        (&[10.0, 0.0, 0.0], 0.0),
+        (&[12.5, 7.25, 19.75, 4.5, 16.0, 8.0, 25.0], 4.25),
+        (&[15.0; 12], 6.0),
+    ];
+
+    for &(tokens, space) in cases {
+        let got = cell_breakpoints(tokens, space);
+        let expected = reference_cell_breakpoints(tokens, space);
+        assert_eq!(
+            got.len(),
+            expected.len(),
+            "length mismatch for tokens={tokens:?} space={space}: got={got:?} expected={expected:?}"
+        );
+        for (g, e) in got.iter().zip(expected.iter()) {
+            assert!(
+                (g.width - e.width).abs() < 1e-4 && g.extra_lines == e.extra_lines,
+                "mismatch for tokens={tokens:?} space={space}: got={g:?} expected={e:?}"
+            );
+        }
+    }
+
+    let col_cases: Vec<CellTokens> = cases
+        .iter()
+        .map(|&(tokens, _)| CellTokens {
+            token_widths: tokens.to_vec(),
+        })
+        .collect();
+    let got_col = compute_column_breakpoints(&col_cases, 5.0);
+    let expected_col = reference_column_breakpoints(&col_cases, 5.0);
+    assert_eq!(got_col.len(), expected_col.len());
+    for (g, e) in got_col.iter().zip(expected_col.iter()) {
+        assert!(
+            (g.width - e.width).abs() < 1e-4 && g.extra_lines == e.extra_lines,
+            "column mismatch: got={g:?} expected={e:?}"
+        );
+    }
+}
+
+#[test]
+fn first_wrap_column_breakpoint_matches_full_hybrid_target() {
+    let columns: &[(&[&[f32]], f32, f32)] = &[
+        (&[&[40.0]], 5.0, 40.0),
+        (&[&[30.0, 30.0]], 10.0, 70.0),
+        (&[&[30.0, 30.0]], 10.0, 80.0),
+        (&[&[20.0, 20.0, 20.0]], 10.0, 80.0),
+        (&[&[20.0, 20.0, 20.0]], 10.0, 90.0),
+        (&[&[10.0, 20.0, 30.0], &[15.0, 25.0]], 5.0, 70.0),
+        (&[&[100.0, 1.0, 1.0]], 5.0, 112.0),
+        (&[&[10.0, 0.0, 10.0]], 0.0, 20.0),
+        (&[&[], &[10.0, 10.0, 10.0]], 5.0, 40.0),
+    ];
+
+    for &(cells, space, max_col_w) in columns {
+        let cell_tokens: Vec<CellTokens> = cells
+            .iter()
+            .map(|c| CellTokens {
+                token_widths: c.to_vec(),
+            })
+            .collect();
+        let full = compute_column_breakpoints(&cell_tokens, space);
+        let fast = first_wrap_column_breakpoint(&cell_tokens, space, max_col_w);
+
+        let resolve = |bps: &[Breakpoint]| -> Option<f32> {
+            if bps.is_empty() {
+                None
+            } else {
+                bps.iter()
+                    .rev()
+                    .find(|bp| bp.width < max_col_w - 1e-6)
+                    .map(|bp| bp.width)
+                    .or(Some(-1.0))
+            }
+        };
+
+        let r_full = resolve(&full);
+        let r_fast = resolve(&fast);
+        match (r_full, r_fast) {
+            (None, None) => {}
+            (Some(a), Some(b)) => assert!(
+                (a - b).abs() < 1e-4,
+                "hybrid target mismatch for cells={cells:?} space={space} max={max_col_w}: full={a} fast={b} (full_bps={full:?} fast_bps={fast:?})"
+            ),
+            _ => panic!(
+                "hybrid target kind mismatch for cells={cells:?} space={space} max={max_col_w}: full={r_full:?} fast={r_fast:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn large_cell_and_multi_row_scaling_completes_cleanly() {
+    let rows: Vec<CellTokens> = (0..50)
+        .map(|r| CellTokens {
+            token_widths: (0..120)
+                .map(|i| 10.0 + ((i + r) % 7) as f32 * 4.0)
+                .collect(),
+        })
+        .collect();
+    let fast = first_wrap_column_breakpoint(&rows, 5.0, 3000.0);
+    assert_eq!(fast.len(), 1);
+    assert!(fast[0].width > 0.0 && fast[0].width < 3000.0);
+
+    let merged = compute_column_breakpoints(&rows[..5], 5.0);
+    assert!(!merged.is_empty());
+    for pair in merged.windows(2) {
+        assert!(pair[0].width < pair[1].width);
+        assert!(pair[0].extra_lines >= pair[1].extra_lines);
+    }
+}

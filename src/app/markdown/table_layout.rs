@@ -4,7 +4,8 @@
 //! Unit tests live in the sibling `table_layout_tests.rs` sidecar.
 use crate::markdown::model::InlineElem;
 use crate::markdown::table_width::{
-    CellTokens, DeficitStrategy, compute_column_breakpoints, ftwa, greedy_line_count,
+    CellTokens, DeficitStrategy, compute_column_breakpoints, first_wrap_column_breakpoint, ftwa,
+    greedy_line_count,
 };
 
 /// A trait for measuring text widths in a UI-agnostic way.
@@ -117,13 +118,32 @@ impl<'a, M: TextMeasurer> TableLayoutBuilder<'a, M> {
         }
 
         let space_w = self.measurer.space_width();
-        let breakpoints = cell_tokens_per_col
-            .iter()
-            .map(|col_tokens| compute_column_breakpoints(col_tokens, space_w))
-            .collect::<Vec<_>>();
-
         let content_avail =
             (self.available_width - (n_cols as f32 - 1.0) * self.col_spacing).max(0.0);
+        let sum_max: f32 = max_w.iter().sum();
+        let sum_min: f32 = min_w.iter().sum();
+
+        let skip_breakpoints = matches!(
+            self.strategy,
+            DeficitStrategy::ProportionalToSlack | DeficitStrategy::WaterFillRatio
+        ) || content_avail >= sum_max
+            || content_avail < sum_min;
+
+        let breakpoints = if skip_breakpoints {
+            vec![Vec::new(); n_cols]
+        } else if self.strategy == DeficitStrategy::HybridMinPenaltyWaterFill {
+            cell_tokens_per_col
+                .iter()
+                .enumerate()
+                .map(|(j, col_tokens)| first_wrap_column_breakpoint(col_tokens, space_w, max_w[j]))
+                .collect()
+        } else {
+            cell_tokens_per_col
+                .iter()
+                .map(|col_tokens| compute_column_breakpoints(col_tokens, space_w))
+                .collect()
+        };
+
         let decision = ftwa(&max_w, &min_w, &breakpoints, content_avail, self.strategy);
 
         // Preserve `decision.widths` in every regime, including the §3.6
