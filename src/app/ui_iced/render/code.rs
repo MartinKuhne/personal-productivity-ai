@@ -19,13 +19,16 @@ use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::{Message, RenderMessage};
 use crate::ui_iced::panels::top::phosphor_font;
-use crate::ui_iced::render::inline::{SpanModel, highlight_spans, rich_text_block};
+use crate::ui_iced::render::inline::{
+    SpanModel, highlight_spans, rich_text_block, rich_text_block_borrowed,
+};
 use hoarfrost::token::typography;
 use hoarfrost::token::{shape, size, space};
 use hoarfrost::widget::button::ButtonVariant;
 use hoarfrost::widget::button_widget::Button;
 use iced::widget::{Column, Row, container, text};
 use iced::{Alignment, Background, Element, Font, Length, Padding};
+use std::sync::Arc;
 
 /// The rung the code body renders on — `type.body` (`UIF-TOK-004`).
 ///
@@ -101,8 +104,9 @@ pub const CODE_COPY_GLYPH_SIZE: f32 = size::ICON_SM;
 pub struct CodeBlockModel {
     /// The fence's language tag, `None` when the fence had none.
     pub language: Option<String>,
-    /// The verbatim code content.
-    pub content: String,
+    /// The verbatim code content, reference-counted so Layer 3 rebuilds and
+    /// view passes never duplicate large code blocks.
+    pub content: Arc<str>,
     /// The message the copy button emits — always
     /// [`RenderMessage::CopyCodeRequested`] carrying [`Self::content`].
     pub copy_message: Message,
@@ -111,35 +115,43 @@ pub struct CodeBlockModel {
     pub highlight_spans: Option<Vec<SpanModel>>,
 }
 
-/// Builds the code-block model for one fence.
+/// Builds the code-block model for one fence from an existing [`Arc<str>`].
 #[must_use]
-pub fn code_block_model(language: Option<&str>, content: &str) -> CodeBlockModel {
+pub fn code_block_model_arc(language: Option<&str>, content: Arc<str>) -> CodeBlockModel {
+    let copy_payload = content.as_ref().to_owned();
     CodeBlockModel {
         language: language.map(str::to_owned),
-        content: content.to_owned(),
+        content,
         copy_message: Message::Render(RenderMessage::CopyCodeRequested {
-            content: content.to_owned(),
+            content: copy_payload,
         }),
         highlight_spans: None,
     }
 }
 
-/// Builds a code-block model with optional search-match highlighting spans.
+/// Builds the code-block model for one fence.
 #[must_use]
-pub fn code_block_model_with_search(
+pub fn code_block_model(language: Option<&str>, content: &str) -> CodeBlockModel {
+    code_block_model_arc(language, Arc::from(content))
+}
+
+/// Builds a code-block model with optional search-match highlighting spans,
+/// reusing the provided [`Arc<str>`] content when no highlight split is needed.
+#[must_use]
+pub fn code_block_model_with_search_arc(
     language: Option<&str>,
-    content: &str,
+    content: Arc<str>,
     query_lower: Option<&str>,
     is_active: bool,
     palette: Palette,
 ) -> CodeBlockModel {
-    let mut model = code_block_model(language, content);
+    let mut model = code_block_model_arc(language, Arc::clone(&content));
     if let Some(term) = query_lower
         && !term.is_empty()
         && content.to_lowercase().contains(term)
     {
         let base_span = SpanModel {
-            text: content.to_owned(),
+            text: content.as_ref().to_owned(),
             size: CODE_TEXT_SIZE,
             color: palette.text,
             font: Font::MONOSPACE,
@@ -154,6 +166,24 @@ pub fn code_block_model_with_search(
     model
 }
 
+/// Builds a code-block model with optional search-match highlighting spans.
+#[must_use]
+pub fn code_block_model_with_search(
+    language: Option<&str>,
+    content: &str,
+    query_lower: Option<&str>,
+    is_active: bool,
+    palette: Palette,
+) -> CodeBlockModel {
+    code_block_model_with_search_arc(
+        language,
+        Arc::from(content),
+        query_lower,
+        is_active,
+        palette,
+    )
+}
+
 /// Whether the language caption renders.
 ///
 /// An absent *or* empty tag shows no caption.
@@ -163,6 +193,71 @@ pub fn has_language_caption(model: &CodeBlockModel) -> bool {
         .language
         .as_deref()
         .is_some_and(|lang| !lang.is_empty())
+}
+
+/// Renders a fenced code block, borrowing code text, language caption, and
+/// highlight spans directly from `model` without cloning strings.
+#[must_use]
+pub fn code_block_borrowed<'a>(model: &'a CodeBlockModel) -> Element<'a, Message> {
+    let palette = Palette::fastmd_dark();
+
+    let caption = text(
+        model
+            .language
+            .as_deref()
+            .filter(|lang| !lang.is_empty())
+            .unwrap_or(""),
+    )
+    .size(CODE_LANGUAGE_SIZE)
+    .line_height(typography::CAPTION.iced_line_height())
+    .color(palette.text_muted);
+
+    let body: Element<'a, Message> = match model.highlight_spans.as_deref() {
+        Some(spans) if !spans.is_empty() => rich_text_block_borrowed(spans, None)
+            .line_height(CODE_RUNG.iced_line_height())
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+        _ => text(model.content.as_ref())
+            .font(Font::MONOSPACE)
+            .size(CODE_TEXT_SIZE)
+            .line_height(CODE_RUNG.iced_line_height())
+            .color(palette.text)
+            .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+    };
+
+    let copy = Button::icon_only(
+        ButtonVariant::Ghost,
+        text(strings::ICON_COPY)
+            .font(phosphor_font())
+            .size(CODE_COPY_GLYPH_SIZE),
+        model.copy_message.clone(),
+        "code_copy",
+        strings::CODE_COPY_BUTTON_TOOLTIP,
+    )
+    .compact()
+    .palette(Palette::pro());
+
+    let row = Row::with_children(vec![body, copy.into()])
+        .spacing(CODE_SPACING)
+        .align_y(Alignment::Start);
+
+    let panel = Column::with_children(vec![caption.into(), row.into()]).spacing(CODE_SPACING);
+
+    container(panel)
+        .width(Length::Fill)
+        .padding(Padding::from(CODE_PADDING))
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(palette.code_surface)),
+            border: iced::Border {
+                color: palette.border,
+                width: CODE_BORDER_WIDTH,
+                radius: CODE_BORDER_RADIUS.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 /// Renders a fenced code block.
@@ -191,7 +286,7 @@ pub fn code_block(model: &CodeBlockModel) -> Element<'static, Message> {
             .line_height(CODE_RUNG.iced_line_height())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .into(),
-        _ => text(model.content.clone())
+        _ => text(model.content.as_ref().to_owned())
             .font(Font::MONOSPACE)
             .size(CODE_TEXT_SIZE)
             .line_height(CODE_RUNG.iced_line_height())

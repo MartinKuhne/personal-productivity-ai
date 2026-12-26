@@ -329,7 +329,8 @@ fn test_non_paragraph_events_map_to_their_own_block_kinds() {
                 "code block: the info string carries the language"
             );
             assert_eq!(
-                model.content, "fn main() {}",
+                model.content.as_ref(),
+                "fn main() {}",
                 "code block: the body maps verbatim"
             );
             assert_eq!(
@@ -665,4 +666,391 @@ fn test_context_defaults_are_the_fastmd_palette_and_zero_padding() {
     assert_eq!(ctx.table_padding, TablePadding::ZERO);
     assert!(ctx.search_term.is_none());
     assert_eq!(ctx.palette.text, Palette::fastmd_dark().text);
+}
+
+// --- 3-layer DocumentRenderCache -------------------------------------------
+
+#[test]
+fn test_three_layer_cache_resize_skips_layer1_and_remeasure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let md = concat!(
+        "# Report\n\n",
+        "Some body text with needle word.\n\n",
+        "| Column One | Column Two | Column Three |\n",
+        "| --- | --- | --- |\n",
+        "| alpha beta gamma | delta epsilon zeta | eta theta iota |\n",
+        "| longer cell text here | another multiword cell | short |\n",
+    );
+    let doc = Arc::new(Document::new(md.to_string()));
+    let path = PathBuf::from("/tmp/report.md");
+
+    let measure_calls = AtomicUsize::new(0);
+    let counting_width = |s: &str, _font: iced::Font, _size: f32| -> f32 {
+        measure_calls.fetch_add(1, Ordering::Relaxed);
+        s.chars().count() as f32 * 7.0
+    };
+    let measurer = IcedTextMeasurer::new(&counting_width, TextMetrics::FASTMD);
+    let ctx = RenderContext::new(
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        Some(path.clone()),
+    )
+    .with_measurer(measurer);
+
+    let mut cache = DocumentRenderCache::default();
+    assert!(cache.refresh_with_doc(1, &doc, Some(&path), 800.0, &ctx));
+    assert_eq!(cache.layer1_rebuilds(), 1);
+    assert_eq!(cache.layer2_rebuilds(), 1);
+    assert_eq!(cache.layer3_rebuilds(), 1);
+    let calls_after_initial = measure_calls.load(Ordering::Relaxed);
+    assert!(
+        calls_after_initial > 0,
+        "Layer 1 must measure table cells once"
+    );
+
+    // Sub-pixel jitter within the same 1px bucket hits all 3 layers.
+    assert!(!cache.refresh_with_doc(1, &doc, Some(&path), 800.2, &ctx));
+    assert_eq!(cache.layer1_rebuilds(), 1);
+    assert_eq!(cache.layer2_rebuilds(), 1);
+    assert_eq!(cache.layer3_rebuilds(), 1);
+    assert_eq!(measure_calls.load(Ordering::Relaxed), calls_after_initial);
+
+    // Resizing width rebuilds Layer 2 and Layer 3, NEVER Layer 1 or cell measurement!
+    assert!(cache.refresh_with_doc(1, &doc, Some(&path), 360.0, &ctx));
+    assert_eq!(
+        cache.layer1_rebuilds(),
+        1,
+        "resize must not rebuild Layer 1"
+    );
+    assert_eq!(cache.layer2_rebuilds(), 2, "resize must re-solve Layer 2");
+    assert_eq!(cache.layer3_rebuilds(), 2, "resize must refresh Layer 3");
+    assert_eq!(
+        measure_calls.load(Ordering::Relaxed),
+        calls_after_initial,
+        "resize must not re-measure table cells"
+    );
+
+    // Verify Layer 2 solved widths match table_model() directly.
+    let (_, cached_blocks) = cache
+        .get_if_matching_rev(1, Some(&path), 360.0, &ctx)
+        .expect("cache should match revision & width");
+    let cached_table = cached_blocks
+        .iter()
+        .find_map(|b| match &b.kind {
+            BlockKind::Table(m) => Some(m),
+            _ => None,
+        })
+        .expect("table block must exist");
+    let direct_blocks = blocks_from_events(doc.events(), 360.0, &ctx);
+    let direct_table = direct_blocks
+        .iter()
+        .find_map(|b| match &b.kind {
+            BlockKind::Table(m) => Some(m),
+            _ => None,
+        })
+        .expect("direct table block must exist");
+    assert_eq!(cached_table.column_widths, direct_table.column_widths);
+    assert_eq!(
+        cached_table.needs_horizontal_scroll,
+        direct_table.needs_horizontal_scroll
+    );
+}
+
+#[test]
+fn test_three_layer_cache_find_changes_skip_layer1_and_layer2() {
+    let md = concat!(
+        "# First needle\n\n",
+        "Second needle paragraph.\n\n",
+        "```rust\nlet needle = 1;\n```\n\n",
+        "| Col | Value |\n| --- | --- |\n| a | needle |\n",
+    );
+    let doc = Arc::new(Document::new(md.to_string()));
+    let path = PathBuf::from("/tmp/find.md");
+
+    let mut cache = DocumentRenderCache::default();
+    let ctx_plain = plain_ctx(Some(path.clone()));
+    assert!(cache.refresh_with_doc(10, &doc, Some(&path), 700.0, &ctx_plain));
+    assert_eq!(
+        (
+            cache.layer1_rebuilds(),
+            cache.layer2_rebuilds(),
+            cache.layer3_rebuilds()
+        ),
+        (1, 1, 1)
+    );
+
+    // Changing search_term rebuilds ONLY Layer 3.
+    let ctx_search_0 = plain_ctx(Some(path.clone()))
+        .with_search("needle")
+        .with_active_match(0);
+    assert!(cache.refresh_with_doc(10, &doc, Some(&path), 700.0, &ctx_search_0));
+    assert_eq!(
+        (
+            cache.layer1_rebuilds(),
+            cache.layer2_rebuilds(),
+            cache.layer3_rebuilds()
+        ),
+        (1, 1, 2),
+        "search query change must skip Layer 1 and Layer 2"
+    );
+
+    // Advancing active_match_index rebuilds ONLY Layer 3 (incremental patch).
+    let ctx_search_2 = plain_ctx(Some(path.clone()))
+        .with_search("needle")
+        .with_active_match(2);
+    assert!(cache.refresh_with_doc(10, &doc, Some(&path), 700.0, &ctx_search_2));
+    assert_eq!(
+        (
+            cache.layer1_rebuilds(),
+            cache.layer2_rebuilds(),
+            cache.layer3_rebuilds()
+        ),
+        (1, 1, 3),
+        "active_match_index change must skip Layer 1 and Layer 2"
+    );
+
+    let (_, blocks) = cache
+        .get_if_matching_rev(10, Some(&path), 700.0, &ctx_search_2)
+        .expect("cache should match");
+    let marked = marked_indices(blocks);
+    assert_eq!(marked.len(), 1);
+    assert!(
+        matches!(&blocks[marked[0]].kind, BlockKind::Code(c) if c.highlight_spans.is_some()),
+        "active match index 2 must point to the code block"
+    );
+
+    // Old active block (index 0 heading) is still highlighted, just not active.
+    let BlockKind::Heading { spans, .. } = &blocks[0].kind else {
+        panic!("expected heading at block 0");
+    };
+    assert!(!blocks[0].scroll_to_me);
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.search_highlight && s.highlight == Some(palette().accent)),
+        "previous active block must downgrade to passive accent highlight"
+    );
+    assert!(cache.scroll_offset_for_active_match().is_some());
+}
+
+#[test]
+fn test_three_layer_cache_image_not_searchable_parity() {
+    let md = "![alt](needle.png)\n\nReal needle here.\n";
+    let events = parse_markdown_to_events(md);
+    let mut cache = DocumentRenderCache::default();
+    let ctx = plain_ctx(None).with_search("needle").with_active_match(0);
+    cache.refresh(md, None, None, 800.0, &ctx);
+    let (_, cached_blocks) = cache
+        .get_if_matching(md, None, None, 800.0, &ctx)
+        .expect("cache hit");
+    let direct_blocks = blocks_from_events(&events, 800.0, &ctx);
+    assert_eq!(
+        marked_indices(cached_blocks),
+        marked_indices(&direct_blocks)
+    );
+
+    // Direct synthetic `InlineElem::Image` URL must not match.
+    let synthetic = vec![
+        flush(
+            vec![InlineElem::Image("needle.png".into())],
+            false,
+            None,
+            0,
+            None,
+        ),
+        flush(vec![text("Real needle here.")], false, None, 0, None),
+    ];
+    let entry = Layer1Entry::build_from_events(&synthetic, None, Some(1), None, None, &ctx, 1);
+    assert!(!entry.base_blocks[0].matches_query("needle"));
+    assert!(entry.base_blocks[1].matches_query("needle"));
+}
+
+// --- Zero-copy & large-document virtualization -----------------------------
+
+#[test]
+fn test_scroll_snapshot_sanitizes_and_expands_window() {
+    let snap = ScrollSnapshot::new(-50.0, f32::NAN);
+    assert_eq!(snap.offset_y, 0.0);
+    assert_eq!(snap.viewport_height, DEFAULT_DOC_VIEWPORT_HEIGHT);
+
+    let (start, end) = ScrollSnapshot::new(1000.0, 600.0).visible_window(200.0);
+    assert_eq!((start, end), (800.0, 1800.0));
+}
+
+#[test]
+fn test_block_height_index_prefix_sums_and_update() {
+    let events = vec![
+        RenderEvent::Heading {
+            level: 1,
+            elems: vec![text("Header")],
+        },
+        flush(vec![text("Line one")], false, None, 0, None),
+        flush(vec![text("Line two")], false, None, 0, None),
+    ];
+    let blocks = mapped(&events, 800.0);
+    let mut idx = BlockHeightIndex::from_blocks(&[], &blocks, 800.0);
+    assert_eq!(idx.block_count(), 3);
+    assert!(idx.total_height() > 0.0);
+    assert!(idx.block_top(1) > idx.block_bottom(0));
+
+    let total_before = idx.total_height();
+    idx.update_measured_height(0, 120.0);
+    assert!(idx.total_height() > total_before);
+
+    let range = idx.visible_range(ScrollSnapshot::new(0.0, 400.0), 0.0);
+    assert_eq!(range.start, 0);
+    assert_eq!(idx.spacers_for_range(&range).0, 0.0);
+}
+
+#[test]
+fn test_virtualized_1000_block_document_materializes_bounded_window() {
+    use iced_test::selector::Candidate;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Include fenced code blocks so iced_test's `Candidate::Text` selector
+    // observes real materialized block widgets (`Rich` does not implement `operate`).
+    let mut md = String::new();
+    for i in 0..1050 {
+        md.push_str(&format!("```\nCODE-{i:04}\n```\n\n"));
+    }
+    let doc = Arc::new(Document::new(md));
+    let ctx = plain_ctx(None);
+    let mut cache = DocumentRenderCache::default();
+    cache.refresh_with_doc(1, &doc, None, 800.0, &ctx);
+
+    let (fm, blocks) = cache
+        .get_if_matching_rev(1, None, 800.0, &ctx)
+        .expect("cached 1050+ blocks");
+    assert!(
+        blocks.len() > 1000,
+        "fixture must exceed 1000 blocks, got {}",
+        blocks.len()
+    );
+    let height_index = cache.height_index().expect("height index present");
+
+    // Near top (offset 0)
+    let top_scroll = ScrollSnapshot::new(0.0, 600.0);
+    let top_range = height_index.visible_range(top_scroll, DOC_OVERSCAN_PX);
+    assert!(
+        top_range.len() < 150,
+        "virtualized top window must stay bounded, got {}",
+        top_range.len()
+    );
+    assert_eq!(top_range.start, 0);
+
+    // Near middle (50% down)
+    let mid_y = height_index.total_height() * 0.5;
+    let mid_scroll = ScrollSnapshot::new(mid_y, 600.0);
+    let mid_range = height_index.visible_range(mid_scroll, DOC_OVERSCAN_PX);
+    assert!(
+        mid_range.len() < 150,
+        "virtualized mid window must stay bounded, got {}",
+        mid_range.len()
+    );
+    assert!(mid_range.start > 200 && mid_range.end < blocks.len());
+
+    // Build through Simulator and confirm only window text nodes exist (not block 0 or last block).
+    let elem = render_cached_document_virtual(fm, blocks, height_index, mid_scroll, &ctx);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(800.0, 600.0),
+        elem,
+    );
+    let has_text = |ui: &mut iced_test::Simulator<'_, Message, iced::Theme, iced::Renderer>,
+                    needle: &str| {
+        let needle = needle.to_owned();
+        ui.find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text { content, .. } if content.contains(needle.as_str()) => Some(()),
+            _ => None,
+        })
+        .is_ok()
+    };
+    assert!(
+        !has_text(&mut ui, "CODE-0000"),
+        "far-above block must be culled when scrolled to middle"
+    );
+    assert!(
+        !has_text(&mut ui, "CODE-1049"),
+        "far-below block must be culled when scrolled to middle"
+    );
+
+    // Count materialized CODE-xxxx nodes in the live widget tree.
+    let materialized = AtomicUsize::new(0);
+    let _ = ui.find(|candidate: Candidate<'_>| {
+        if let Candidate::Text { content, .. } = candidate
+            && content.starts_with("CODE-")
+        {
+            materialized.fetch_add(1, Ordering::Relaxed);
+        }
+        None::<()>
+    });
+    let count = materialized.load(Ordering::Relaxed);
+    assert!(
+        count > 0 && count < 150,
+        "expected a bounded non-empty window of materialized code blocks, got {count}"
+    );
+
+    // Find an actual code marker strictly inside the materialized mid window.
+    let mid_marker = blocks[mid_range.clone()]
+        .iter()
+        .find_map(|b| match &b.kind {
+            BlockKind::Code(c) => Some(c.content.trim().to_owned()),
+            _ => None,
+        })
+        .expect("mid window must contain a code block");
+    assert!(
+        has_text(&mut ui, &mid_marker),
+        "visible mid block {mid_marker} must be materialized"
+    );
+}
+
+#[test]
+fn test_render_cached_document_borrowed_builds_with_all_block_kinds() {
+    let md = concat!(
+        "---\ntitle: Borrowed Test\n---\n",
+        "# Heading\n\n",
+        "Paragraph with **bold** and [link](https://example.test).\n\n",
+        "```rust\nfn demo() {}\n```\n\n",
+        "| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+    );
+    let doc = Arc::new(Document::new(md.to_string()));
+    let ctx = plain_ctx(Some(PathBuf::from("/tmp/borrowed.md")));
+    let mut cache = DocumentRenderCache::default();
+    cache.refresh_with_doc(1, &doc, ctx.source_file.as_ref(), 900.0, &ctx);
+    let (fm, blocks) = cache
+        .get_if_matching_rev(1, ctx.source_file.as_ref(), 900.0, &ctx)
+        .expect("cached");
+    let elem = render_cached_document_borrowed(fm, blocks, &ctx);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(900.0, 600.0),
+        elem,
+    );
+    assert!(ui.find("Borrowed Test").is_ok());
+    let has_code = ui
+        .find(
+            |candidate: iced_test::selector::Candidate<'_>| match candidate {
+                iced_test::selector::Candidate::Text { content, .. }
+                    if content.contains("fn demo() {}") =>
+                {
+                    Some(())
+                }
+                _ => None,
+            },
+        )
+        .is_ok();
+    assert!(has_code, "borrowed code block must expose its text content");
+    assert!(
+        blocks.iter().any(|b| matches!(
+            &b.kind,
+            BlockKind::Heading { spans, .. } if spans.iter().any(|s| s.text.contains("Heading"))
+        )),
+        "cached heading block must preserve text"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| matches!(&b.kind, BlockKind::Table(_))),
+        "cached table block must be present"
+    );
 }

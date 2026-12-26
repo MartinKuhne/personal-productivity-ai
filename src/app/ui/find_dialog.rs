@@ -4,6 +4,10 @@
 //!
 //! Unit tests live in the sibling `find_dialog_tests.rs` sidecar.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
 use crate::markdown::model::{InlineElem, RenderEvent};
 use crate::markdown::{heading_plain_text, parse_markdown_to_events};
 use crate::ui::strings;
@@ -56,6 +60,46 @@ pub fn render_event_contains_query(event: &RenderEvent, term_lower: &str) -> boo
     }
 }
 
+/// Returns the 0-based rendered-block indices matching `query`
+/// (case-insensitive) across pre-parsed [`RenderEvent`]s.
+///
+/// Blank headings are skipped so indices match the renderer's block stream.
+#[must_use]
+pub fn matching_block_indices_in_events(events: &[RenderEvent], query: &str) -> Vec<usize> {
+    if query.trim().is_empty() || events.is_empty() {
+        return Vec::new();
+    }
+    let query_lower = query.to_lowercase();
+    let mut matching = Vec::new();
+    let mut block_index = 0usize;
+    for event in events {
+        if let RenderEvent::Heading { elems, .. } = event
+            && heading_plain_text(elems).trim().is_empty()
+        {
+            continue;
+        }
+        if render_event_contains_query(event, &query_lower) {
+            matching.push(block_index);
+        }
+        block_index += 1;
+    }
+    matching
+}
+
+/// Counts the number of matching markdown blocks for `query` (case-insensitive)
+/// across pre-parsed [`RenderEvent`]s without re-parsing markdown.
+#[must_use]
+pub fn count_matches_in_events(events: &[RenderEvent], query: &str) -> usize {
+    if query.trim().is_empty() || events.is_empty() {
+        return 0;
+    }
+    let query_lower = query.to_lowercase();
+    events
+        .iter()
+        .filter(|ev| render_event_contains_query(ev, &query_lower))
+        .count()
+}
+
 /// Counts the number of matching markdown blocks for `query` (case-insensitive).
 ///
 /// Returns `0` when `query` is empty or whitespace-only, or when `markdown` is empty.
@@ -64,12 +108,164 @@ pub fn count_document_matches(markdown: &str, query: &str) -> usize {
     if query.trim().is_empty() || markdown.is_empty() {
         return 0;
     }
-    let query_lower = query.to_lowercase();
     let events = parse_markdown_to_events(markdown);
-    events
-        .iter()
-        .filter(|ev| render_event_contains_query(ev, &query_lower))
-        .count()
+    count_matches_in_events(&events, query)
+}
+
+/// Cached result of scanning a document for an in-document find query.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FindMatchSummary {
+    /// Total number of matching rendered blocks.
+    pub total_matches: usize,
+    /// Zero-based indices of matching rendered blocks (blank headings omitted).
+    pub matching_blocks: Vec<usize>,
+}
+
+/// Cache key distinguishing document content revisions and search queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FindMatchCacheKey {
+    doc_revision: Option<u64>,
+    loaded_path: Option<PathBuf>,
+    content_len: usize,
+    content_hash: u64,
+    query: String,
+}
+
+/// Memoizes in-document find match counts and matching block indices so
+/// repeated `update()` calls avoid re-parsing or re-scanning markdown.
+#[derive(Clone, Debug, Default)]
+pub struct FindMatchCache {
+    key: Option<FindMatchCacheKey>,
+    summary: FindMatchSummary,
+    recomputes: u64,
+}
+
+fn hash_content(markdown: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    markdown.len().hash(&mut hasher);
+    markdown.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl FindMatchCache {
+    /// Creates an empty cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns cached match summary for pre-parsed `events`, recomputing only
+    /// when `(doc_revision, loaded_path, query)` (or fallback content hash) changes.
+    ///
+    /// When `doc_revision` is `Some`, matching is O(1) and does not inspect or
+    /// hash markdown content.
+    pub fn get_or_compute_with_events(
+        &mut self,
+        events: &[RenderEvent],
+        query: &str,
+        doc_revision: Option<u64>,
+        loaded_path: Option<&Path>,
+        content_len: usize,
+        content_hash: u64,
+    ) -> &FindMatchSummary {
+        let hit = self.key.as_ref().is_some_and(|k| {
+            k.query == query
+                && k.doc_revision == doc_revision
+                && k.loaded_path.as_deref() == loaded_path
+                && (doc_revision.is_some()
+                    || (k.content_len == content_len && k.content_hash == content_hash))
+        });
+        if hit {
+            return &self.summary;
+        }
+
+        let matching_blocks = matching_block_indices_in_events(events, query);
+        self.summary = FindMatchSummary {
+            total_matches: matching_blocks.len(),
+            matching_blocks,
+        };
+        self.key = Some(FindMatchCacheKey {
+            doc_revision,
+            loaded_path: loaded_path.map(Path::to_path_buf),
+            content_len,
+            content_hash,
+            query: query.to_owned(),
+        });
+        self.recomputes += 1;
+        &self.summary
+    }
+
+    /// Returns cached match summary for raw `markdown`, parsing only on a
+    /// cache miss.
+    pub fn get_or_compute(
+        &mut self,
+        markdown: &str,
+        query: &str,
+        doc_revision: Option<u64>,
+        loaded_path: Option<&Path>,
+    ) -> &FindMatchSummary {
+        if query.trim().is_empty() || markdown.is_empty() {
+            let content_len = markdown.len();
+            return self.get_or_compute_with_events(
+                &[],
+                query,
+                doc_revision,
+                loaded_path,
+                content_len,
+                0,
+            );
+        }
+
+        let (content_len, content_hash) = if doc_revision.is_some() {
+            (0, 0)
+        } else {
+            (markdown.len(), hash_content(markdown))
+        };
+        let hit = self.key.as_ref().is_some_and(|k| {
+            k.query == query
+                && k.doc_revision == doc_revision
+                && k.loaded_path.as_deref() == loaded_path
+                && (doc_revision.is_some()
+                    || (k.content_len == content_len && k.content_hash == content_hash))
+        });
+        if hit {
+            return &self.summary;
+        }
+
+        let events = parse_markdown_to_events(markdown);
+        self.get_or_compute_with_events(
+            &events,
+            query,
+            doc_revision,
+            loaded_path,
+            content_len,
+            content_hash,
+        )
+    }
+
+    /// Returns the total cached matches from the last lookup.
+    #[must_use]
+    pub fn total_matches(&self) -> usize {
+        self.summary.total_matches
+    }
+
+    /// Returns the cached matching block indices from the last lookup.
+    #[must_use]
+    pub fn matching_blocks(&self) -> &[usize] {
+        &self.summary.matching_blocks
+    }
+
+    /// Number of times this cache recomputed match results.
+    #[must_use]
+    pub fn recompute_count(&self) -> u64 {
+        self.recomputes
+    }
+
+    /// Clears the cached key and results.
+    pub fn invalidate(&mut self) {
+        self.key = None;
+        self.summary = FindMatchSummary::default();
+    }
 }
 
 /// Advances to the next match index, wrapping around to `0`.

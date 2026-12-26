@@ -134,6 +134,7 @@ use crate::ui_iced::context_menu::{
     KEY_EDIT, KEY_OPEN_IN_EDITOR, KEY_SHOW_IN_EXPLORER,
 };
 use crate::ui_iced::message::{Message, TabMessage};
+use crate::ui_iced::render::ScrollSnapshot;
 
 use super::left::note_skill_files;
 
@@ -636,6 +637,106 @@ pub fn center_panel_rendered<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// Zero-copy center panel accepting a document element borrowed from
+/// [`DocumentRenderCache`](crate::ui_iced::render::DocumentRenderCache).
+pub fn center_panel_rendered_borrowed<'a>(
+    view_model: &'a CenterPanelViewModel,
+    document: Option<iced::Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let body: Element<'a, Message> = Column::with_children(vec![
+        tab_strip(view_model),
+        viewer_area_borrowed(view_model, document),
+    ])
+    .height(Length::Fill)
+    .into();
+
+    container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Zero-copy center panel whose document scrollable reports live
+/// [`ScrollSnapshot`] updates for prefix-sum viewport virtualization.
+pub fn center_panel_rendered_virtual<'a>(
+    view_model: &'a CenterPanelViewModel,
+    document: Option<iced::Element<'a, Message>>,
+    on_scroll: impl Fn(ScrollSnapshot) -> Message + 'a,
+) -> Element<'a, Message> {
+    let palette = Palette::fastmd_dark();
+    let pdf_backed = view_model.active_pdf_backed;
+
+    let inner: Element<'a, Message> = match (view_model.active_tab_entry(), document) {
+        (Some(_), Some(rendered)) => rendered,
+        (Some(tab), None) => document_preview(tab),
+        (None, _) => text(strings::NO_FILE_SELECTED_PROMPT)
+            .size(EMPTY_STATE_SIZE)
+            .line_height(BODY_RUNG.iced_line_height())
+            .color(palette.text_muted)
+            .into(),
+    };
+
+    let viewer: Element<'a, Message> = container(
+        scrollable(container(inner).width(Length::Fill).padding(VIEWER_PADDING))
+            .id(DOCUMENT_VIEWER_SCROLLABLE_ID)
+            .height(Length::Fill)
+            .on_scroll(move |viewport| {
+                on_scroll(ScrollSnapshot::new(
+                    viewport.absolute_offset().y,
+                    viewport.bounds().height,
+                ))
+            }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_theme| container::Style {
+        background: pdf_backed.then_some(Background::Color(palette.pdf_surface)),
+        ..container::Style::default()
+    })
+    .into();
+
+    let body: Element<'a, Message> = Column::with_children(vec![tab_strip(view_model), viewer])
+        .height(Length::Fill)
+        .into();
+
+    container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Borrowed variant of [`viewer_area`] accepting an `Element<'a, Message>`.
+fn viewer_area_borrowed<'a>(
+    view_model: &'a CenterPanelViewModel,
+    document: Option<iced::Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let palette = Palette::fastmd_dark();
+    let pdf_backed = view_model.active_pdf_backed;
+
+    let body: Element<'a, Message> = match (view_model.active_tab_entry(), document) {
+        (Some(_), Some(rendered)) => rendered,
+        (Some(tab), None) => document_preview(tab),
+        (None, _) => text(strings::NO_FILE_SELECTED_PROMPT)
+            .size(EMPTY_STATE_SIZE)
+            .line_height(BODY_RUNG.iced_line_height())
+            .color(palette.text_muted)
+            .into(),
+    };
+
+    container(
+        scrollable(container(body).width(Length::Fill).padding(VIEWER_PADDING))
+            .id(DOCUMENT_VIEWER_SCROLLABLE_ID)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_theme| container::Style {
+        background: pdf_backed.then_some(Background::Color(palette.pdf_surface)),
+        ..container::Style::default()
+    })
+    .into()
 }
 
 /// The tab-strip band rendered through

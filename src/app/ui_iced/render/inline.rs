@@ -248,6 +248,57 @@ pub fn highlight_spans(
     out
 }
 
+/// Builds the iced [`Span`] for one model, borrowing its text directly from
+/// `model` with zero `String` clone.
+#[must_use]
+pub fn to_iced_span_borrowed<'a>(model: &'a SpanModel) -> Span<'a, String> {
+    let mut span = Span::<String>::new(std::borrow::Cow::Borrowed(model.text.as_str()))
+        .size(model.size)
+        .color(model.color)
+        .font(model.font)
+        .underline(model.underline)
+        .strikethrough(model.strikethrough);
+    if let Some(background) = model.highlight {
+        span = span.background(Background::Color(background));
+        if !model.search_highlight {
+            span = span.padding(CODE_HIGHLIGHT_PADDING);
+        }
+    }
+    if let Some(link) = model.link.as_ref() {
+        span = span.link(link.clone());
+    }
+    span
+}
+
+/// Renders span models as one wrapped iced `Rich` text block, borrowing text
+/// slices directly from `models` (`Cow::Borrowed`) to avoid per-frame clones.
+#[must_use]
+pub fn rich_text_block_borrowed<'a>(
+    models: &'a [SpanModel],
+    source_file: Option<&Path>,
+) -> Rich<'a, String, Message, iced::Theme, iced::Renderer> {
+    let spans: Vec<Span<'a, String>> = models.iter().map(to_iced_span_borrowed).collect();
+    let source = source_file.map(Path::to_path_buf);
+    rich_text(spans)
+        .width(Length::Fill)
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .on_link_click(move |url| {
+            Message::Render(RenderMessage::LinkActivated {
+                url,
+                source_file: source.clone(),
+            })
+        })
+}
+
+/// [`rich_text_block_borrowed`] as a zero-copy [`Element`].
+#[must_use]
+pub fn rich_text_element_borrowed<'a>(
+    models: &'a [SpanModel],
+    source_file: Option<&Path>,
+) -> Element<'a, Message> {
+    Element::new(rich_text_block_borrowed(models, source_file))
+}
+
 /// Builds the iced [`Span`] for one model.
 #[must_use]
 pub fn to_iced_span(model: &SpanModel) -> Span<'static, String> {

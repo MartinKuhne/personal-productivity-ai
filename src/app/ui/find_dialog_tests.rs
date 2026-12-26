@@ -222,3 +222,55 @@ fn test_find_command_no_match_does_not_jump() {
         .apply_user_command(UserCommand::FindPrevious);
     assert_eq!(app.orchestrator.tabs.scroll_to_search, None);
 }
+
+#[test]
+fn test_count_and_indices_in_events_skip_blank_headings() {
+    let md = "#   \n\n# Alpha target\n\nPlain line\n\nSecond target\n";
+    let events = parse_markdown_to_events(md);
+    assert_eq!(count_matches_in_events(&events, "target"), 2);
+    let indices = matching_block_indices_in_events(&events, "target");
+    assert_eq!(indices.len(), 2);
+    // Blank heading is skipped so the first heading is block 0.
+    assert_eq!(indices[0], 0);
+    assert!(indices[1] > indices[0]);
+    assert_eq!(count_matches_in_events(&events, "   "), 0);
+    assert!(matching_block_indices_in_events(&[], "target").is_empty());
+}
+
+#[test]
+fn test_find_match_cache_hits_on_revision_and_fallback_hash() {
+    let md = "# First target\n\nSecond target\n";
+    let events = parse_markdown_to_events(md);
+    let path = PathBuf::from("note.md");
+    let mut cache = FindMatchCache::new();
+
+    // First lookup with revision computes once.
+    let s1 = cache.get_or_compute_with_events(&events, "target", Some(1), Some(&path), 0, 0);
+    assert_eq!(s1.total_matches, 2);
+    assert_eq!(cache.recompute_count(), 1);
+
+    // Repeating same revision + query is a cache hit.
+    let s2 = cache.get_or_compute_with_events(&events, "target", Some(1), Some(&path), 999, 999);
+    assert_eq!(s2.total_matches, 2);
+    assert_eq!(cache.recompute_count(), 1);
+    assert_eq!(cache.total_matches(), 2);
+    assert_eq!(cache.matching_blocks().len(), 2);
+
+    // Changing query recomputes.
+    let s3 = cache.get_or_compute_with_events(&events, "second", Some(1), Some(&path), 0, 0);
+    assert_eq!(s3.total_matches, 1);
+    assert_eq!(cache.recompute_count(), 2);
+
+    // Fallback (no revision) hits when markdown content matches, recomputes when content changes.
+    let _ = cache.get_or_compute(md, "target", None, Some(&path));
+    assert_eq!(cache.recompute_count(), 3);
+    let _ = cache.get_or_compute(md, "target", None, Some(&path));
+    assert_eq!(cache.recompute_count(), 3);
+    let _ = cache.get_or_compute("# Changed target", "target", None, Some(&path));
+    assert_eq!(cache.recompute_count(), 4);
+
+    // Explicit invalidate forces recompute.
+    cache.invalidate();
+    let _ = cache.get_or_compute("# Changed target", "target", None, Some(&path));
+    assert_eq!(cache.recompute_count(), 5);
+}

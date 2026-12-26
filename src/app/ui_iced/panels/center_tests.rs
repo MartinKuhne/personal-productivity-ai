@@ -1175,3 +1175,37 @@ fn the_panel_command_constructors_produce_the_intents_the_reducer_executes() {
         "close-all is not close-others on some index"
     );
 }
+
+#[test]
+fn center_panel_rendered_virtual_preserves_scrollable_id() {
+    let vm = viewer_vm(1);
+    let body: iced::Element<'_, Message> = iced::widget::text("virtual body").into();
+    let mut ui = laid_out(
+        VIEWER_VIEWPORT,
+        center_panel_rendered_virtual(&vm, Some(body), |_| Message::Command(UserCommand::FindNext)),
+    );
+    assert!(
+        scrollable_bounds(&mut ui, DOCUMENT_VIEWER_SCROLLABLE_ID).is_some(),
+        "virtual center panel must preserve DOCUMENT_VIEWER_SCROLLABLE_ID"
+    );
+    assert!(
+        text_bounds(&mut ui, "virtual body").is_some(),
+        "virtual center panel must render supplied document element"
+    );
+}
+
+#[test]
+fn center_panel_rendered_borrowed_renders_borrowed_element() {
+    let vm = viewer_vm(1);
+    let label = String::from("borrowed document content");
+    let body: iced::Element<'_, Message> = iced::widget::text(label.as_str()).into();
+    let mut ui = laid_out(
+        VIEWER_VIEWPORT,
+        center_panel_rendered_borrowed(&vm, Some(body)),
+    );
+    assert!(
+        scrollable_bounds(&mut ui, DOCUMENT_VIEWER_SCROLLABLE_ID).is_some(),
+        "borrowed center panel must preserve DOCUMENT_VIEWER_SCROLLABLE_ID"
+    );
+    assert!(text_bounds(&mut ui, label.as_str()).is_some());
+}
