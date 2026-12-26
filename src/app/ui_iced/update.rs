@@ -2344,22 +2344,26 @@ fn reduce_logs(state: &mut AppState, message: LogsMessage) {
     match message {
         LogsMessage::SearchChanged { text } => {
             if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-                manager.search_text = text;
+                manager.set_search_text(text);
+                state.logs_cache.sync_from_guard(&manager);
             }
         }
         LogsMessage::CategoryFilterChanged(category) => {
             if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-                manager.filter_category = category;
+                manager.set_filter_category(category);
+                state.logs_cache.sync_from_guard(&manager);
             }
         }
         LogsMessage::AutoScrollToggled(enabled) => {
             if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-                manager.auto_scroll = enabled;
+                manager.set_auto_scroll(enabled);
+                state.logs_cache.sync_from_guard(&manager);
             }
         }
         LogsMessage::Cleared => {
             if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
                 manager.clear_logs();
+                state.logs_cache.sync_from_guard(&manager);
             }
         }
         LogsMessage::ScrollReported {

@@ -4712,7 +4712,7 @@ fn test_escape_pressed_does_not_close_the_docked_logs_panel() {
         .background_manager
         .lock()
         .expect("background log buffer")
-        .show_background_logs = true;
+        .set_visible(true);
     state.rebuild_view_models();
     assert!(
         state.models.logs.visible,
@@ -6003,7 +6003,7 @@ const ROOMY_VIEWPORT: Size = Size::new(2400.0, 1800.0);
 /// Opens the Background Operations Log and syncs its movable host.
 fn open_logs_card(state: &mut AppState) {
     if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-        manager.show_background_logs = true;
+        manager.set_visible(true);
     }
     state.rebuild_view_models();
     assert!(

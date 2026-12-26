@@ -288,6 +288,40 @@ fn test_debug_entries_never_cleared_on_new_session() {
     );
 }
 
+#[test]
+fn test_debug_entries_capped_at_500_fifo() {
+    let mut mgr = make_session();
+    let total = 510;
+    for i in 0..total {
+        mgr.push_debug_entry(AgentDebugEntry {
+            turn: i,
+            timestamp: chrono::Local::now(),
+            kind: DebugEntryKind::Outgoing,
+            summary: format!("Turn {i}"),
+            content: Some(serde_json::json!({"i": i})),
+            row_type: DebugEntryRow::Entry,
+        });
+    }
+
+    assert_eq!(
+        mgr.state.debug_entries.len(),
+        500,
+        "debug_entries must be capped at MAX_DEBUG_ENTRIES (500)"
+    );
+    assert_eq!(
+        mgr.state.debug_entries[0].turn, 10,
+        "oldest entries must be evicted FIFO"
+    );
+    assert_eq!(mgr.state.debug_entries[499].turn, 509);
+    assert_eq!(mgr.state.debug_evicted, 10);
+    assert_eq!(mgr.debug_revision(), total as u64);
+
+    mgr.clear_debug_entries();
+    assert!(mgr.state.debug_entries.is_empty());
+    assert_eq!(mgr.state.debug_evicted, 0);
+    assert_eq!(mgr.debug_revision(), total as u64 + 1);
+}
+
 /// T035: Uuid session identity — verifies `current_session_id` is set
 /// on each `submit_prompt` call and is a valid `Uuid`. Uses
 /// `Bus<AgentEvent>` since the agent no longer publishes on `tx_gui`.

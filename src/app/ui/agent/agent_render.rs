@@ -90,6 +90,34 @@ fn count_from_data(data: &serde_json::Value, field: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Render a tool result straight from a parsed [`serde_json::Value`] envelope
+/// without a redundant `Value -> String -> Value` round-trip.
+pub fn format_tool_result_value(func_name: &str, result: &serde_json::Value) -> String {
+    if let serde_json::Value::String(raw) = result {
+        return format_tool_result_message(func_name, raw);
+    }
+    let mut is_error = false;
+    let mut error_msg = String::new();
+    let mut result_data = &serde_json::Value::Null;
+    if let Some(status) = result.get("status").and_then(|s| s.as_str()) {
+        if status == "error" {
+            is_error = true;
+            error_msg = result
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("Unknown error")
+                .to_string();
+        } else if status == "success"
+            && let Some(data) = result.get("data")
+        {
+            result_data = data;
+        }
+    }
+    format_tool_result_from_parts(func_name, is_error, &error_msg, result_data, || {
+        serde_json::to_string(result).unwrap_or_default()
+    })
+}
+
 /// Render a tool result as a markdown block-quote for the chat transcript.
 ///
 /// `result` is the tool's JSON envelope, `{"status": "success" | "error", …}`.
@@ -101,10 +129,11 @@ fn count_from_data(data: &serde_json::Value, field: &str) -> usize {
 /// "completed successfully" line. Recognised tools get a purpose-built summary
 /// (counts, read lines, paging cursors) built from `data`.
 pub fn format_tool_result_message(func_name: &str, result: &str) -> String {
+    let parsed = serde_json::from_str::<serde_json::Value>(result).ok();
     let mut is_error = false;
     let mut error_msg = String::new();
-    let mut result_data = serde_json::Value::Null;
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(result)
+    let mut result_data = &serde_json::Value::Null;
+    if let Some(parsed) = parsed.as_ref()
         && let Some(status) = parsed.get("status").and_then(|s| s.as_str())
     {
         if status == "error" {
@@ -117,9 +146,23 @@ pub fn format_tool_result_message(func_name: &str, result: &str) -> String {
         } else if status == "success"
             && let Some(data) = parsed.get("data")
         {
-            result_data = data.clone();
+            result_data = data;
         }
     }
+    format_tool_result_from_parts(func_name, is_error, &error_msg, result_data, || {
+        result.to_string()
+    })
+}
+
+/// Shared formatter for both string and pre-parsed [`serde_json::Value`] tool
+/// result envelopes.
+fn format_tool_result_from_parts(
+    func_name: &str,
+    is_error: bool,
+    error_msg: &str,
+    result_data: &serde_json::Value,
+    raw_fallback: impl FnOnce() -> String,
+) -> String {
     if is_error {
         return format!("> **Result Error (`{}`):** {}\n\n", func_name, error_msg);
     }
@@ -135,7 +178,7 @@ pub fn format_tool_result_message(func_name: &str, result: &str) -> String {
             )
         }
         "list_notes" | "list_notes_by_tag" => {
-            let count = count_from_data(&result_data, "files");
+            let count = count_from_data(result_data, "files");
             let total = result_data
                 .get("total")
                 .and_then(|t| t.as_u64())
@@ -146,7 +189,7 @@ pub fn format_tool_result_message(func_name: &str, result: &str) -> String {
             )
         }
         "read_tags" => {
-            let count = count_from_data(&result_data, "tags");
+            let count = count_from_data(result_data, "tags");
             format!(
                 "> **Result (`{}`):** {} tag(s) found.\n\n",
                 func_name, count
@@ -226,21 +269,21 @@ pub fn format_tool_result_message(func_name: &str, result: &str) -> String {
                 func_name, count
             )
         }
-        "search_notes" => format_search_notes_result(func_name, &result_data),
-        "get_email_by_id" => format_email_by_id_result(func_name, &result_data),
-        "search_email" => format_search_email_result(func_name, &result_data),
-        name if name.starts_with("search_") => {
-            format_generic_search_result(func_name, &result_data)
-        }
-        _ if result.len() < 100 && result.lines().count() <= 1 => {
-            format!("> **Result (`{}`):** {}\n\n", func_name, result)
-        }
+        "search_notes" => format_search_notes_result(func_name, result_data),
+        "get_email_by_id" => format_email_by_id_result(func_name, result_data),
+        "search_email" => format_search_email_result(func_name, result_data),
+        name if name.starts_with("search_") => format_generic_search_result(func_name, result_data),
         _ => {
-            let action = func_name.replace('_', " ");
-            format!(
-                "> **Result (`{}`):** Tool '{}' completed successfully.\n\n",
-                func_name, action
-            )
+            let raw = raw_fallback();
+            if raw.len() < 100 && raw.lines().count() <= 1 {
+                format!("> **Result (`{}`):** {}\n\n", func_name, raw)
+            } else {
+                let action = func_name.replace('_', " ");
+                format!(
+                    "> **Result (`{}`):** Tool '{}' completed successfully.\n\n",
+                    func_name, action
+                )
+            }
         }
     }
 }

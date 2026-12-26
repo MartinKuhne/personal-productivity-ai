@@ -35,7 +35,7 @@ fn fresh_state() -> AppState {
 /// Opens the background-process log window the way its `UserCommand` does.
 fn show_logs(state: &mut AppState) {
     if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-        manager.show_background_logs = true;
+        manager.set_visible(true);
     }
 }
 

@@ -431,7 +431,7 @@ fn from_logs_carries_entries_and_flags() {
     assert_eq!(view_model.entries.len(), 2);
     assert_eq!(view_model.total_entries, 2);
     assert_eq!(view_model.entries[0].category, LogCategory::Indexer);
-    assert_eq!(view_model.entries[1].message, "File modified");
+    assert_eq!(&*view_model.entries[1].message, "File modified");
     assert_eq!(view_model.category_filter, None);
     assert_eq!(view_model.search_text, "");
     assert!(!view_model.is_empty());
@@ -509,7 +509,7 @@ fn from_app_clones_entries_once_the_viewer_opens() {
         1,
         "opening must populate the entries"
     );
-    assert_eq!(view_model.entries[0].message, "File modified");
+    assert_eq!(&*view_model.entries[0].message, "File modified");
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn from_logs_applies_the_buffers_own_filters() {
     let view_model = BackgroundLogsViewModel::from_logs(&logs);
 
     assert_eq!(view_model.entries.len(), 1);
-    assert_eq!(view_model.entries[0].message, "Index 2");
+    assert_eq!(&*view_model.entries[0].message, "Index 2");
     assert_eq!(view_model.total_entries, 3);
     assert_eq!(view_model.filtered_out(), 2);
 }
@@ -1205,4 +1205,74 @@ fn the_extracted_builders_reproduce_the_legacy_view_shape() {
     let empty = BackgroundLogsViewModel::from_logs(&buffer_with(&[]));
     let _controls = logs_controls(&empty);
     let _viewport = logs_viewport(&empty);
+}
+
+#[test]
+fn logs_cache_skips_mutex_when_closed_and_reuses_arc_when_unchanged() {
+    use std::sync::{Arc, Mutex};
+
+    let mut mgr = BackgroundLogs::new();
+    mgr.set_visible(false);
+    mgr.push_log(stamped(LogCategory::Indexer, "Alpha", 1));
+    let shared = Arc::new(Mutex::new(mgr));
+
+    let mut cache = super::BackgroundLogsCache::default();
+    let closed1 = cache.resolve(&shared, None);
+    assert!(!closed1.visible);
+    assert!(closed1.entries.is_empty());
+
+    // Prove closed fast-path never acquires the mutex by holding it on this thread.
+    {
+        let _guard = shared.lock().expect("hold lock");
+        let closed2 = cache.resolve(&shared, None);
+        assert!(!closed2.visible);
+        assert_eq!(closed2.total_entries, 1);
+    }
+
+    // Open and resolve: populates cache and returns Arc rows.
+    shared.lock().expect("open").set_visible(true);
+    let open1 = cache.resolve(&shared, None);
+    assert!(open1.visible);
+    assert_eq!(open1.entries.len(), 1);
+
+    // Unchanged open buffer hits lock-free revision fast-path and reuses exact Arc.
+    {
+        let _guard = shared.lock().expect("hold lock");
+        let open2 = cache.resolve(&shared, None);
+        assert!(open2.visible);
+        assert!(Arc::ptr_eq(&open1.entries, &open2.entries));
+    }
+
+    // Pushing a new log bumps revision and refreshes the cached slice.
+    shared
+        .lock()
+        .expect("push")
+        .push_log(stamped(LogCategory::Watcher, "Beta", 2));
+    let open3 = cache.resolve(&shared, None);
+    assert_eq!(open3.entries.len(), 2);
+    assert!(!Arc::ptr_eq(&open1.entries, &open3.entries));
+}
+
+#[test]
+fn log_virtual_window_slices_10k_rows_to_viewport_and_overscan() {
+    let (range_initial, top_initial, bottom_initial) = super::log_virtual_window(10_000, None);
+    assert_eq!(range_initial.start, 0);
+    assert!(
+        range_initial.len() < 80,
+        "must not materialize all 10k rows"
+    );
+    assert_eq!(top_initial, 0.0);
+    assert!(bottom_initial > 0.0);
+
+    let mid = ScrollSnapshot {
+        offset_y: 50_000.0,
+        viewport_height: 320.0,
+        content_height: 220_000.0,
+    };
+    let (range_mid, top_mid, bottom_mid) = super::log_virtual_window(10_000, Some(mid));
+    assert!(range_mid.start > 0);
+    assert!(range_mid.end < 10_000);
+    assert!(range_mid.len() < 60);
+    assert!(top_mid > 0.0);
+    assert!(bottom_mid > 0.0);
 }

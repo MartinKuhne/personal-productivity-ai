@@ -18,7 +18,7 @@ use super::panel_state::AgentPanelViewModel;
 pub(crate) fn base_vm() -> AgentPanelViewModel {
     AgentPanelViewModel {
         visible: true,
-        turns: Vec::new(),
+        turns: crate::ui_iced::agent::panel_state::share_turns(Vec::new()),
         thinking: String::new(),
         thinking_expanded: true,
         status: "Idle".to_string(),

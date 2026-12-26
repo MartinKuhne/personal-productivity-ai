@@ -1654,7 +1654,7 @@ fn test_context_menu_successful_open_logs_no_error_code() {
 /// Opens the Background Operations Log the way its `UserCommand` does.
 fn show_logs(state: &mut AppState) {
     if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-        manager.show_background_logs = true;
+        manager.set_visible(true);
     }
 }
 
@@ -1666,7 +1666,7 @@ fn show_debug(state: &mut AppState) {
 /// Hides both Band-1 cards again.
 fn hide_utility_cards(state: &mut AppState) {
     if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-        manager.show_background_logs = false;
+        manager.set_visible(false);
     }
     state.app.orchestrator.agent_panel_state.show_debug_window = false;
 }

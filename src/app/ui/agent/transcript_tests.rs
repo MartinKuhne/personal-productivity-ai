@@ -17,7 +17,42 @@ fn test_new_transcript_is_empty() {
     assert!(t.blocks.is_empty());
     assert!(t.thinking.is_empty());
     assert!(t.content.is_empty());
+    assert_eq!(t.content_revision, 0);
     assert_eq!(t.session_id, id);
+}
+
+#[test]
+fn test_content_revision_increments_on_mutations_only() {
+    let id = test_session_id();
+    let mut t = AgentTranscript::new(id);
+    assert_eq!(t.content_revision, 0);
+
+    // Foreign session event is ignored.
+    t.apply_event(&AgentEvent::ContentDelta {
+        session_id: Uuid::new_v4(),
+        text: "ignored".into(),
+    });
+    assert_eq!(t.content_revision, 0);
+
+    t.apply_event(&AgentEvent::ContentDelta {
+        session_id: id,
+        text: "hi".into(),
+    });
+    assert_eq!(t.content_revision, 1);
+
+    t.apply_event(&AgentEvent::ToolResult {
+        session_id: id,
+        id: "c1".into(),
+        name: "create_note".into(),
+        result: json!({"status": "success", "data": {"size_bytes": 10}}),
+    });
+    assert_eq!(t.content_revision, 2);
+
+    t.push_content(" more");
+    assert_eq!(t.content_revision, 3);
+
+    t.reset();
+    assert_eq!(t.content_revision, 4);
 }
 
 #[test]

@@ -156,7 +156,7 @@ impl AppOrchestrator {
             }
             UserCommand::ToggleBackgroundLogs(show) => {
                 if let Ok(mut logs) = self.background_manager.lock() {
-                    logs.show_background_logs = show;
+                    logs.set_visible(show);
                 }
             }
             UserCommand::ToggleAgentDebugWindow(show) => {
@@ -706,7 +706,7 @@ impl AppOrchestrator {
                 self.agent_panel_state.show_debug_window = show;
             }
             UserCommand::ClearDebugEntries => {
-                self.agent.state_mut().debug_entries.clear();
+                self.agent.clear_debug_entries();
             }
             UserCommand::SetDebugJsonRows(rows) => {
                 self.agent_panel_state.debug_json_rows = rows;

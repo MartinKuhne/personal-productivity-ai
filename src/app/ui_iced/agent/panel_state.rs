@@ -40,6 +40,8 @@
 //!
 //! Unit tests live in the sibling `panel_state_tests.rs` sidecar.
 
+use std::sync::Arc;
+
 use super::prompt_input::{compute_file_context, compute_prompt_prefix};
 use crate::ui::app::FastMdApp;
 use crate::ui::strings;
@@ -277,8 +279,9 @@ pub struct AgentPanelViewModel {
     /// agent dialog).
     pub visible: bool,
     /// The ordered conversation turns, derived from the transcript's flat
-    /// `content` buffer by [`turns_from_content`].
-    pub turns: Vec<TranscriptTurn>,
+    /// `content` buffer and shared via `Arc` so cached `update()` passes perform
+    /// zero deep `.to_vec()` clones.
+    pub turns: Arc<Vec<TranscriptTurn>>,
     /// The extracted thinking buffer (UI-048), gated by
     /// [`thinking_section_visible`].
     pub thinking: String,
@@ -308,37 +311,200 @@ pub struct AgentPanelViewModel {
     pub file_context: Option<(String, f32)>,
 }
 
+/// Wraps parsed transcript turns in an `Arc` for O(1) UI-thread view-model cloning.
+///
+/// `iced::widget::markdown::Item` is `!Sync`, so clippy flags `Arc::new`; this
+/// snapshot never leaves the UI thread.
+#[allow(clippy::arc_with_non_send_sync)]
+#[must_use]
+pub fn share_turns(turns: Vec<TranscriptTurn>) -> Arc<Vec<TranscriptTurn>> {
+    Arc::new(turns)
+}
+
+/// Floors `index` down to a valid UTF-8 char boundary inside `text`.
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Splits `slice` (starting at `base_offset` within the full transcript buffer)
+/// into finalized historical turns plus an optional active trailing assistant
+/// turn backed by an incremental [`iced::widget::markdown::Content`] parser.
+fn split_into_finalized_and_tail(
+    slice: &str,
+    base_offset: usize,
+    finalized: &mut Vec<TranscriptTurn>,
+) -> (
+    usize,
+    Option<iced::widget::markdown::Content>,
+    Option<TranscriptTurn>,
+) {
+    let mut rest = slice;
+    let mut offset = base_offset;
+
+    while let Some(idx) = find_user_marker(rest) {
+        let before = &rest[..idx];
+        if !before.trim().is_empty() {
+            finalized.push(TranscriptTurn::assistant(before));
+        }
+        let after = &rest[idx + strings::AGENT_USER_TURN_MARKER.len()..];
+        let (user_text, remainder) = split_at_blank_line(after);
+        finalized.push(TranscriptTurn::User {
+            text: user_text.trim().to_string(),
+        });
+        let consumed = rest.len() - remainder.len();
+        offset += consumed;
+        rest = remainder;
+    }
+
+    if !rest.trim().is_empty() {
+        let parser = iced::widget::markdown::Content::parse(rest);
+        let tail_turn = TranscriptTurn::Assistant {
+            markdown: rest.to_string(),
+            items: parser.items().to_vec(),
+        };
+        (offset, Some(parser), Some(tail_turn))
+    } else {
+        (offset, None, None)
+    }
+}
+
 /// Cached parsed turns for the agent transcript buffer.
 ///
-/// Avoids re-running `iced::widget::markdown::parse` on every unrelated UI
-/// update when `agent_transcript.content` has not changed.
+/// Splits finalized historical turns from the active streaming assistant tail so
+/// streaming appends parse incrementally via
+/// [`iced::widget::markdown::Content::push_str`] (`O(tail)` per delta instead of
+/// `O(N)` full-conversation re-parse), falling back to a full rebuild on
+/// in-place rewrites (`ApplyTaskToggles`), truncation, or reset.
 #[derive(Debug, Default)]
 pub struct AgentTranscriptCache {
     content: String,
-    turns: Vec<TranscriptTurn>,
+    finalized_turns: Vec<TranscriptTurn>,
+    tail_start: usize,
+    tail_parser: Option<iced::widget::markdown::Content>,
+    turns: Arc<Vec<TranscriptTurn>>,
+    last_revision: Option<u64>,
     populated: bool,
     rebuilds: u64,
+    incremental_updates: u64,
 }
 
 impl AgentTranscriptCache {
-    /// Returns the cached turns for `content`, parsing only on the first call
-    /// or when `content` differs from the previously parsed string.
-    pub fn get_or_parse(&mut self, content: &str) -> &[TranscriptTurn] {
+    /// Returns the cached turns as an `Arc` for `content`, hitting the cache
+    /// when unchanged, incrementally advancing the active assistant tail on
+    /// pure appends, and falling back to a full rebuild on in-place rewrites
+    /// or truncation.
+    pub fn get_or_parse(&mut self, content: &str) -> Arc<Vec<TranscriptTurn>> {
         if self.populated && self.content == content {
-            return &self.turns;
+            return Arc::clone(&self.turns);
         }
+
+        // Incremental append path: non-empty content grew strictly at the end.
+        if self.populated && !self.content.is_empty() && content.starts_with(&self.content) {
+            let delta = &content[self.content.len()..];
+            let check_from = floor_char_boundary(
+                content,
+                self.content
+                    .len()
+                    .saturating_sub(strings::AGENT_USER_TURN_MARKER.len() + 1)
+                    .max(self.tail_start),
+            );
+            let marker_in_delta = find_user_marker(&content[check_from..]).is_some();
+
+            if !marker_in_delta
+                && let Some(parser) = self.tail_parser.as_mut()
+                && !content[self.tail_start..].trim().is_empty()
+            {
+                parser.push_str(delta);
+                let tail_turn = TranscriptTurn::Assistant {
+                    markdown: content[self.tail_start..].to_string(),
+                    items: parser.items().to_vec(),
+                };
+                self.content.push_str(delta);
+                let mut combined = Vec::with_capacity(self.finalized_turns.len() + 1);
+                combined.extend(self.finalized_turns.iter().cloned());
+                combined.push(tail_turn);
+                self.turns = share_turns(combined);
+                self.incremental_updates += 1;
+                return Arc::clone(&self.turns);
+            }
+
+            // A new user-turn marker appeared or the tail had no active
+            // assistant parser yet: finalize only the tail slice so earlier
+            // historical turns are never re-parsed.
+            let tail_slice = &content[self.tail_start..];
+            let (new_tail_start, new_parser, tail_turn) = split_into_finalized_and_tail(
+                tail_slice,
+                self.tail_start,
+                &mut self.finalized_turns,
+            );
+            self.tail_start = new_tail_start;
+            self.tail_parser = new_parser;
+            self.content.push_str(delta);
+            let mut combined =
+                Vec::with_capacity(self.finalized_turns.len() + usize::from(tail_turn.is_some()));
+            combined.extend(self.finalized_turns.iter().cloned());
+            if let Some(turn) = tail_turn {
+                combined.push(turn);
+            }
+            self.turns = share_turns(combined);
+            self.incremental_updates += 1;
+            return Arc::clone(&self.turns);
+        }
+
+        // Full rebuild fallback (first parse, truncation, reset, or in-place rewrite).
+        self.finalized_turns.clear();
+        self.tail_start = 0;
+        self.tail_parser = None;
+        let (tail_start, tail_parser, tail_turn) =
+            split_into_finalized_and_tail(content, 0, &mut self.finalized_turns);
+        self.tail_start = tail_start;
+        self.tail_parser = tail_parser;
         self.content.clear();
         self.content.push_str(content);
-        self.turns = turns_from_content(content);
+        let mut combined =
+            Vec::with_capacity(self.finalized_turns.len() + usize::from(tail_turn.is_some()));
+        combined.extend(self.finalized_turns.iter().cloned());
+        if let Some(turn) = tail_turn {
+            combined.push(turn);
+        }
+        self.turns = share_turns(combined);
         self.populated = true;
         self.rebuilds += 1;
-        &self.turns
+        Arc::clone(&self.turns)
     }
 
-    /// Number of times this cache has parsed transcript content.
+    /// Revision-aware wrapper over [`Self::get_or_parse`] that tracks the
+    /// transcript's monotonic `content_revision`.
+    pub fn get_or_parse_with_revision(
+        &mut self,
+        revision: u64,
+        content: &str,
+    ) -> Arc<Vec<TranscriptTurn>> {
+        if self.populated
+            && self.last_revision == Some(revision)
+            && self.content.len() == content.len()
+        {
+            return Arc::clone(&self.turns);
+        }
+        let turns = self.get_or_parse(content);
+        self.last_revision = Some(revision);
+        turns
+    }
+
+    /// Number of times this cache performed a full transcript rebuild.
     #[must_use]
     pub fn rebuild_count(&self) -> u64 {
         self.rebuilds
+    }
+
+    /// Number of times this cache updated incrementally on appended content.
+    #[must_use]
+    pub fn incremental_update_count(&self) -> u64 {
+        self.incremental_updates
     }
 }
 
@@ -350,15 +516,17 @@ impl AgentPanelViewModel {
     /// `selection().agent_context(..)` / `selection().prompt_dir(..)`,
     /// and `content_libraries()`.
     pub fn from_app(app: &FastMdApp) -> Self {
-        let turns = turns_from_content(&app.orchestrator.agent_transcript.content);
+        let turns = share_turns(turns_from_content(
+            &app.orchestrator.agent_transcript.content,
+        ));
         Self::from_app_with_turns(app, turns)
     }
 
     /// [`Self::from_app`] with pre-parsed transcript turns supplied by the
-    /// caller, avoiding redundant markdown re-parsing when the transcript
-    /// buffer has not changed.
+    /// caller as an `Arc`, avoiding redundant markdown re-parsing and deep
+    /// vector clones when the transcript buffer has not changed.
     #[must_use]
-    pub fn from_app_with_turns(app: &FastMdApp, turns: Vec<TranscriptTurn>) -> Self {
+    pub fn from_app_with_turns(app: &FastMdApp, turns: Arc<Vec<TranscriptTurn>>) -> Self {
         let panel = &app.orchestrator.agent_panel_state;
         let transcript = &app.orchestrator.agent_transcript;
         let state = app.agent().state();
