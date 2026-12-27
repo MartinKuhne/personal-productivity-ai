@@ -1426,3 +1426,42 @@ fn editor_dirty_flag_tracks_edits_undo_redo_and_revert_accurately() {
     assert!(vm.redo());
     assert!(!vm.is_dirty());
 }
+
+#[test]
+fn delta_history_handles_start_mid_end_edits_and_branching_redo_clear() {
+    let mut history = EditorHistory::with_capacity(5);
+    history.push("middle");
+    history.push("START middle");
+    history.push("START mid-edit middle");
+    history.push("START mid-edit middle END");
+
+    assert_eq!(history.undo(), Some("START mid-edit middle"));
+    assert_eq!(history.undo(), Some("START middle"));
+    assert!(history.can_redo());
+
+    // Branching edit clears redo tail while preserving earlier undo states.
+    history.push("START branched");
+    assert!(!history.can_redo());
+    assert_eq!(history.undo(), Some("START middle"));
+    assert_eq!(history.undo(), Some("middle"));
+    assert_eq!(history.undo(), None);
+}
+
+#[test]
+fn open_with_document_handles_valid_missing_and_malformed_front_matter() {
+    let valid = DocumentContent::parse("---\ntitle: Good\ntags: [a]\n---\n# Body\n");
+    let vm_valid = EditorViewModel::open_with_document("/tmp/valid.md", valid);
+    assert!(vm_valid.front_matter().is_some());
+    assert!(vm_valid.text().contains("# Body"));
+    assert!(!vm_valid.is_dirty());
+
+    let missing = DocumentContent::parse("# No Front Matter\n");
+    let vm_missing = EditorViewModel::open_with_document("/tmp/missing.md", missing);
+    assert!(vm_missing.front_matter().is_none());
+    assert_eq!(vm_missing.text(), "# No Front Matter\n");
+
+    let malformed = DocumentContent::parse("---\ntitle: [unclosed\n---\n# After\n");
+    let vm_malformed = EditorViewModel::open_with_document("/tmp/bad.md", malformed);
+    assert!(!vm_malformed.is_dirty());
+    assert!(vm_malformed.text().contains("# After"));
+}

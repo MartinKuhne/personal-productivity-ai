@@ -386,3 +386,37 @@ fn from_app_with_turns_uses_supplied_turns() {
     assert!(vm.turns[0].is_user());
     assert_eq!(vm.turns[0].text(), "supplied");
 }
+
+#[test]
+fn transcript_cache_handles_partial_fences_links_utf8_empty_and_truncation() {
+    let mut cache = AgentTranscriptCache::default();
+
+    // Partial fence arriving across chunks.
+    let s1 = "Here is code:\n```ru";
+    let t1 = cache.get_or_parse(s1);
+    assert_eq!(t1.len(), 1);
+    let s2 = "Here is code:\n```rust\nlet x = \"café\";\n";
+    let t2 = cache.get_or_parse(s2);
+    assert_eq!(t2.len(), 1);
+    let s3 = "Here is code:\n```rust\nlet x = \"café\";\n```\nSee [doc";
+    let t3 = cache.get_or_parse(s3);
+    assert_eq!(t3.len(), 1);
+    let s4 =
+        "Here is code:\n```rust\nlet x = \"café\";\n```\nSee [docs](https://example.com) 日本語";
+    let t4 = cache.get_or_parse(s4);
+    assert_eq!(t4.len(), 1);
+    assert_eq!(t4[0].text(), s4);
+    assert!(cache.incremental_update_count() >= 3);
+
+    // Repeating identical chunk is a cache hit.
+    let t4_again = cache.get_or_parse(s4);
+    assert!(std::sync::Arc::ptr_eq(&t4, &t4_again));
+
+    // Truncation (shorter string) triggers safe full rebuild without panic.
+    let before_rebuilds = cache.rebuild_count();
+    let shorter = "Short";
+    let t5 = cache.get_or_parse(shorter);
+    assert_eq!(t5.len(), 1);
+    assert_eq!(t5[0].text(), shorter);
+    assert_eq!(cache.rebuild_count(), before_rebuilds + 1);
+}

@@ -110,3 +110,25 @@ fn test_copy_icon_string_is_the_shared_phosphor_constant() {
     assert!(!strings::ICON_COPY.is_empty());
     assert_eq!(strings::CODE_COPY_BUTTON_TOOLTIP, "Copy code");
 }
+
+#[test]
+fn test_code_block_borrowed_empty_unicode_and_highlighted() {
+    let empty = model(None, "");
+    let _ = code_block_borrowed(&empty);
+
+    let mut unicode = model(Some("rust"), "let café = \"日本語 🎉\";\n");
+    let _ = code_block_borrowed(&unicode);
+
+    unicode.highlight_spans = Some(vec![crate::ui_iced::render::SpanModel {
+        text: "let café".to_string(),
+        size: CODE_TEXT_SIZE,
+        color: Palette::fastmd_dark().text,
+        font: Font::MONOSPACE,
+        highlight: None,
+        search_highlight: false,
+        underline: false,
+        strikethrough: false,
+        link: None,
+    }]);
+    let _ = code_block_borrowed(&unicode);
+}

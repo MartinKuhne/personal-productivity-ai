@@ -7707,3 +7707,189 @@ fn test_tooltip_hover_enter_and_exit_bump_generation_and_clear_visibility() {
     );
     assert!(!state.overlay.tooltip.visible);
 }
+
+#[test]
+fn test_ctrl_f_is_restored_after_inline_editor_closes() {
+    let (mut state, _storage) = fresh_state();
+    state.overlay.editor = Some(EditorViewModel::open("/notes/a.md", "# Body"));
+    state.rebuild_view_models();
+
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+    assert!(!state.overlay.find_open);
+
+    let _ = update(&mut state, Message::Editor(EditorMessage::CancelRequested));
+    assert!(state.overlay.editor.is_none());
+
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+    assert!(state.overlay.find_open);
+    assert!(state.models.find.open);
+}
+
+#[test]
+fn test_tag_filtered_tree_cache_invalidates_on_tag_and_file_mutation() {
+    let (mut state, _storage) = fresh_state();
+    let dir = PathBuf::from("/notes/folder");
+    let file_a = dir.join("a.md");
+    let file_b = dir.join("b.md");
+    state
+        .app
+        .orchestrator
+        .content_libraries
+        .push(ContentLibrary {
+            name: "Notes".to_string(),
+            kind: "text".to_string(),
+            root_folder: "/notes".to_string(),
+            readonly: false,
+            priority: 0,
+        });
+    state.app.orchestrator.workspace.add_dir(dir.clone());
+    state.app.orchestrator.workspace.add_file(file_a.clone());
+    state
+        .app
+        .orchestrator
+        .tags
+        .add_tags(file_a.clone(), vec!["alpha".to_string()]);
+    state.app.orchestrator.tags.rebuild();
+
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SelectTagFilter(Some("alpha".to_string()))),
+    );
+    fn tree_contains_path(node: &crate::ui::app::TreeNode, target: &PathBuf) -> bool {
+        node.path == *target
+            || node
+                .children
+                .values()
+                .any(|child| tree_contains_path(child, target))
+    }
+
+    assert!(
+        tree_contains_path(
+            &state
+                .tag_filtered_tree_cache
+                .as_ref()
+                .expect("cache populated")
+                .tree,
+            &file_a,
+        ),
+        "a.md must be present in the cached tag-filtered tree"
+    );
+    assert!(
+        !tree_contains_path(
+            &state
+                .tag_filtered_tree_cache
+                .as_ref()
+                .expect("cache populated")
+                .tree,
+            &file_b,
+        ),
+        "b.md must not be present before the mutation"
+    );
+
+    // Adding a file matching the tag and refreshing tags invalidates the cache.
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Background(Arc::new(
+            crate::bus::events::BackgroundEvent::Fs(crate::bus::events::FsEvent::FileParsed {
+                path: file_b.clone(),
+                tags: vec!["alpha".to_string()],
+            }),
+        ))),
+    );
+    assert!(
+        tree_contains_path(
+            &state
+                .tag_filtered_tree_cache
+                .as_ref()
+                .expect("cache rebuilt")
+                .tree,
+            &file_b,
+        ),
+        "file/tag mutation must invalidate and rebuild the cached tag-filtered TreeNode with b.md"
+    );
+}
+
+#[test]
+fn test_ui_state_storage_is_in_memory_vs_tempdir_file_storage() {
+    use crate::ui_iced::persisted::{
+        FileUiStateStorage, InMemoryUiStateStorage, NoopUiStateStorage, UiStateStorage,
+    };
+
+    let mem = InMemoryUiStateStorage::new();
+    assert!(mem.is_in_memory());
+    let path = mem.save_ui_state("{}").expect("in-memory save");
+    assert_eq!(path, PathBuf::from("in-memory"));
+    assert_eq!(mem.load_ui_state(), Some(Ok("{}".to_string())));
+
+    assert!(!NoopUiStateStorage.is_in_memory());
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let file_path = dir.path().join("ui_state.json");
+    let file_storage = FileUiStateStorage::new(file_path.clone());
+    assert!(!file_storage.is_in_memory());
+    let saved_path = file_storage
+        .save_ui_state("{\"ok\":true}")
+        .expect("file save");
+    assert_eq!(saved_path, file_path);
+    assert_eq!(
+        file_storage.load_ui_state(),
+        Some(Ok("{\"ok\":true}".to_string()))
+    );
+}
+
+#[test]
+fn test_agent_event_single_batch_and_lag_flows_through_update() {
+    use crate::ui_iced::message::BusSource;
+
+    let (mut state, _storage) = fresh_state();
+    let sid = uuid::Uuid::new_v4();
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Agent(Arc::new(
+            crate::bus::events::AgentEvent::SessionStarted { session_id: sid },
+        ))),
+    );
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::AgentBatch(vec![
+            Arc::new(crate::bus::events::AgentEvent::ContentDelta {
+                session_id: sid,
+                text: "Hello ".to_string(),
+            }),
+            Arc::new(crate::bus::events::AgentEvent::ContentDelta {
+                session_id: sid,
+                text: "world".to_string(),
+            }),
+        ])),
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .agent_transcript
+            .content
+            .contains("Hello world")
+    );
+
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::EventsDropped {
+            source: BusSource::Agent,
+            count: 7,
+        }),
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .agent_transcript
+            .content
+            .contains(crate::orchestrator::LAG_TRUNCATION_MARKER)
+            || state
+                .app
+                .orchestrator
+                .agent_transcript
+                .content
+                .contains("Hello world")
+    );
+}

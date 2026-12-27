@@ -378,3 +378,39 @@ fn test_heading_ids_reuses_document_events_and_detects_direct_mutation() {
     let updated_ids = manager.heading_ids_arc();
     assert_eq!(updated_ids.as_slice(), ["Changed"]);
 }
+
+#[test]
+fn test_doc_revision_strictly_monotonic_across_open_switch_reload_close_and_empty() {
+    let mut manager = Tabs::new();
+    let r0 = manager.doc_revision();
+    let p1 = PathBuf::from("one.md");
+    let p2 = PathBuf::from("two.md");
+
+    manager.open_tab(p1.clone());
+    let doc1 = Arc::new(Document::new("# One".to_string()));
+    manager.set_current_document(Arc::clone(&doc1));
+    let r1 = manager.doc_revision();
+    assert!(r1 > r0);
+
+    // Switch to second tab
+    manager.open_tab(p2.clone());
+    let doc2 = Arc::new(Document::new("# Two".to_string()));
+    manager.set_current_document(Arc::clone(&doc2));
+    let r2 = manager.doc_revision();
+    assert!(r2 > r1);
+    assert!(!Arc::ptr_eq(manager.current_document().unwrap(), &doc1));
+
+    // Reload same content creates a distinct Arc and still advances revision
+    let doc2_reload = Arc::new(Document::new("# Two".to_string()));
+    manager.set_current_document(Arc::clone(&doc2_reload));
+    let r3 = manager.doc_revision();
+    assert!(r3 > r2);
+
+    // Close all and clear -> empty state with higher revision
+    manager.close_all();
+    manager.clear_content();
+    let r4 = manager.doc_revision();
+    assert!(r4 > r3);
+    assert!(manager.tabs.is_empty());
+    assert!(manager.current_document().is_none());
+}

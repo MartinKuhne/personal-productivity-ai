@@ -1268,3 +1268,24 @@ fn move_virtual_window_bounds_large_destination_lists() {
     assert!(top > 0.0);
     assert!(bottom > 0.0);
 }
+
+#[test]
+fn move_virtual_window_handles_one_row_zero_viewport_and_scroll_past_end() {
+    use crate::ui_iced::logs::ScrollSnapshot;
+
+    let (r1, t1, b1) = move_virtual_window(1, None);
+    assert_eq!(r1, 0..1);
+    assert_eq!((t1, b1), (0.0, 0.0));
+
+    let (r_end, t_end, b_end) = move_virtual_window(
+        200,
+        Some(ScrollSnapshot {
+            offset_y: 1e9,
+            viewport_height: 0.0,
+            content_height: MOVE_ROW_HEIGHT * 200.0,
+        }),
+    );
+    assert!(r_end.start <= r_end.end && r_end.end <= 200);
+    assert!(t_end > 0.0);
+    assert_eq!(b_end, 0.0);
+}

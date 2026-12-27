@@ -787,3 +787,86 @@ fn test_task_spawns_workers_after_publish() {
     let finished = wait_for_finished(&task, 5).is_some();
     assert!(finished, "task should finish after config arrives");
 }
+
+#[test]
+fn indexing_completion_with_successful_tag_flush_emits_no_degraded_log() {
+    let (event_tx, _) = broadcast::channel(8);
+    let tx = BackgroundEventSender::new(event_tx);
+    let mut events = tx.subscribe();
+    let mut watcher_started = false;
+
+    let tags_flushed = finish_initial_indexing(
+        || true,
+        &tx,
+        || {
+            watcher_started = true;
+            tx.send(FsEvent::Finished.into())
+                .expect("completion event should be delivered");
+        },
+    );
+
+    assert!(tags_flushed);
+    assert!(watcher_started);
+    assert!(matches!(
+        events.try_recv().expect("completion event"),
+        BackgroundEvent::Fs(FsEvent::Finished)
+    ));
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn rx_std_delivers_events_in_order_and_stops_on_sender_drop() {
+    let (event_tx, rx_broadcast) = broadcast::channel(8);
+    let task = Task {
+        tx: BackgroundEventSender::new(event_tx),
+        rx_background: rx_broadcast,
+        file_event_bus: Bus::new(),
+        dir_event_bus: Bus::new(),
+        finished_watcher: Arc::new(Mutex::new(None)),
+        #[cfg(feature = "vector-search")]
+        vector_search_service: Arc::new(crate::background::VectorSearchService::new()),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+
+    let rx = task.rx_std();
+    // Wait briefly so the bridge thread subscribes before publishing.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    task.tx
+        .send(
+            FsEvent::DirParsed {
+                path: PathBuf::from("first"),
+            }
+            .into(),
+        )
+        .expect("send first");
+    task.tx.send(FsEvent::Finished.into()).expect("send second");
+    drop(task);
+
+    let first = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("first event");
+    let second = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("second event");
+    assert!(matches!(
+        first,
+        BackgroundEvent::Fs(FsEvent::DirParsed { .. })
+    ));
+    assert!(matches!(second, BackgroundEvent::Fs(FsEvent::Finished)));
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
+
+#[test]
+fn rx_background_reports_closed_when_all_senders_drop() {
+    let (event_tx, mut rx_broadcast) = broadcast::channel::<BackgroundEvent>(8);
+    drop(event_tx);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let result = rt.block_on(rx_broadcast.recv());
+    assert!(matches!(result, Err(broadcast::error::RecvError::Closed)));
+}

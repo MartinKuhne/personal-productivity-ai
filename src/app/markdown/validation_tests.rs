@@ -313,3 +313,23 @@ fn validate_markdown_live_matches_full_validator() {
         );
     }
 }
+
+#[test]
+fn validate_markdown_live_matches_full_on_nested_crlf_indented_and_unicode_fences() {
+    let bodies = [
+        "````md\n```\ninner\n```\n````\n",
+        "````\n```\nnever closed\n",
+        "a\r\n```\r\nunclosed crlf\r\n",
+        "```\nline\n   ```\n",
+        "~~~\nline\n```\nstill open",
+        "日本語 café 🚀\n  ~~~\nunclosed",
+        "```rust\r\nfn x() {}\r\n```\r\n",
+    ];
+    for body in bodies {
+        assert_eq!(
+            super::validate_markdown_live(body),
+            validate_markdown(body),
+            "live/full mismatch for {body:?}"
+        );
+    }
+}

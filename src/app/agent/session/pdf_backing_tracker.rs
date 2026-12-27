@@ -172,6 +172,13 @@ impl PdfBackingTracker {
                     && let Some(key) = stem_key(p)
                 {
                     state.known_pdf.remove(&key);
+                    if let Some(md_paths) = state.known_md.get(&key).cloned() {
+                        for md in md_paths {
+                            if state.pdf_backed_md.remove(&md) {
+                                changed = true;
+                            }
+                        }
+                    }
                 }
             }
             if state.pdf_backed_md.remove(p) {

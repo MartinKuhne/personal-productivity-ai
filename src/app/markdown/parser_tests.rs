@@ -1411,3 +1411,106 @@ fn buffered_flush_keeps_text_ordering_around_inline_code_and_blocks() {
             if rows.len() == 2 && cell_text(&rows[1][0]) == "~1" && cell_text(&rows[1][1]) == "~2"
     )));
 }
+
+#[test]
+fn empty_and_whitespace_only_markdown_emit_no_content_events() {
+    assert!(parse_markdown_to_events("").is_empty());
+    assert!(parse_markdown_to_events("   \n\t\r\n  ").is_empty());
+}
+
+#[test]
+fn delimiter_heavy_mixed_symbols_coalesce_without_losing_characters() {
+    let md = "a*b _c ~d ^e =f `g` *h_ ~i^ =j";
+    let events = parse_markdown_to_events(md);
+    let elems = events
+        .iter()
+        .find_map(|e| match e {
+            RenderEvent::FlushInline { elems, .. } => Some(elems),
+            _ => None,
+        })
+        .expect("flush inline event");
+    let joined: String = elems
+        .iter()
+        .map(|e| match e {
+            InlineElem::Text(t, _) => t.as_str(),
+            _ => "",
+        })
+        .collect();
+    // `_c ... h_` forms valid CommonMark emphasis, so the two `_` delimiters
+    // are consumed into italic styling while every other delimiter stays literal.
+    assert_eq!(joined, "a*b c ~d ^e =f g *h ~i^ =j");
+    assert!(elems.iter().any(|e| matches!(
+        e,
+        InlineElem::Text(t, s) if t == "g" && s.code && s.italic
+    )));
+}
+
+#[test]
+fn crlf_tabs_unicode_and_emoji_parse_cleanly() {
+    let md = "# 日本語 🎉\r\n\r\n\tline\tone\r\nline two café 🚀\r\n";
+    let events = parse_markdown_to_events(md);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::Heading { level: 1, elems }
+            if cell_text(elems).contains("日本語") && cell_text(elems).contains("🎉")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::FlushInline { elems, .. }
+            if cell_text(elems).contains("café") && cell_text(elems).contains("🚀")
+    )));
+}
+
+#[test]
+fn unclosed_fenced_code_block_emits_code_event_without_panic() {
+    let md = "```rust\nfn main() {\n    println!(\"hi\");\n";
+    let events = parse_markdown_to_events(md);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::CodeBlock { language: Some(lang), content }
+            if lang == "rust" && content.contains("fn main()")
+    )));
+}
+
+#[test]
+fn huge_table_parses_all_rows_and_columns() {
+    let mut md = String::from("| C0 | C1 | C2 | C3 | C4 | C5 | C6 | C7 |\n");
+    md.push_str("|---|---|---|---|---|---|---|---|\n");
+    for r in 0..100 {
+        md.push_str(&format!(
+            "| r{r}c0 | r{r}c1 | r{r}c2 | r{r}c3 | r{r}c4 | r{r}c5 | r{r}c6 | r{r}c7 |\n"
+        ));
+    }
+    let events = parse_markdown_to_events(&md);
+    let rows = events
+        .iter()
+        .find_map(|e| match e {
+            RenderEvent::Table(rows) => Some(rows),
+            _ => None,
+        })
+        .expect("expected Table event");
+    assert_eq!(rows.len(), 101, "1 header + 100 data rows");
+    assert!(rows.iter().all(|row| row.len() == 8));
+}
+
+#[test]
+fn url_and_wikilink_with_query_and_delimiters_stay_intact() {
+    let md = "link https://example.com/a_b~c?x=1&y=2 and [[Folder/My~Note_2|Read_Me~Now]]!";
+    let events = parse_markdown_to_events(md);
+    let elems = events
+        .iter()
+        .find_map(|e| match e {
+            RenderEvent::FlushInline { elems, .. } => Some(elems),
+            _ => None,
+        })
+        .expect("flush inline event");
+    assert!(elems.iter().any(|e| matches!(
+        e,
+        InlineElem::Link(url, _) if url == "https://example.com/a_b~c?x=1&y=2"
+    )));
+    assert!(elems.iter().any(|e| matches!(
+        e,
+        InlineElem::Link(url, text)
+            if url == "wikilink:Folder/My~Note_2" && text == "Read_Me~Now"
+    )));
+}

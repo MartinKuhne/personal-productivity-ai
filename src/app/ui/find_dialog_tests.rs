@@ -274,3 +274,25 @@ fn test_find_match_cache_hits_on_revision_and_fallback_hash() {
     let _ = cache.get_or_compute("# Changed target", "target", None, Some(&path));
     assert_eq!(cache.recompute_count(), 5);
 }
+
+#[test]
+fn test_regex_metacharacters_are_matched_literally_and_unicode_overlapping_edges() {
+    // `count_document_matches` counts matching markdown blocks, so place the two
+    // literal regex-metacharacter hits in separate paragraphs.
+    let doc = "match a.+b[0]+(c)?$^ here.\n\nand a.+b[0]+(c)?$^ again.\n\nfoo aaa café CAFÉ 🚀.\n";
+    assert_eq!(count_document_matches(doc, "a.+b[0]+(c)?$^"), 2);
+    assert_eq!(
+        split_highlight_segments("aaa", "aa"),
+        vec![("aa", true), ("a", false)],
+        "non-overlapping highlight match"
+    );
+    assert_eq!(count_document_matches(doc, "café"), 1);
+    assert_eq!(count_document_matches(doc, "🚀"), 1);
+
+    let events = parse_markdown_to_events(doc);
+    let mut cache = FindMatchCache::new();
+    let summary = cache.get_or_compute_with_events(&events, "a.+b[0]+(c)?$^", Some(1), None, 0, 0);
+    assert_eq!(summary.total_matches, 2);
+    let summary_overlap = cache.get_or_compute_with_events(&events, "aa", Some(1), None, 0, 0);
+    assert_eq!(summary_overlap.total_matches, 1);
+}

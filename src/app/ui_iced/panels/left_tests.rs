@@ -4155,3 +4155,60 @@ fn from_app_with_skills_and_pdf_backed_reuses_arc_set_and_builds_selected_set() 
     assert!(Arc::ptr_eq(&vm.pdf_backed, &prebuilt));
     assert!(vm.selected_file_set.contains(&target));
 }
+
+#[test]
+fn tree_and_search_virtual_windows_handle_one_row_and_scroll_past_end() {
+    let (r1, t1, b1) = tree_virtual_window(1, None);
+    assert_eq!(r1, 0..1);
+    assert_eq!((t1, b1), (0.0, 0.0));
+
+    let (r_end, t_end, b_end) = tree_virtual_window(
+        5_000,
+        Some(ScrollSnapshot {
+            offset_y: 1e9,
+            viewport_height: 300.0,
+            content_height: 5_000.0 * ROW_MIN_HEIGHT,
+        }),
+    );
+    assert!(r_end.start <= r_end.end && r_end.end <= 5_000);
+    assert!(t_end > 0.0);
+    assert_eq!(b_end, 0.0);
+
+    let (sr1, st1, sb1) = search_virtual_window(1, None);
+    assert_eq!(sr1, 0..1);
+    assert_eq!((st1, sb1), (0.0, 0.0));
+
+    let (sr_end, st_end, sb_end) = search_virtual_window(
+        500,
+        Some(ScrollSnapshot {
+            offset_y: 1e9,
+            viewport_height: 0.0,
+            content_height: 500.0 * (SEARCH_ROW_HEIGHT + RESULT_LINE_SPACING),
+        }),
+    );
+    assert!(sr_end.start <= sr_end.end && sr_end.end <= 500);
+    assert!(st_end > 0.0);
+    assert_eq!(sb_end, 0.0);
+}
+
+#[test]
+fn multi_select_hash_set_matches_selected_files_exactly() {
+    let mut app = crate::ui_iced::test_helpers::test_app();
+    let paths: Vec<PathBuf> = (0..5)
+        .map(|i| PathBuf::from(format!("/work/file_{i}.md")))
+        .collect();
+    for p in &paths[1..4] {
+        app.selection_mut().selected_files_mut().insert(p.clone());
+    }
+    let vm = LeftPanelViewModel::from_app_with_skills_and_pdf_backed(
+        &app,
+        Vec::new(),
+        Vec::new(),
+        Arc::new(HashSet::new()),
+    );
+    assert!(!vm.selected_file_set.contains(&paths[0]));
+    assert!(vm.selected_file_set.contains(&paths[1]));
+    assert!(vm.selected_file_set.contains(&paths[2]));
+    assert!(vm.selected_file_set.contains(&paths[3]));
+    assert!(!vm.selected_file_set.contains(&paths[4]));
+}

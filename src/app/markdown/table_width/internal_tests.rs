@@ -1960,3 +1960,125 @@ fn large_cell_and_multi_row_scaling_completes_cleanly() {
         assert!(pair[0].extra_lines >= pair[1].extra_lines);
     }
 }
+
+#[test]
+fn all_five_strategies_handle_exact_min_max_single_col_zero_and_wide_cells() {
+    let strategies = [
+        DeficitStrategy::ProportionalToSlack,
+        DeficitStrategy::BreakpointWaterFill,
+        DeficitStrategy::WaterFillRatio,
+        DeficitStrategy::LagrangePenalty,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+    ];
+
+    for strategy in strategies {
+        // Exact sum_max fit pins to max without scroll.
+        let exact_max = ftwa(
+            &[80.0, 40.0],
+            &[20.0, 10.0],
+            &[vec![], vec![]],
+            120.0,
+            strategy,
+        );
+        assert_no_scroll(&exact_max);
+        assert_eq!(exact_max.widths, vec![80.0, 40.0]);
+
+        // Exact sum_min fit clamps to min without scroll.
+        let exact_min = ftwa(
+            &[80.0, 40.0],
+            &[20.0, 10.0],
+            &[vec![], vec![]],
+            30.0,
+            strategy,
+        );
+        assert_no_scroll(&exact_min);
+        assert_sum_fits(&exact_min, 30.0);
+        assert_respects_min(&exact_min, &[20.0, 10.0]);
+
+        // Zero-width column alongside positive column.
+        let with_zero = ftwa(
+            &[0.0, 100.0],
+            &[0.0, 20.0],
+            &[vec![], vec![]],
+            60.0,
+            strategy,
+        );
+        assert_no_scroll(&with_zero);
+        assert_sum_fits(&with_zero, 60.0);
+        assert_respects_min(&with_zero, &[0.0, 20.0]);
+
+        // Single column in deficit.
+        let one_col = ftwa(&[100.0], &[20.0], &[vec![]], 55.0, strategy);
+        assert_no_scroll(&one_col);
+        assert_sum_fits(&one_col, 55.0);
+
+        // Extreme 1:100 ratio wide cell alongside narrow cell.
+        let wide = ftwa(
+            &[10.0, 1000.0],
+            &[5.0, 50.0],
+            &[
+                vec![],
+                vec![Breakpoint {
+                    width: 400.0,
+                    extra_lines: 2,
+                }],
+            ],
+            500.0,
+            strategy,
+        );
+        assert_no_scroll(&wide);
+        assert_sum_fits(&wide, 500.0);
+        assert_respects_min(&wide, &[5.0, 50.0]);
+    }
+}
+
+#[test]
+#[should_panic(expected = "finite")]
+fn ftwa_panics_on_nan_available() {
+    let _ = ftwa(
+        &[100.0],
+        &[20.0],
+        &[vec![]],
+        f32::NAN,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+    );
+}
+
+#[test]
+#[should_panic(expected = "finite")]
+fn ftwa_panics_on_infinite_max_content() {
+    let _ = ftwa(
+        &[f32::INFINITY],
+        &[20.0],
+        &[vec![]],
+        50.0,
+        DeficitStrategy::ProportionalToSlack,
+    );
+}
+
+#[test]
+#[should_panic(expected = "equal length")]
+fn ftwa_panics_on_mismatched_lengths_even_when_empty() {
+    let _ = ftwa(&[], &[1.0], &[], 50.0, DeficitStrategy::WaterFillRatio);
+}
+
+#[test]
+fn breakpoints_match_reference_on_duplicates_and_ties() {
+    let dup_cells = vec![
+        CellTokens {
+            token_widths: vec![20.0, 20.0, 20.0, 20.0],
+        },
+        CellTokens {
+            token_widths: vec![20.0, 20.0, 20.0, 20.0],
+        },
+        CellTokens {
+            token_widths: vec![45.0, 45.0],
+        },
+    ];
+    let got = compute_column_breakpoints(&dup_cells, 5.0);
+    let expected = reference_column_breakpoints(&dup_cells, 5.0);
+    assert_eq!(got.len(), expected.len());
+    for (g, e) in got.iter().zip(expected.iter()) {
+        assert!((g.width - e.width).abs() < 1e-4 && g.extra_lines == e.extra_lines);
+    }
+}

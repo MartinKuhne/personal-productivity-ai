@@ -1085,3 +1085,30 @@ fn test_save_logs_truncates_a_previous_export() {
         "exactly one line per buffered entry, got: {written}"
     );
 }
+
+#[test]
+fn test_ring_wrap_past_capacity_keeps_rev_len_meta_and_visible_invariant() {
+    let mut mgr = BackgroundLogs::new();
+    let vis = mgr.visible_handle();
+    assert!(!vis.load(Ordering::Acquire));
+    mgr.set_visible(true);
+    assert!(vis.load(Ordering::Acquire));
+
+    let total = MAX_LOG_ENTRIES + 50;
+    let rev_before = mgr.revision();
+    for i in 0..total {
+        mgr.push_log(BackgroundLogEntry::new(
+            LogCategory::Watcher,
+            format!("MSG-{i}"),
+        ));
+    }
+    assert_eq!(mgr.get_logs().len(), MAX_LOG_ENTRIES);
+    assert_eq!(mgr.get_meta().len(), MAX_LOG_ENTRIES);
+    assert_eq!(mgr.revision(), rev_before + total as u64);
+    assert_eq!(mgr.get_logs().front().unwrap().message, "MSG-50");
+    assert_eq!(mgr.get_meta().front().unwrap().message_lower, "msg-50");
+    assert_eq!(
+        mgr.get_logs().back().unwrap().message,
+        format!("MSG-{}", total - 1)
+    );
+}

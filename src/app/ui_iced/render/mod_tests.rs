@@ -1054,3 +1054,150 @@ fn test_render_cached_document_borrowed_builds_with_all_block_kinds() {
         "cached table block must be present"
     );
 }
+
+#[test]
+fn test_block_height_index_boundaries_zero_one_threshold_and_extreme_scroll() {
+    // 0 blocks
+    let empty_idx = BlockHeightIndex::from_blocks(&[], &[], 800.0);
+    assert_eq!(empty_idx.block_count(), 0);
+    assert_eq!(empty_idx.total_height(), 0.0);
+    assert_eq!(
+        empty_idx.visible_range(ScrollSnapshot::new(0.0, 600.0), DOC_OVERSCAN_PX),
+        0..0
+    );
+    assert_eq!(empty_idx.spacers_for_range(&(0..0)), (0.0, 0.0));
+
+    // 1 block
+    let one_block = mapped(&[flush(vec![text("solo")], false, None, 0, None)], 800.0);
+    let one_idx = BlockHeightIndex::from_blocks(&[], &one_block, 800.0);
+    assert_eq!(one_idx.block_count(), 1);
+    assert_eq!(
+        one_idx.visible_range(ScrollSnapshot::new(0.0, 0.0), 0.0),
+        0..1
+    );
+
+    // Threshold boundary: 119, 120 (non-virtual), 121 (virtual).
+    // Note: each separated paragraph produces a content block plus a spacer block,
+    // so build exact block counts via `BlockHeightIndex::from_blocks` and cache refresh.
+    for count in [
+        VIRTUALIZATION_BLOCK_THRESHOLD - 1,
+        VIRTUALIZATION_BLOCK_THRESHOLD,
+        VIRTUALIZATION_BLOCK_THRESHOLD + 1,
+    ] {
+        let mut md = String::new();
+        for i in 0..count {
+            md.push_str(&format!("# Heading {i}\n"));
+        }
+        let doc = Arc::new(Document::new(md));
+        let ctx = plain_ctx(None);
+        let mut cache = DocumentRenderCache::default();
+        cache.refresh_with_doc(1, &doc, None, 800.0, &ctx);
+        let (fm, blocks) = cache
+            .get_if_matching_rev(1, None, 800.0, &ctx)
+            .expect("cached blocks");
+        let idx = cache.height_index().expect("height index");
+        assert_eq!(idx.block_count(), blocks.len());
+        assert!(idx.block_count() >= count);
+
+        // Scroll far past end & NaN offset do not panic or yield inverted ranges.
+        let past_end = idx.visible_range(ScrollSnapshot::new(1e9, 600.0), DOC_OVERSCAN_PX);
+        assert!(past_end.start <= past_end.end && past_end.end <= blocks.len());
+        let nan_scroll = idx.visible_range(ScrollSnapshot::new(f32::NAN, 0.0), DOC_OVERSCAN_PX);
+        assert_eq!(nan_scroll.start, 0);
+
+        let _elem =
+            render_cached_document_virtual(fm, blocks, idx, ScrollSnapshot::new(0.0, 600.0), &ctx);
+    }
+}
+
+#[test]
+fn test_three_layer_cache_wrap_around_multi_match_per_block_empty_and_no_match() {
+    let md = "alpha needle beta needle gamma.\n\nsecond needle line.\n";
+    let doc = Arc::new(Document::new(md.to_string()));
+    let path = PathBuf::from("/tmp/multi.md");
+    let mut cache = DocumentRenderCache::default();
+
+    // Two matches in paragraph 0 (block 0), spacer at block 1, one match in paragraph 1 (block 2).
+    // `active_match_index` indexes matching blocks (0 -> block 0, 1 -> block 2).
+    let ctx_0 = plain_ctx(Some(path.clone()))
+        .with_search("needle")
+        .with_active_match(0);
+    cache.refresh_with_doc(1, &doc, Some(&path), 800.0, &ctx_0);
+    assert_eq!(
+        (
+            cache.layer1_rebuilds(),
+            cache.layer2_rebuilds(),
+            cache.layer3_rebuilds()
+        ),
+        (1, 1, 1)
+    );
+    let (_, b0) = cache
+        .get_if_matching_rev(1, Some(&path), 800.0, &ctx_0)
+        .expect("cache hit");
+    assert_eq!(marked_indices(b0), vec![0]);
+    let BlockKind::Paragraph { spans, .. } = &b0[0].kind else {
+        panic!("expected paragraph at block 0");
+    };
+    assert_eq!(
+        spans.iter().filter(|s| s.search_highlight).count(),
+        2,
+        "both occurrences inside block 0 must be highlighted"
+    );
+
+    // Move active match to matching block 1 (paragraph 1 at block index 2).
+    let ctx_1 = plain_ctx(Some(path.clone()))
+        .with_search("needle")
+        .with_active_match(1);
+    cache.refresh_with_doc(1, &doc, Some(&path), 800.0, &ctx_1);
+    assert_eq!(cache.layer1_rebuilds(), 1);
+    assert_eq!(cache.layer2_rebuilds(), 1);
+    let (_, b1) = cache
+        .get_if_matching_rev(1, Some(&path), 800.0, &ctx_1)
+        .expect("cache hit");
+    assert_eq!(marked_indices(b1), vec![2]);
+
+    // Wrap back to matching block 0.
+    cache.refresh_with_doc(1, &doc, Some(&path), 800.0, &ctx_0);
+    let (_, b_wrap) = cache
+        .get_if_matching_rev(1, Some(&path), 800.0, &ctx_0)
+        .expect("cache hit");
+    assert_eq!(marked_indices(b_wrap), vec![0]);
+
+    // No-match query produces zero scroll targets and skips Layer 1 & 2.
+    let ctx_miss = plain_ctx(Some(path.clone()))
+        .with_search("zzzz_not_found")
+        .with_active_match(0);
+    cache.refresh_with_doc(1, &doc, Some(&path), 800.0, &ctx_miss);
+    let (_, b_miss) = cache
+        .get_if_matching_rev(1, Some(&path), 800.0, &ctx_miss)
+        .expect("cache hit");
+    assert!(marked_indices(b_miss).is_empty());
+
+    // Empty query clears all search highlights.
+    let ctx_empty = plain_ctx(Some(path.clone())).with_search("");
+    cache.refresh_with_doc(1, &doc, Some(&path), 800.0, &ctx_empty);
+    assert_eq!(cache.layer1_rebuilds(), 1);
+    assert_eq!(cache.layer2_rebuilds(), 1);
+    let (_, b_empty) = cache
+        .get_if_matching_rev(1, Some(&path), 800.0, &ctx_empty)
+        .expect("cache hit");
+    assert!(marked_indices(b_empty).is_empty());
+}
+
+#[test]
+fn test_render_cached_document_borrowed_empty_document() {
+    let doc = Arc::new(Document::new(String::new()));
+    let ctx = plain_ctx(None);
+    let mut cache = DocumentRenderCache::default();
+    cache.refresh_with_doc(1, &doc, None, 800.0, &ctx);
+    let (fm, blocks) = cache
+        .get_if_matching_rev(1, None, 800.0, &ctx)
+        .expect("cached empty");
+    assert!(fm.is_empty() && blocks.is_empty());
+    let elem = render_cached_document_borrowed(fm, blocks, &ctx);
+    let _ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(800.0, 600.0),
+        elem,
+    );
+}

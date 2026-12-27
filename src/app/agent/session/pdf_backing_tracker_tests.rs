@@ -180,3 +180,91 @@ fn test_snapshot_is_revision_cached_and_reused_until_membership_changes() {
     assert_eq!(rev1, rev1_again);
     assert!(Arc::ptr_eq(&snap1, &snap1_again));
 }
+
+#[test]
+fn test_empty_and_non_md_pdf_batches_preserve_revision_and_snapshot() {
+    let tracker = PdfBackingTracker::new();
+    let (rev0, snap0) = tracker.snapshot();
+
+    assert!(!tracker.process_discovered_from_events(&[]));
+    assert!(!tracker.process_removed(&[]));
+    assert!(!tracker.process_discovered_from_events(&[
+        PathBuf::from("/virtual/README"),
+        PathBuf::from("/virtual/notes.txt"),
+        PathBuf::from("/virtual/image.png"),
+    ]));
+
+    let (rev1, snap1) = tracker.snapshot();
+    assert_eq!(rev0, rev1);
+    assert!(Arc::ptr_eq(&snap0, &snap1));
+}
+
+#[test]
+fn test_unicode_nested_paths_and_parent_directory_isolation() {
+    let tracker = PdfBackingTracker::new();
+    let md_dir1 = PathBuf::from("/virtual/nested/résumé/日本語.md");
+    let pdf_dir1 = PathBuf::from("/virtual/nested/résumé/日本語.pdf");
+    let pdf_dir2 = PathBuf::from("/virtual/other/日本語.pdf");
+    let md_dir2 = PathBuf::from("/virtual/other/other.md");
+
+    // Different parent directory must NOT pair.
+    assert!(!tracker.process_discovered_from_events(&[md_dir1.clone(), pdf_dir2]));
+    assert!(!tracker.is_pdf_backed(&md_dir1));
+
+    // Same parent directory with Unicode name MUST pair.
+    assert!(tracker.process_discovered_from_events(&[pdf_dir1, md_dir2.clone()]));
+    assert!(tracker.is_pdf_backed(&md_dir1));
+    assert!(!tracker.is_pdf_backed(&md_dir2));
+}
+
+#[test]
+fn test_removing_pdf_sibling_unbacks_associated_md_and_advances_revision() {
+    let tracker = PdfBackingTracker::new();
+    let md_lower = PathBuf::from("/virtual/spec.md");
+    let md_upper = PathBuf::from("/virtual/SPEC.MD");
+    let pdf = PathBuf::from("/virtual/spec.pdf");
+
+    assert!(tracker.process_discovered_from_events(&[
+        md_lower.clone(),
+        md_upper.clone(),
+        pdf.clone()
+    ]));
+    assert!(tracker.is_pdf_backed(&md_lower));
+    assert!(tracker.is_pdf_backed(&md_upper));
+    let (rev_backed, _) = tracker.snapshot();
+
+    assert!(tracker.process_removed(std::slice::from_ref(&pdf)));
+    assert!(!tracker.is_pdf_backed(&md_lower));
+    assert!(!tracker.is_pdf_backed(&md_upper));
+    assert!(tracker.is_empty());
+    let (rev_unbacked, snap_unbacked) = tracker.snapshot();
+    assert!(rev_unbacked > rev_backed);
+    assert!(snap_unbacked.is_empty());
+}
+
+#[test]
+fn test_rename_flow_and_tool_call_policy() {
+    use crate::agent::tools::policy::ToolCallPolicy;
+
+    let tracker = PdfBackingTracker::new();
+    let old_md = PathBuf::from("/virtual/old.md");
+    let old_pdf = PathBuf::from("/virtual/old.pdf");
+    let new_md = PathBuf::from("/virtual/new.md");
+    let new_pdf = PathBuf::from("/virtual/new.pdf");
+
+    assert!(tracker.check_write_allowed(&old_md).is_ok());
+    tracker.process_discovered_from_events(&[old_md.clone(), old_pdf.clone()]);
+    assert_eq!(
+        tracker.check_write_allowed(&old_md),
+        Err(crate::ui::strings::PDF_BACKED_ERROR.to_string())
+    );
+    let (rev1, _) = tracker.snapshot();
+
+    // Rename: delete old pair, add new pair.
+    tracker.process_removed(&[old_md.clone(), old_pdf]);
+    tracker.process_discovered_from_events(&[new_md.clone(), new_pdf]);
+    let (rev2, _) = tracker.snapshot();
+    assert!(rev2 > rev1);
+    assert!(tracker.check_write_allowed(&old_md).is_ok());
+    assert!(tracker.check_write_allowed(&new_md).is_err());
+}

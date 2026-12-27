@@ -1642,3 +1642,193 @@ fn test_prompt_history_key_to_message_maps_unmodified_ignored_arrows() {
     let lane: iced::Subscription<Message> = super::prompt_history_keyboard_events();
     drop(lane);
 }
+
+// ---------------------------------------------------------------------------
+// `find_shortcut_to_message` — Ctrl+F / Cmd+F mapping
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_find_shortcut_maps_ctrl_and_cmd_f_across_case_and_status() {
+    let expected = Some(Message::Command(
+        crate::bus::events::user_command::UserCommand::OpenFindDialog,
+    ));
+    for key in [
+        iced::keyboard::Key::Character("f".into()),
+        iced::keyboard::Key::Character("F".into()),
+    ] {
+        for mods in [
+            iced::keyboard::Modifiers::CTRL,
+            iced::keyboard::Modifiers::COMMAND,
+            iced::keyboard::Modifiers::CTRL | iced::keyboard::Modifiers::SHIFT,
+        ] {
+            for status in [iced::event::Status::Ignored, iced::event::Status::Captured] {
+                assert_eq!(
+                    super::find_shortcut_to_message(
+                        pressed(key.clone(), mods),
+                        status,
+                        iced::window::Id::unique(),
+                    ),
+                    expected,
+                    "expected OpenFindDialog for {key:?} {mods:?} {status:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_find_shortcut_rejects_alt_plain_other_keys_release_and_non_keyboard() {
+    let f = iced::keyboard::Key::Character("f".into());
+    let g = iced::keyboard::Key::Character("g".into());
+    for event in [
+        pressed(f.clone(), iced::keyboard::Modifiers::empty()),
+        pressed(f.clone(), iced::keyboard::Modifiers::SHIFT),
+        pressed(
+            f.clone(),
+            iced::keyboard::Modifiers::CTRL | iced::keyboard::Modifiers::ALT,
+        ),
+        pressed(
+            f.clone(),
+            iced::keyboard::Modifiers::LOGO | iced::keyboard::Modifiers::ALT,
+        ),
+        pressed(g, iced::keyboard::Modifiers::CTRL),
+        released(f, iced::keyboard::Modifiers::CTRL),
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+        iced::Event::Window(iced::window::Event::Unfocused),
+    ] {
+        assert_eq!(
+            super::find_shortcut_to_message(
+                event.clone(),
+                iced::event::Status::Ignored,
+                iced::window::Id::unique(),
+            ),
+            None,
+            "unexpected OpenFindDialog for {event:?}"
+        );
+    }
+}
+
+#[test]
+fn test_modifiers_changed_combined_and_unfocused_when_captured() {
+    assert_eq!(
+        modifiers_to_message(
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                iced::keyboard::Modifiers::CTRL | iced::keyboard::Modifiers::SHIFT,
+            )),
+            iced::event::Status::Captured,
+            iced::window::Id::unique(),
+        ),
+        Some(Message::Overlay(OverlayMessage::ModifiersChanged {
+            shift: true
+        }))
+    );
+    assert_eq!(
+        modifiers_to_message(
+            iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                iced::keyboard::Modifiers::ALT,
+            )),
+            iced::event::Status::Ignored,
+            iced::window::Id::unique(),
+        ),
+        Some(Message::Overlay(OverlayMessage::ModifiersChanged {
+            shift: false
+        }))
+    );
+    assert_eq!(
+        modifiers_to_message(
+            iced::Event::Window(iced::window::Event::Unfocused),
+            iced::event::Status::Captured,
+            iced::window::Id::unique(),
+        ),
+        Some(Message::Overlay(OverlayMessage::ModifiersChanged {
+            shift: false
+        }))
+    );
+}
+
+#[tokio::test]
+async fn test_dir_lane_ends_when_the_bus_is_closed() {
+    let (tx, rx) = tokio::sync::broadcast::channel::<DirectoryChanged>(4);
+    let handle = SharedReceiver::new(rx);
+    drop(tx);
+
+    let mut stream = dir_stream(&handle);
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn test_background_stream_survives_full_capacity_lag_over_8192() {
+    let (tx, rx) = tokio::sync::broadcast::channel::<BackgroundEvent>(8192);
+    let handle = SharedReceiver::new(rx);
+    for i in 0..8250usize {
+        tx.send(BackgroundEvent::Fs(FsEvent::DirParsed {
+            path: PathBuf::from(format!("d{i}")),
+        }))
+        .expect("send");
+    }
+    let sentinel = PathBuf::from("post-8192-lag.md");
+    tx.send(BackgroundEvent::Fs(FsEvent::FileParsed {
+        path: sentinel.clone(),
+        tags: vec![],
+    }))
+    .expect("send sentinel");
+
+    let mut stream = background_stream(&handle);
+    match stream.next().await.expect("dropped event") {
+        Message::Inbound(InboundMessage::EventsDropped { source, count }) => {
+            assert_eq!(source, BusSource::Background);
+            assert!(count >= 58, "expected >= 58 dropped, got {count}");
+        }
+        other => panic!("expected EventsDropped, got {other:?}"),
+    }
+
+    let next = stream.next().await.expect("surviving batch");
+    match next {
+        Message::Inbound(InboundMessage::BackgroundBatch(events)) => {
+            assert!(matches!(
+                events.last().map(std::ops::Deref::deref),
+                Some(BackgroundEvent::Fs(FsEvent::FileParsed { path, .. })) if path == &sentinel
+            ));
+        }
+        other => panic!("expected BackgroundBatch ending with sentinel, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_questions_stream_delivers_and_ends_on_close() {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let (reply_tx, _reply_rx) = std::sync::mpsc::sync_channel(1);
+    let request = fastmd_agent::tools::question::AskQuestionsRequest {
+        title: Some("Confirm".to_string()),
+        context: None,
+        questions: vec![fastmd_agent::tools::question::QuestionSpec {
+            id: "q1".to_string(),
+            question: "Proceed?".to_string(),
+            options: vec!["Yes".to_string(), "No".to_string()],
+            allow_multiple: false,
+            allow_free_text: false,
+            free_text_placeholder: None,
+        }],
+    };
+    let pending = fastmd_agent::tools::question::PendingQuestions::new(request, reply_tx);
+    tx.unbounded_send(pending).expect("send");
+    drop(tx);
+
+    let (bg_tx, bg_rx) = tokio::sync::broadcast::channel::<BackgroundEvent>(4);
+    drop(bg_tx);
+    let receivers = BusReceivers::new(
+        &Bus::<ConfigArrived>::new(),
+        &Bus::<FileChanged>::new(),
+        &Bus::<DirectoryChanged>::new(),
+        &Bus::<AgentEvent>::new(),
+        bg_rx,
+    )
+    .with_questions(rx);
+    let handle = receivers.questions.expect("questions handle");
+    let mut stream = super::questions_stream(&handle);
+    assert!(matches!(
+        stream.next().await,
+        Some(Message::Inbound(InboundMessage::QuestionsRequested(_)))
+    ));
+    assert!(stream.next().await.is_none());
+}

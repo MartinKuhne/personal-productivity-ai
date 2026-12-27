@@ -151,3 +151,95 @@ fn global_delay_resolves_without_blocking_other_future() {
 
     assert!(ran_first_check.load(Ordering::SeqCst));
 }
+
+#[test]
+fn global_zero_duration_delay_resolves_on_first_poll() {
+    let mut fut = Box::pin(delay(Duration::ZERO));
+    let waker = Waker::from(Arc::new(CountingWaker(AtomicUsize::new(0))));
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
+}
+
+#[test]
+fn queue_empty_returns_idle_and_preemption_flag_reflects_head() {
+    let base = Instant::now();
+    let mut queue = TimerQueue::new();
+    assert!(matches!(queue.poll_due(base), NextAction::Idle));
+
+    let s1 = new_state();
+    let s2 = new_state();
+    let s3 = new_state();
+    assert!(queue.push(base + Duration::from_millis(100), s1));
+    assert!(
+        !queue.push(base + Duration::from_millis(200), s2),
+        "later deadline must not signal preemption"
+    );
+    assert!(
+        queue.push(base + Duration::from_millis(20), s3),
+        "earlier deadline must signal preemption"
+    );
+}
+
+#[test]
+fn queue_keeps_cancelled_entry_behind_active_head_and_complete_suppresses_wake() {
+    let base = Instant::now();
+    let mut queue = TimerQueue::new();
+
+    let active = new_state();
+    let cancelled = new_state();
+    cancelled.lock().expect("lock").cancelled = true;
+    queue.push(base + Duration::from_millis(10), Arc::clone(&active));
+    queue.push(base + Duration::from_millis(20), Arc::clone(&cancelled));
+
+    match queue.poll_due(base) {
+        NextAction::Wait(wait) => assert_eq!(wait, Duration::from_millis(10)),
+        _ => panic!("expected Wait(10ms) for active head"),
+    }
+
+    match queue.poll_due(base + Duration::from_millis(25)) {
+        NextAction::Fire(due) => {
+            assert_eq!(due.len(), 2);
+            let waker = Waker::from(Arc::new(CountingWaker(AtomicUsize::new(0))));
+            active.lock().expect("lock").waker = Some(waker.clone());
+            cancelled.lock().expect("lock").waker = Some(waker);
+            assert!(active.lock().expect("lock").complete().is_some());
+            assert!(
+                cancelled.lock().expect("lock").complete().is_none(),
+                "cancelled state must suppress wake extraction"
+            );
+        }
+        _ => panic!("expected Fire for due entries"),
+    }
+}
+
+#[test]
+fn timer_preempts_long_wait_and_handles_concurrent_burst() {
+    let timer = Timer::default();
+    let long_delay = timer.delay(Duration::from_secs(30));
+    let short_delay = timer.delay(Duration::from_millis(15));
+    assert_eq!(timer.pending_count(), 2);
+
+    let start = Instant::now();
+    futures::executor::block_on(short_delay);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "earlier delay must preempt an existing 30s wait"
+    );
+    drop(long_delay);
+
+    let burst_count = 64usize;
+    let completed = Arc::new(AtomicUsize::new(0));
+    let futs: Vec<_> = (0..burst_count)
+        .map(|i| {
+            let d = timer.delay(Duration::from_millis(((burst_count - i) % 10 + 1) as u64));
+            let completed = Arc::clone(&completed);
+            async move {
+                d.await;
+                completed.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .collect();
+    futures::executor::block_on(futures::future::join_all(futs));
+    assert_eq!(completed.load(Ordering::SeqCst), burst_count);
+    assert_eq!(timer.pending_count(), 0);
+}

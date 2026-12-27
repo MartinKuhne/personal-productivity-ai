@@ -245,3 +245,20 @@ fn test_sticky_scroll_skips_child_update_when_offscreen_and_not_dragging() {
         "visible sticky scroll must forward events to child update"
     );
 }
+
+#[test]
+fn test_scrollbar_geometry_zero_viewport_or_bounds_and_non_overflowing_drag() {
+    let empty_bounds = Rectangle::new(Point::ORIGIN, Size::new(0.0, 0.0));
+    let normal_vp = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+    assert!(scrollbar_geometry(empty_bounds, 800.0, 0.0, normal_vp).is_none());
+
+    let normal_bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+    let zero_vp = Rectangle::new(Point::ORIGIN, Size::new(0.0, 0.0));
+    assert!(scrollbar_geometry(normal_bounds, 800.0, 0.0, zero_vp).is_none());
+
+    // When content fits within track width, drag offset always clamps to 0.
+    assert_eq!(
+        offset_for_thumb_drag(120.0, 0.0, normal_bounds, 100.0, 300.0),
+        0.0
+    );
+}

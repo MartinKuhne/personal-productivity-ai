@@ -137,3 +137,151 @@ fn pointer_press_area_emits_moves_and_release_only_when_capturing() {
     let messages: Vec<TestMsg> = sim.into_messages().collect();
     assert_eq!(messages, vec![TestMsg::Moved(moved), TestMsg::Released]);
 }
+
+#[test]
+fn cursor_slot_handles_zero_negative_extreme_and_non_finite_coords() {
+    let slot = CursorSlot::default();
+    assert_eq!(slot.get(), None);
+
+    for pt in [
+        Point::new(0.0, 0.0),
+        Point::new(-1.0, -999.5),
+        Point::new(f32::MAX, f32::MIN),
+        Point::new(1e20, -1e20),
+    ] {
+        slot.set(Some(pt));
+        assert_eq!(slot.get(), Some(pt), "finite point {pt:?} must round-trip");
+    }
+
+    for invalid in [
+        Point::new(10.0, f32::NAN),
+        Point::new(f32::NEG_INFINITY, 0.0),
+        Point::new(0.0, f32::INFINITY),
+        Point::new(f32::NAN, f32::NEG_INFINITY),
+    ] {
+        slot.set(Some(invalid));
+        assert_eq!(
+            slot.get(),
+            None,
+            "non-finite point {invalid:?} must collapse to None"
+        );
+    }
+}
+
+#[test]
+fn cursor_tracker_falls_back_to_event_position_when_cursor_unavailable() {
+    let slot = CursorSlot::new();
+    let root: Element<'_, TestMsg> = cursor_tracker(fill_box(), slot.clone()).into();
+    let mut sim = Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(200.0, 120.0),
+        root,
+    );
+
+    let fallback = Point::new(77.0, 33.0);
+    // Without sim.point_at(...), cursor is Unavailable; event.position must be recorded.
+    let _ = sim.simulate([Event::Mouse(mouse::Event::CursorMoved {
+        position: fallback,
+    })]);
+    assert_eq!(slot.get(), Some(fallback));
+    assert!(sim.into_messages().next().is_none());
+}
+
+#[test]
+fn pointer_press_area_ignores_press_and_release_outside_bounds() {
+    let root: Element<'_, TestMsg> = pointer_press_area(fill_box())
+        .on_press(TestMsg::Left)
+        .on_right_press(TestMsg::Right)
+        .on_move_when(false, TestMsg::Moved)
+        .on_release(TestMsg::Released)
+        .into();
+
+    let mut sim = Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(400.0, 400.0),
+        root,
+    );
+
+    let outside = Point::new(300.0, 300.0);
+    sim.point_at(outside);
+    let _ = sim.simulate([
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+    ]);
+
+    let messages: Vec<TestMsg> = sim.into_messages().collect();
+    assert!(
+        messages.is_empty(),
+        "events outside bounds must emit zero messages, got {messages:?}"
+    );
+}
+
+#[test]
+fn pointer_press_area_on_press_all_and_capture_release_outside_bounds() {
+    let root: Element<'_, TestMsg> = pointer_press_area(fill_box())
+        .on_press(TestMsg::Right)
+        .on_press_all(|p| vec![TestMsg::Moved(p), TestMsg::Left(p)])
+        .on_move_when(true, TestMsg::Moved)
+        .on_release(TestMsg::Released)
+        .into();
+
+    let mut sim = Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(400.0, 400.0),
+        root,
+    );
+
+    let inside = Point::new(20.0, 30.0);
+    sim.point_at(inside);
+    let _ = sim.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    ))]);
+
+    let outside = Point::new(350.0, 350.0);
+    sim.point_at(outside);
+    let _ = sim.simulate([Event::Mouse(mouse::Event::ButtonReleased(
+        mouse::Button::Left,
+    ))]);
+
+    let messages: Vec<TestMsg> = sim.into_messages().collect();
+    assert_eq!(
+        messages,
+        vec![
+            TestMsg::Moved(inside),
+            TestMsg::Left(inside),
+            TestMsg::Released,
+        ],
+        "on_press_all must supersede on_press and release must fire outside while capturing"
+    );
+}
+
+#[test]
+fn pointer_press_area_respects_inner_capture_and_interaction_bounds() {
+    let inner = pointer_press_area(fill_box())
+        .on_press(TestMsg::Right)
+        .interaction(mouse::Interaction::Pointer);
+    let outer: Element<'_, TestMsg> = pointer_press_area(inner)
+        .on_press(TestMsg::Left)
+        .interaction(mouse::Interaction::Grab)
+        .into();
+
+    let mut sim = Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(200.0, 120.0),
+        outer,
+    );
+
+    let pt = Point::new(50.0, 50.0);
+    sim.point_at(pt);
+    let _ = sim.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    ))]);
+
+    let messages: Vec<TestMsg> = sim.into_messages().collect();
+    assert_eq!(
+        messages,
+        vec![TestMsg::Right(pt)],
+        "inner widget capturing press must prevent outer handler from firing"
+    );
+}

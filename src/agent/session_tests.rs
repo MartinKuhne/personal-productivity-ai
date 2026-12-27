@@ -322,6 +322,43 @@ fn test_debug_entries_capped_at_500_fifo() {
     assert_eq!(mgr.debug_revision(), total as u64 + 1);
 }
 
+#[test]
+fn test_debug_entries_monotonic_eviction_across_multiple_bursts_and_empty_clear() {
+    let mut mgr = make_session();
+    let rev0 = mgr.debug_revision();
+    mgr.clear_debug_entries();
+    assert_eq!(mgr.debug_revision(), rev0 + 1);
+
+    for i in 0..505 {
+        mgr.push_debug_entry(AgentDebugEntry {
+            turn: i,
+            timestamp: chrono::Local::now(),
+            kind: DebugEntryKind::Outgoing,
+            summary: format!("Burst1 {i}"),
+            content: None,
+            row_type: DebugEntryRow::Entry,
+        });
+    }
+    assert_eq!(mgr.state.debug_entries.len(), 500);
+    assert_eq!(mgr.state.debug_evicted, 5);
+    assert_eq!(mgr.state.debug_entries[0].turn, 5);
+
+    for i in 505..525 {
+        mgr.push_debug_entry(AgentDebugEntry {
+            turn: i,
+            timestamp: chrono::Local::now(),
+            kind: DebugEntryKind::Incoming,
+            summary: format!("Burst2 {i}"),
+            content: Some(serde_json::json!({ "turn": i })),
+            row_type: DebugEntryRow::Entry,
+        });
+    }
+    assert_eq!(mgr.state.debug_entries.len(), 500);
+    assert_eq!(mgr.state.debug_evicted, 25);
+    assert_eq!(mgr.state.debug_entries[0].turn, 25);
+    assert_eq!(mgr.state.debug_entries[499].turn, 524);
+}
+
 /// T035: Uuid session identity — verifies `current_session_id` is set
 /// on each `submit_prompt` call and is a valid `Uuid`. Uses
 /// `Bus<AgentEvent>` since the agent no longer publishes on `tx_gui`.

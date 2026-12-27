@@ -1276,3 +1276,65 @@ fn log_virtual_window_slices_10k_rows_to_viewport_and_overscan() {
     assert!(top_mid > 0.0);
     assert!(bottom_mid > 0.0);
 }
+
+#[test]
+fn log_virtual_window_boundaries_empty_one_end_and_zero_viewport() {
+    let (r0, t0, b0) = super::log_virtual_window(0, None);
+    assert_eq!(r0, 0..0);
+    assert_eq!((t0, b0), (0.0, 0.0));
+
+    let (r1, t1, b1) = super::log_virtual_window(
+        1,
+        Some(ScrollSnapshot {
+            offset_y: 0.0,
+            viewport_height: 0.0,
+            content_height: 24.0,
+        }),
+    );
+    assert_eq!(r1, 0..1);
+    assert_eq!((t1, b1), (0.0, 0.0));
+
+    let (r_end, t_end, b_end) = super::log_virtual_window(
+        10_000,
+        Some(ScrollSnapshot {
+            offset_y: 1e9,
+            viewport_height: 300.0,
+            content_height: 220_000.0,
+        }),
+    );
+    assert!(r_end.start <= r_end.end && r_end.end <= 10_000);
+    assert!(t_end >= 0.0);
+    assert_eq!(b_end, 0.0);
+}
+
+#[test]
+fn all_seven_log_categories_filter_and_unicode_search() {
+    let categories = [
+        LogCategory::Indexer,
+        LogCategory::Watcher,
+        LogCategory::PdfConverter,
+        LogCategory::ImageVision,
+        LogCategory::LlmTools,
+        LogCategory::Print,
+        LogCategory::Batch,
+    ];
+    let entries: Vec<BackgroundLogEntry> = categories
+        .iter()
+        .enumerate()
+        .map(|(i, &cat)| stamped(cat, &format!("café item {i}"), i as u32 + 1))
+        .collect();
+    let mut mgr = buffer_with(&entries);
+    mgr.show_background_logs = true;
+
+    for (i, &cat) in categories.iter().enumerate() {
+        mgr.filter_category = Some(cat);
+        mgr.search_text = format!("CAFÉ ITEM {i}");
+        let vm = BackgroundLogsViewModel::from_logs(&mgr);
+        assert_eq!(vm.entries.len(), 1, "expected 1 hit for {cat:?}");
+        assert_eq!(vm.entries[0].category, cat);
+    }
+
+    mgr.filter_category = None;
+    mgr.search_text = "nonexistent_needle".to_string();
+    assert!(BackgroundLogsViewModel::from_logs(&mgr).entries.is_empty());
+}

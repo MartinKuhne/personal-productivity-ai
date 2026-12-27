@@ -347,6 +347,19 @@ fn test_table_widget_builds_for_an_empty_model() {
 }
 
 #[test]
+fn test_table_widget_borrowed_empty_and_unicode_cells() {
+    let empty = solve(&[], 500.0);
+    let _elem_empty = table_widget_borrowed(&empty, 0);
+
+    let unicode = vec![
+        vec![cell("日本語"), cell("🎉 Status")],
+        vec![cell("café naïve"), cell("100%")],
+    ];
+    let model = solve(&unicode, 400.0);
+    let _elem_unicode = table_widget_borrowed(&model, 1);
+}
+
+#[test]
 fn test_cell_element_builds_for_present_and_absent_cells() {
     let model = solve(&grid(2, 2), 1000.0);
     let present = &model.rows[1][0];

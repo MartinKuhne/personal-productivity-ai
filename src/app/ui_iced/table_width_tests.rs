@@ -1807,3 +1807,74 @@ fn test_measure_fira_sans_batch_and_batched_solver_match_per_token() {
     );
     assert_eq!(batch, single);
 }
+
+#[test]
+fn test_fira_sans_shaper_evicts_past_8192_entries() {
+    let mut shaper = FiraSansShaper::new();
+    let size_bits = 14.0_f32.to_bits();
+    for i in 0..(FIRA_SANS_WIDTH_CACHE_CAPACITY + 64) {
+        shaper.insert(size_bits, &format!("k{i}"), i as f32);
+    }
+    assert!(shaper.cached_entries <= FIRA_SANS_WIDTH_CACHE_GENERATION_CAPACITY);
+    // Earliest entry from generation 0 has been rotated out completely.
+    assert_eq!(shaper.lookup(size_bits, "k0"), None);
+    // Most recent entry remains live.
+    let last = format!("k{}", FIRA_SANS_WIDTH_CACHE_CAPACITY + 63);
+    assert_eq!(
+        shaper.lookup(size_bits, &last),
+        Some((FIRA_SANS_WIDTH_CACHE_CAPACITY + 63) as f32)
+    );
+}
+
+#[test]
+fn test_measure_fira_sans_batch_empty_and_degenerate_sizes() {
+    assert!(measure_fira_sans_batch(&[]).is_empty());
+    let widths = measure_fira_sans_batch(&[
+        ("hello", Font::DEFAULT, 0.0),
+        ("hello", Font::DEFAULT, -5.0),
+        ("hello", Font::DEFAULT, f32::NAN),
+        ("hello", Font::DEFAULT, f32::INFINITY),
+        ("日本語 🎉", Font::DEFAULT, 14.0),
+        ("日本語 🎉", Font::DEFAULT, 20.0),
+    ]);
+    assert_eq!(widths[0], 0.0);
+    assert_eq!(widths[1], 0.0);
+    assert_eq!(widths[2], 0.0);
+    assert_eq!(widths[3], 0.0);
+    assert!(widths[4].is_finite() && widths[4] > 0.0);
+    assert!(widths[5] > widths[4]);
+}
+
+#[test]
+fn test_measure_cell_mixed_variants_and_table_padding_helpers() {
+    let measurer = fake_measurer();
+    let mixed = vec![
+        InlineElem::Text("日本語 ".to_string(), TextStyle::default()),
+        InlineElem::Text(
+            "fn".to_string(),
+            TextStyle {
+                code: true,
+                ..Default::default()
+            },
+        ),
+        InlineElem::SoftBreak,
+        InlineElem::Link("https://x.test".to_string(), "docs".to_string()),
+        InlineElem::Html("<b>!</b>".to_string()),
+        InlineElem::Image("a.png".to_string()),
+    ];
+    let (max, min, tokens) = measurer.measure_cell(&mixed);
+    assert!(max >= min && min > 0.0);
+    assert!(tokens.token_widths.len() >= 3);
+
+    let p = TablePadding::default();
+    assert_eq!(p, TablePadding::ZERO);
+    let dirty = TablePadding {
+        top: -2.0,
+        bottom: 3.0,
+        left: 4.0,
+        right: -1.0,
+    };
+    let clean = dirty.sanitised();
+    assert_eq!(clean.horizontal(), 4.0);
+    assert_eq!(clean.vertical(), 3.0);
+}

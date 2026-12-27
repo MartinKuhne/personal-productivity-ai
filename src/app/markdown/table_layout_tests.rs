@@ -409,3 +409,62 @@ fn test_table_layout_waterfill_ratio_skips_breakpoints_and_solves() {
     assert!(!layout.needs_horizontal_scroll);
     assert!((layout.total_width - 180.0).abs() < 1e-2);
 }
+
+#[test]
+fn test_table_layout_all_five_strategies_on_unicode_and_emoji_table() {
+    let measurer = MockMeasurer {
+        char_width: 10.0,
+        space_width: 6.0,
+        line_height: 20.0,
+    };
+    let ast = vec![
+        vec![vec![text_elem("日本語")], vec![text_elem("Status 🚀")]],
+        vec![
+            vec![text_elem("longer prose cell with multiple tokens")],
+            vec![text_elem("OK 🎉")],
+        ],
+    ];
+    let strategies = [
+        DeficitStrategy::ProportionalToSlack,
+        DeficitStrategy::BreakpointWaterFill,
+        DeficitStrategy::WaterFillRatio,
+        DeficitStrategy::LagrangePenalty,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+    ];
+    for strategy in strategies {
+        let layout = TableLayoutBuilder::new(&measurer, 260.0, strategy)
+            .with_spacing(10.0, 2.0)
+            .build(&ast);
+        assert!(!layout.needs_horizontal_scroll, "strategy={strategy:?}");
+        assert!(
+            (layout.total_width - 260.0).abs() < 1e-2,
+            "strategy={strategy:?} total_width={}",
+            layout.total_width
+        );
+        assert!(layout.total_height >= 40.0, "strategy={strategy:?}");
+    }
+}
+
+#[test]
+fn test_table_layout_empty_rows_and_single_column_exact_fit() {
+    let measurer = MockMeasurer {
+        char_width: 10.0,
+        space_width: 5.0,
+        line_height: 18.0,
+    };
+    let empty_rows: Vec<Vec<Vec<InlineElem>>> = vec![vec![], vec![]];
+    let empty_layout =
+        TableLayoutBuilder::new(&measurer, 300.0, DeficitStrategy::HybridMinPenaltyWaterFill)
+            .build(&empty_rows);
+    assert!(empty_layout.rows.is_empty());
+    assert_eq!(empty_layout.total_width, 0.0);
+
+    let one_col = vec![vec![vec![text_elem("exact")]]];
+    let exact =
+        TableLayoutBuilder::new(&measurer, 50.0, DeficitStrategy::HybridMinPenaltyWaterFill)
+            .with_spacing(10.0, 2.0)
+            .build(&one_col);
+    assert!(!exact.needs_horizontal_scroll);
+    assert_eq!(exact.rows[0][0].width, 50.0);
+    assert_eq!(exact.total_width, 50.0);
+}

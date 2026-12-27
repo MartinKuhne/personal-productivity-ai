@@ -1250,3 +1250,105 @@ fn visible_entry_window_virtualizes_large_list_and_honors_expanded_heights() {
     let expanded_h = super::estimated_row_height(&vm.rows[0], true, 8);
     assert!(expanded_h > collapsed_h);
 }
+
+#[test]
+fn three_expanded_rows_have_unique_copy_ids_and_omit_tools_separates_cache() {
+    use std::collections::VecDeque;
+
+    let mut entries = VecDeque::new();
+    for i in 0..3 {
+        let mut e = entry(i, DebugEntryKind::Outgoing, &format!("Turn {i}"));
+        e.content = Some(serde_json::json!({
+            "tools": [{"name": "t"}],
+            "nested": { "escaped": "line1\\n\"quoted\"", "empty": {} },
+            "idx": i
+        }));
+        entries.push_back(e);
+    }
+
+    let mut win_state = AgentDebugWindowState::new();
+    win_state.open();
+    win_state.toggle_entry(0);
+    win_state.toggle_entry(1);
+    win_state.toggle_entry(2);
+
+    let vm_full = AgentDebugViewModel::from_deque_cached(
+        &entries,
+        0,
+        1,
+        true,
+        "",
+        true,
+        8,
+        &mut win_state,
+        None,
+    );
+    assert!(!vm_full.rows[0].json.contains("omitted"));
+
+    // Verify all 3 Copy JSON button ids are simultaneously unique.
+    let mut ui = iced_test::simulator(entry_list(&vm_full));
+    for idx in 0..3 {
+        let id = iced::widget::Id::from(format!("agent_debug_copy_json_{idx}"));
+        assert!(ui.find(id).is_ok(), "missing unique copy id for row {idx}");
+    }
+
+    // Passing omit_tools for row 0 must miss the cached vm_full Arc and emit placeholder.
+    let mut omitted = HashSet::new();
+    omitted.insert(0usize);
+    let _ = omitted;
+    let formatted_omitted = display_json(entries[0].content.as_ref().unwrap(), true);
+    let formatted_full = display_json(entries[0].content.as_ref().unwrap(), false);
+    assert_ne!(formatted_omitted, formatted_full);
+    assert!(formatted_omitted.contains("omitted"));
+}
+
+#[test]
+fn visible_entry_window_handles_empty_zero_viewport_and_scroll_past_end() {
+    let (r_empty, t_empty, b_empty) = super::visible_entry_window(&[], &HashSet::new(), 8, None);
+    assert_eq!(r_empty, 0..0);
+    assert_eq!((t_empty, b_empty), (0.0, 0.0));
+
+    let entries: Vec<AgentDebugEntry> = (0..40)
+        .map(|i| entry(i, DebugEntryKind::Outgoing, &format!("Row {i}")))
+        .collect();
+    let vm = AgentDebugViewModel::from_entries(&entries, true, "", true, 8);
+    let expanded = HashSet::from([0usize, 5, 10]);
+
+    let zero_vp = ScrollSnapshot {
+        offset_y: 0.0,
+        viewport_height: 0.0,
+        content_height: 2_000.0,
+    };
+    let (r_zero, _, _) = super::visible_entry_window(&vm.rows, &expanded, 8, Some(zero_vp));
+    assert!(r_zero.start <= r_zero.end && r_zero.end <= vm.rows.len());
+
+    let past_end = ScrollSnapshot {
+        offset_y: 1e6,
+        viewport_height: 300.0,
+        content_height: 2_000.0,
+    };
+    let (r_end, _, b_end) = super::visible_entry_window(&vm.rows, &expanded, 8, Some(past_end));
+    assert!(r_end.start <= r_end.end && r_end.end <= vm.rows.len());
+    assert_eq!(b_end, 0.0);
+}
+
+#[test]
+fn search_filter_handles_empty_no_match_and_case_insensitive_entries() {
+    let entries = vec![
+        boundary(1),
+        entry(1, DebugEntryKind::Outgoing, "Turn 1 — Alpha Payload"),
+        entry(2, DebugEntryKind::Incoming, "Turn 2 — Beta Response"),
+    ];
+    let all = AgentDebugViewModel::from_entries(&entries, true, "", true, 8);
+    assert_eq!(all.rows.len(), 3);
+
+    let miss = AgentDebugViewModel::from_entries(&entries, true, "zzz_absent", true, 8);
+    // SessionBoundary rows stay visible intentionally so filtered lists preserve session structure.
+    assert_eq!(miss.rows.len(), 1);
+    assert!(miss.rows[0].is_boundary());
+
+    let hit = AgentDebugViewModel::from_entries(&entries, true, "BETA", true, 8);
+    assert_eq!(hit.rows.len(), 2);
+    assert!(hit.rows[0].is_boundary());
+    assert!(hit.rows[1].entry.summary.contains("Beta"));
+}

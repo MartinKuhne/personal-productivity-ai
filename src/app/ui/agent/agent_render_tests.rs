@@ -1090,3 +1090,26 @@ fn test_format_result_generic_search_fallbacks() {
         "a bare array payload is counted directly"
     );
 }
+
+#[test]
+fn test_format_tool_result_value_all_json_variants() {
+    let variants = [
+        serde_json::Value::Null,
+        serde_json::Value::Bool(true),
+        serde_json::Value::Bool(false),
+        serde_json::json!(42),
+        serde_json::json!(3.5),
+        serde_json::json!("short"),
+        serde_json::Value::String("x".repeat(200)),
+        serde_json::json!([1, 2, "three"]),
+        serde_json::json!({}),
+        serde_json::json!({"nested": {"ok": true}}),
+    ];
+    for val in variants {
+        let out = format_tool_result_value("custom_tool", &val);
+        assert!(
+            out.contains("custom_tool"),
+            "tool name must appear in formatted output for {val:?}: {out:?}"
+        );
+    }
+}
