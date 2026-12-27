@@ -254,6 +254,118 @@ pub fn from_layout(layout: &TableLayout, palette: Palette) -> TableModel {
     }
 }
 
+/// Stable horizontal-scroll widget id for the `table_index`-th markdown table.
+#[must_use]
+pub fn table_scroll_id(table_index: usize) -> iced::widget::Id {
+    iced::widget::Id::from(format!("md_table_hscroll_{table_index}"))
+}
+
+/// Renders a solved table borrowing all header and body cells directly from
+/// `model` — passing lightweight `0..body_rows.len()` row indices into
+/// `iced::widget::table` so no row or cell data is cloned per frame.
+///
+/// Assigns a stable [`StickyHorizontalScroll`] id derived from `table_index`.
+#[must_use]
+pub fn table_widget_borrowed<'a>(
+    model: &'a TableModel,
+    table_index: usize,
+) -> Element<'a, Message> {
+    let palette = Palette::fastmd_dark();
+
+    let grid = grid_element_borrowed(model);
+    let framed: Element<'a, Message> = match grid {
+        Some(grid) if model.needs_horizontal_scroll => StickyHorizontalScroll::new(grid, palette)
+            .id(table_scroll_id(table_index))
+            .into(),
+        Some(grid) => grid,
+        None => Space::new().height(0.0).into(),
+    };
+
+    container(framed)
+        .width(if model.needs_horizontal_scroll {
+            Length::Fill
+        } else {
+            Length::Shrink
+        })
+        .style(move |_theme| container::Style {
+            border: iced::Border {
+                color: palette.border_strong,
+                width: TABLE_PERIMETER_WIDTH,
+                radius: 0.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Builds a zero-copy iced `Table` using lightweight `usize` row indices and
+/// borrowing `&'a TableModel` directly inside column closures.
+fn grid_element_borrowed<'a>(model: &'a TableModel) -> Option<Element<'a, Message>> {
+    if model.column_count() == 0 {
+        return None;
+    }
+
+    let body_rows = model.body_rows();
+    let columns = (0..model.column_count())
+        .map(|col_index| {
+            let width = column_length(model.column_widths.get(col_index).copied().unwrap_or(0.0));
+            let header = model.header_row().and_then(|row| row.get(col_index));
+            table::column(
+                cell_element_borrowed(header, false, width),
+                move |row_index: usize| {
+                    let striped = TableModel::is_striped(row_index);
+                    let cell = body_rows.get(row_index).and_then(|row| row.get(col_index));
+                    cell_element_borrowed(cell, striped, width)
+                },
+            )
+            .width(width)
+        })
+        .collect::<Vec<_>>();
+
+    let grid = table::table(columns, 0..body_rows.len())
+        .padding_x(CELL_PADDING_X)
+        .padding_y(CELL_PADDING_Y)
+        .separator_x(0.0)
+        .separator_y(0.0)
+        .width(if model.needs_horizontal_scroll {
+            scroll_width(model)
+        } else {
+            Length::Shrink
+        });
+
+    Some(grid.into())
+}
+
+/// Renders one cell borrowing spans directly from `cell`.
+#[must_use]
+pub fn cell_element_borrowed<'a>(
+    cell: Option<&'a TableCellModel>,
+    striped: bool,
+    column: Length,
+) -> Element<'a, Message> {
+    let palette = Palette::fastmd_dark();
+    let spans: &'a [SpanModel] = cell.map_or(&[][..], |cell| cell.spans.as_slice());
+
+    let content: Element<'a, Message> = if spans.is_empty() {
+        text("").size(BODY_SIZE).into()
+    } else {
+        super::inline::rich_text_element_borrowed(spans, None)
+    };
+
+    container(content)
+        .width(column)
+        .height(if spans.is_empty() {
+            Length::Fixed(EMPTY_CELL_HEIGHT)
+        } else {
+            Length::Shrink
+        })
+        .style(move |_theme| container::Style {
+            background: striped.then_some(Background::Color(palette.surface_variant)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
 /// Renders a solved table.
 ///
 /// The framed block is always allocated; an empty model renders an empty
@@ -269,6 +381,9 @@ pub fn table_widget(model: &TableModel) -> Element<'static, Message> {
         // Use `StickyHorizontalScroll` so the horizontal scrollbar stays pinned
         // to the bottom edge of the visible viewport even when a tall table's
         // bottom extends below the document viewer fold.
+        // Note: the legacy `'static` wrapper leaves `.id(...)` unset until
+        // Stage 2B migrates `view.rs` and `update_tests.rs` to
+        // `table_widget_borrowed` (which assigns `table_scroll_id(table_index)`).
         Some(grid) if model.needs_horizontal_scroll => {
             StickyHorizontalScroll::new(grid, palette).into()
         }

@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::markdown::Document;
 use crate::markdown::model::ToCEntry;
 
 /// Cached tab strip data to avoid rebuilding the tab bar every frame.
@@ -72,6 +73,17 @@ pub struct Tabs {
     pub loaded_path: Option<PathBuf>,
     pub current_yaml: Option<serde_norway::Value>,
     pub current_markdown: String,
+    /// Parsed document snapshot shared via [`Arc`] so render caches, heading
+    /// lookup, and find counting reuse parsed [`RenderEvent`](crate::markdown::RenderEvent)s
+    /// without re-parsing `current_markdown`.
+    document: Option<Arc<Document>>,
+    /// Monotonically increasing revision counter bumped whenever the active
+    /// document content changes via [`Self::set_current_document`],
+    /// [`Self::set_current_markdown`], [`Self::clear_content`], or detected
+    /// direct mutation of [`Self::current_markdown`].
+    doc_revision: u64,
+    /// Hash of `current_markdown` when [`Self::document`] was last synced.
+    synced_markdown_hash: Option<u64>,
     pub tabs: Vec<PathBuf>,
     tabs_set: HashSet<PathBuf>,
     pub toc: Vec<ToCEntry>,
@@ -98,12 +110,23 @@ pub struct Tabs {
     toc_cache: Option<(u64, Arc<Vec<ToCEntry>>)>,
 }
 
+/// Computes a fast non-cryptographic hash of a markdown string for drift checks.
+fn hash_markdown(markdown: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    markdown.len().hash(&mut hasher);
+    markdown.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Tabs {
     pub fn new() -> Self {
         Self {
             loaded_path: None,
             current_yaml: None,
             current_markdown: String::new(),
+            document: None,
+            doc_revision: 0,
+            synced_markdown_hash: None,
             tabs: Vec::new(),
             tabs_set: HashSet::new(),
             toc: Vec::new(),
@@ -113,6 +136,97 @@ impl Tabs {
             tab_strip_cache: TabStripCache::default(),
             heading_ids_cache: None,
             toc_cache: None,
+        }
+    }
+
+    /// Returns the active parsed [`Document`] when one is synced with
+    /// [`Self::current_markdown`].
+    #[must_use]
+    pub fn current_document(&self) -> Option<&Arc<Document>> {
+        let doc = self.document.as_ref()?;
+        if let Some(synced_hash) = self.synced_markdown_hash
+            && hash_markdown(&self.current_markdown) != synced_hash
+        {
+            return None;
+        }
+        Some(doc)
+    }
+
+    /// Returns the monotonic revision counter for the active document, or
+    /// `None` when no document, markdown body, or loaded path is present.
+    #[must_use]
+    pub fn current_doc_revision(&self) -> Option<u64> {
+        if self.document.is_some()
+            || !self.current_markdown.is_empty()
+            || self.loaded_path.is_some()
+        {
+            Some(self.doc_revision)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the monotonic revision counter even when empty.
+    #[must_use]
+    pub fn doc_revision(&self) -> u64 {
+        self.doc_revision
+    }
+
+    /// Installs a parsed [`Document`] as the active document, keeping
+    /// [`Self::current_markdown`] and [`Self::current_yaml`] in sync and
+    /// advancing [`Self::doc_revision`] unless the exact same `Arc` and
+    /// document revision are already installed.
+    pub fn set_current_document(&mut self, doc: Arc<Document>) {
+        if let Some(existing) = self.document.as_ref()
+            && Arc::ptr_eq(existing, &doc)
+            && existing.revision() == doc.revision()
+            && self.synced_markdown_hash == Some(hash_markdown(&self.current_markdown))
+        {
+            return;
+        }
+
+        self.current_yaml = doc.yaml().cloned();
+        let body = doc.body().to_owned();
+        let body_hash = hash_markdown(&body);
+        self.current_markdown = body;
+        self.document = Some(doc);
+        self.synced_markdown_hash = Some(body_hash);
+        self.doc_revision = self.doc_revision.wrapping_add(1).max(1);
+        self.invalidate_heading_ids_cache();
+    }
+
+    /// Replaces [`Self::current_markdown`] while keeping the monotonic
+    /// [`Self::doc_revision`] and cached [`Document`] in sync for callers that
+    /// have not yet migrated to [`Self::set_current_document`].
+    ///
+    /// Preserves any existing [`Self::current_yaml`] value.
+    pub fn set_current_markdown(&mut self, markdown: String) {
+        if self.current_markdown == markdown && self.document.is_some() {
+            return;
+        }
+        let body_hash = hash_markdown(&markdown);
+        self.document = if markdown.is_empty() {
+            None
+        } else {
+            Some(Arc::new(Document::new(markdown.clone())))
+        };
+        self.current_markdown = markdown;
+        self.synced_markdown_hash = (!self.current_markdown.is_empty()).then_some(body_hash);
+        self.doc_revision = self.doc_revision.wrapping_add(1).max(1);
+        self.invalidate_heading_ids_cache();
+    }
+
+    /// Clears the cached [`Document`] and bumps [`Self::doc_revision`] if
+    /// [`Self::current_markdown`] was mutated directly bypassing
+    /// [`Self::set_current_document`] / [`Self::set_current_markdown`].
+    pub fn sync_document_if_stale(&mut self) {
+        if let Some(synced_hash) = self.synced_markdown_hash
+            && hash_markdown(&self.current_markdown) != synced_hash
+        {
+            self.document = None;
+            self.synced_markdown_hash = None;
+            self.doc_revision = self.doc_revision.wrapping_add(1).max(1);
+            self.invalidate_heading_ids_cache();
         }
     }
 
@@ -266,9 +380,7 @@ impl Tabs {
     /// The centre panel uses this handle to pass the ids to the renderer
     /// without copying the vector every frame.
     pub fn heading_ids_arc(&mut self) -> Arc<Vec<String>> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.current_markdown.hash(&mut hasher);
-        let content_hash = hasher.finish();
+        let content_hash = hash_markdown(&self.current_markdown);
 
         // Check if cached version is valid
         let cache_valid = matches!(&self.heading_ids_cache, Some((cached_hash, _)) if *cached_hash == content_hash);
@@ -279,9 +391,15 @@ impl Tabs {
             let mut heading_seen: HashMap<String, usize> = HashMap::new();
             let mut heading_ids = Vec::new();
 
-            // Parse markdown to find headings - reuse the parser.
-            let events = crate::markdown::parse_markdown_to_events(&self.current_markdown);
-            for event in &events {
+            // Reuse pre-parsed events from `self.document` when synced to avoid re-parsing.
+            let parsed_fallback;
+            let events = if let Some(doc) = self.current_document() {
+                doc.events()
+            } else {
+                parsed_fallback = crate::markdown::parse_markdown_to_events(&self.current_markdown);
+                parsed_fallback.as_slice()
+            };
+            for event in events {
                 if let crate::markdown::RenderEvent::Heading { level: _, elems } = event {
                     let text = crate::markdown::heading_plain_text(elems);
                     let trimmed = text.trim();
@@ -340,9 +458,17 @@ impl Tabs {
     }
 
     pub fn clear_content(&mut self) {
+        let had_content = self.loaded_path.is_some()
+            || self.document.is_some()
+            || !self.current_markdown.is_empty();
         self.loaded_path = None;
         self.current_yaml = None;
         self.current_markdown = String::new();
+        self.document = None;
+        self.synced_markdown_hash = None;
+        if had_content {
+            self.doc_revision = self.doc_revision.wrapping_add(1).max(1);
+        }
         self.toc.clear();
         self.scroll_to_header_id = None;
         self.scroll_to_search = None;

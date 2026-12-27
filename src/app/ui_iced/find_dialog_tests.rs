@@ -477,3 +477,41 @@ fn test_document_render_cache_invalidates_on_find_query_and_active_match_changes
     assert_eq!(state.document_cache.rebuild_count(), 4);
     assert!(scroll_target_indices(&state).is_empty());
 }
+
+#[test]
+fn test_find_dialog_from_app_cached_reuses_document_events_and_cache() {
+    use crate::markdown::Document;
+    use crate::ui::find_dialog::FindMatchCache;
+    use std::sync::Arc;
+
+    let mut app = FastMdApp::empty_state(AppConfig::default());
+    let doc = Arc::new(Document::new(SAMPLE_DOC.to_string()));
+    app.orchestrator.tabs.loaded_path = Some(PathBuf::from("sample.md"));
+    app.orchestrator.tabs.set_current_document(doc);
+    app.orchestrator.dialogs.find_dialog_open = true;
+    app.orchestrator.dialogs.find_query = "target".to_string();
+
+    let mut cache = FindMatchCache::new();
+    let vm1 = FindDialogViewModel::from_app_cached(&app, false, &mut cache);
+    assert_eq!(vm1.total_matches, 4);
+    assert_eq!(cache.recompute_count(), 1);
+    assert_eq!(cache.matching_blocks().len(), 4);
+
+    // Repeating with unchanged document revision + query hits the cache.
+    let vm2 = FindDialogViewModel::from_app_cached(&app, true, &mut cache);
+    assert_eq!(vm2.total_matches, 4);
+    assert!(vm2.shift_held);
+    assert_eq!(cache.recompute_count(), 1);
+
+    // from_app also matches cleanly using Arc<Document> events.
+    let vm_direct = FindDialogViewModel::from_app(&app, false);
+    assert_eq!(vm_direct.total_matches, 4);
+
+    // Moving to a new document revision recomputes.
+    app.orchestrator
+        .tabs
+        .set_current_document(Arc::new(Document::new("# Only target\n".to_string())));
+    let vm3 = FindDialogViewModel::from_app_cached(&app, false, &mut cache);
+    assert_eq!(vm3.total_matches, 1);
+    assert_eq!(cache.recompute_count(), 2);
+}

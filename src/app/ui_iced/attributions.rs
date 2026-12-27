@@ -94,6 +94,8 @@
 //!
 //! Unit tests live in the sibling `attributions_tests.rs` sidecar.
 
+use std::sync::{Arc, OnceLock};
+
 use iced::widget::{container, mouse_area, rich_text, scrollable, table, text, text::Span};
 use iced::{Alignment, Element, Length, Padding};
 
@@ -117,24 +119,39 @@ pub const ATTRIBUTIONS_LIST_ID: &str = "attributions_list_scroll";
 
 /// A snapshot of the third-party attribution catalog.
 ///
-/// The entries are copied out of the compile-time catalog once, at
-/// snapshot time, so the view holds its own data and cannot be surprised
-/// mid-frame. `Attribution`'s fields are all `&'static str`, so the copy
-/// is cheap and no allocation outlives the snapshot's data.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The entries are stored behind `Arc<[Attribution]>` so repeating
+/// [`Self::from_catalog`] is an O(1) reference-count bump backed by a
+/// `OnceLock`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttributionsViewModel {
-    entries: Vec<Attribution>,
+    entries: Arc<[Attribution]>,
+}
+
+impl Default for AttributionsViewModel {
+    fn default() -> Self {
+        Self {
+            entries: Arc::from([]),
+        }
+    }
+}
+
+/// Process-cached slice of [`DIRECT_DEPENDENCIES`].
+fn cached_catalog() -> &'static Arc<[Attribution]> {
+    static CATALOG: OnceLock<Arc<[Attribution]>> = OnceLock::new();
+    CATALOG.get_or_init(|| Arc::from(DIRECT_DEPENDENCIES.to_vec()))
 }
 
 impl AttributionsViewModel {
     /// Snapshots the reused catalog ([`DIRECT_DEPENDENCIES`]) in its
     /// existing order.
     ///
+    /// Repeated calls are O(1) (shared via `OnceLock<Arc<[Attribution]>>`).
+    ///
     /// Purity: pure — reads a `&'static` constant.
     #[must_use]
     pub fn from_catalog() -> Self {
         Self {
-            entries: DIRECT_DEPENDENCIES.to_vec(),
+            entries: Arc::clone(cached_catalog()),
         }
     }
 
@@ -142,7 +159,9 @@ impl AttributionsViewModel {
     /// and any future alternative catalog use.
     #[must_use]
     pub fn with_entries(entries: Vec<Attribution>) -> Self {
-        Self { entries }
+        Self {
+            entries: Arc::from(entries),
+        }
     }
 
     /// The rows to render, in render order.

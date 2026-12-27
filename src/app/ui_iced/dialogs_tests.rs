@@ -1242,3 +1242,50 @@ fn the_punish_matrix_covers_every_reason_reachable_from_a_name_field() {
         );
     }
 }
+
+#[test]
+fn move_virtual_window_bounds_large_destination_lists() {
+    use crate::ui_iced::logs::ScrollSnapshot;
+
+    assert_eq!(move_virtual_window(0, None), (0..0, 0.0, 0.0));
+
+    let (small, top, bottom) = move_virtual_window(3, None);
+    assert_eq!(small, 0..3);
+    assert_eq!(top, 0.0);
+    assert_eq!(bottom, 0.0);
+
+    let scroll = ScrollSnapshot {
+        offset_y: MOVE_ROW_HEIGHT * 40.0,
+        viewport_height: MOVE_ROW_HEIGHT * 5.0,
+        content_height: MOVE_ROW_HEIGHT * 200.0,
+    };
+    let (range, top, bottom) = move_virtual_window(200, Some(scroll));
+    assert!(
+        range.len() < 20,
+        "expected bounded move window, got {range:?}"
+    );
+    assert!(range.contains(&40));
+    assert!(top > 0.0);
+    assert!(bottom > 0.0);
+}
+
+#[test]
+fn move_virtual_window_handles_one_row_zero_viewport_and_scroll_past_end() {
+    use crate::ui_iced::logs::ScrollSnapshot;
+
+    let (r1, t1, b1) = move_virtual_window(1, None);
+    assert_eq!(r1, 0..1);
+    assert_eq!((t1, b1), (0.0, 0.0));
+
+    let (r_end, t_end, b_end) = move_virtual_window(
+        200,
+        Some(ScrollSnapshot {
+            offset_y: 1e9,
+            viewport_height: 0.0,
+            content_height: MOVE_ROW_HEIGHT * 200.0,
+        }),
+    );
+    assert!(r_end.start <= r_end.end && r_end.end <= 200);
+    assert!(t_end > 0.0);
+    assert_eq!(b_end, 0.0);
+}

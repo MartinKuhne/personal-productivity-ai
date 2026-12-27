@@ -48,10 +48,11 @@ fn agent_panel_builds_empty() {
 #[test]
 fn agent_panel_builds_with_conversation() {
     let mut vm = base_vm();
-    vm.turns.push(TranscriptTurn::User {
+    let turns = std::sync::Arc::make_mut(&mut vm.turns);
+    turns.push(TranscriptTurn::User {
         text: "what is this?".into(),
     });
-    vm.turns.push(TranscriptTurn::assistant(
+    turns.push(TranscriptTurn::assistant(
         "It is **a document**.\n\n```rust\nfn main() {}\n```",
     ));
     vm.thinking = "considering the request".to_string();

@@ -49,6 +49,70 @@ fn test_background_task_new_no_libraries() {
 }
 
 #[test]
+fn test_background_task_lag_does_not_drop_channel() {
+    let config = AppConfig::default();
+    let mut task = Task::new_for_test(config);
+    // Wait for initialization so worker events do not race our burst.
+    let _ = wait_for_finished(&task, 5);
+
+    // Flood past the 8192-event capacity without draining to force RecvError::Lagged.
+    for _ in 0..(BACKGROUND_EVENT_CAPACITY + 50) {
+        let _ = task.tx.send(FsEvent::FinishedWithoutWatcher.into());
+    }
+
+    // Send a sentinel event after the lag burst.
+    let sentinel_path = PathBuf::from("after-lag.md");
+    let _ = task.tx.send(
+        FsEvent::FileParsed {
+            path: sentinel_path.clone(),
+            tags: vec![],
+        }
+        .into(),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (saw_lag, saw_sentinel) = rt.block_on(async move {
+        let mut saw_lag = false;
+        let mut saw_sentinel = false;
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(
+                tokio::time::Duration::from_millis(200),
+                task.rx_background.recv(),
+            )
+            .await
+            {
+                Ok(Err(broadcast::error::RecvError::Lagged(count))) => {
+                    assert!(count >= 1);
+                    saw_lag = true;
+                }
+                Ok(Ok(BackgroundEvent::Fs(FsEvent::FileParsed { path, .. })))
+                    if path == sentinel_path =>
+                {
+                    saw_sentinel = true;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+        (saw_lag, saw_sentinel)
+    });
+    assert!(
+        saw_lag,
+        "overflowing the broadcast channel must surface RecvError::Lagged"
+    );
+    assert!(
+        saw_sentinel,
+        "BackgroundEvent delivery must continue after lag"
+    );
+}
+
+#[test]
 fn indexing_completion_continues_when_the_initial_tag_flush_fails() {
     let (event_tx, _) = broadcast::channel(8);
     let tx = BackgroundEventSender::new(event_tx);
@@ -722,4 +786,87 @@ fn test_task_spawns_workers_after_publish() {
     // alive and subscribed.
     let finished = wait_for_finished(&task, 5).is_some();
     assert!(finished, "task should finish after config arrives");
+}
+
+#[test]
+fn indexing_completion_with_successful_tag_flush_emits_no_degraded_log() {
+    let (event_tx, _) = broadcast::channel(8);
+    let tx = BackgroundEventSender::new(event_tx);
+    let mut events = tx.subscribe();
+    let mut watcher_started = false;
+
+    let tags_flushed = finish_initial_indexing(
+        || true,
+        &tx,
+        || {
+            watcher_started = true;
+            tx.send(FsEvent::Finished.into())
+                .expect("completion event should be delivered");
+        },
+    );
+
+    assert!(tags_flushed);
+    assert!(watcher_started);
+    assert!(matches!(
+        events.try_recv().expect("completion event"),
+        BackgroundEvent::Fs(FsEvent::Finished)
+    ));
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn rx_std_delivers_events_in_order_and_stops_on_sender_drop() {
+    let (event_tx, rx_broadcast) = broadcast::channel(8);
+    let task = Task {
+        tx: BackgroundEventSender::new(event_tx),
+        rx_background: rx_broadcast,
+        file_event_bus: Bus::new(),
+        dir_event_bus: Bus::new(),
+        finished_watcher: Arc::new(Mutex::new(None)),
+        #[cfg(feature = "vector-search")]
+        vector_search_service: Arc::new(crate::background::VectorSearchService::new()),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+
+    let rx = task.rx_std();
+    // Wait briefly so the bridge thread subscribes before publishing.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    task.tx
+        .send(
+            FsEvent::DirParsed {
+                path: PathBuf::from("first"),
+            }
+            .into(),
+        )
+        .expect("send first");
+    task.tx.send(FsEvent::Finished.into()).expect("send second");
+    drop(task);
+
+    let first = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("first event");
+    let second = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("second event");
+    assert!(matches!(
+        first,
+        BackgroundEvent::Fs(FsEvent::DirParsed { .. })
+    ));
+    assert!(matches!(second, BackgroundEvent::Fs(FsEvent::Finished)));
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
+
+#[test]
+fn rx_background_reports_closed_when_all_senders_drop() {
+    let (event_tx, mut rx_broadcast) = broadcast::channel::<BackgroundEvent>(8);
+    drop(event_tx);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let result = rt.block_on(rx_broadcast.recv());
+    assert!(matches!(result, Err(broadcast::error::RecvError::Closed)));
 }

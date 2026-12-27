@@ -203,93 +203,139 @@ pub fn heuristic_width(text: &str, font: Font, size: f32) -> f32 {
 /// name is asking for what the renderer actually paints.
 const FIRA_SANS_FAMILY_NAME: &str = "Fira Sans";
 
-/// Process-wide `cosmic-text` engine seeded from iced's own Fira Sans bytes.
+/// Process-wide `cosmic-text` engine seeded solely from iced's Fira Sans bytes.
 ///
-/// Built lazily with the same
-/// `FontSystem::new_with_fonts([fontdb::Source::Binary(..)])` construction
-/// iced uses (`iced_graphics-0.14.0/src/text.rs:118-131`), fed from
-/// `iced_graphics::text::FIRA_SANS_REGULAR` rather than a second copy of
-/// the font, so the measured face and the painted face cannot drift.
-///
-/// iced's own engine is reachable only through the global
-/// `iced_graphics::text::font_system()` `RwLock`, whose write lock the
-/// renderer holds while painting; taking it per row would put the reducer
-/// behind the renderer. This module therefore owns a second engine built
-/// from the same bytes.
-///
-/// `new_with_fonts` calls `db.load_system_fonts()` **before** adding the
-/// explicit source (`cosmic-text-0.15.0/src/font/system.rs:396-404`), so
-/// this engine — exactly like iced's own — also carries every font
-/// installed on the host (517 faces on the machine this was measured on).
-/// Fira Sans sits on top of that collection, which is why every
-/// measurement asks for the face by name instead of by generic family.
+/// Built lazily with `FontSystem::new_with_locale_and_db("en-US".into(), db)`
+/// over an isolated `fontdb::Database` containing only
+/// `iced_graphics::text::FIRA_SANS_REGULAR`. This avoids `new_with_fonts`'s
+/// full OS font-directory scan (hundreds of faces) on the UI thread while
+/// ensuring the measured face matches the bundled Fira Sans font byte-for-byte.
 ///
 /// The `Mutex` is required, not decorative: `cosmic_text::FontSystem`
 /// mutates its shaping and font caches in place, so it is `Send` but not
 /// `Sync` — the `static` below would not compile without it. A poisoned
 /// lock is treated as "no measurement available" and degrades to
 /// [`heuristic_width`] rather than reusing a possibly half-finished cache.
-/// Maximum total entries held in the Fira Sans width cache before clearing to
-/// bound memory usage across long sessions.
+///
+/// Maximum total entries held across both generations of the Fira Sans width
+/// cache before rotating out older entries.
 const FIRA_SANS_WIDTH_CACHE_CAPACITY: usize = 8192;
 
-/// Shared `cosmic-text` engine paired with a bounded `(size_bits -> text -> width)`
-/// memoization table so repeated cell tokens avoid re-running HarfBuzz shaping.
+/// Maximum entries held in each generation map (current + previous = capacity).
+const FIRA_SANS_WIDTH_CACHE_GENERATION_CAPACITY: usize = FIRA_SANS_WIDTH_CACHE_CAPACITY / 2;
+
+/// Shared `cosmic-text` engine paired with a reusable scratch buffer and a
+/// bounded 2-generation `(size_bits -> text -> width)` memoization table so
+/// repeated cell tokens avoid re-running HarfBuzz shaping or losing hot entries
+/// on eviction.
 struct FiraSansShaper {
     font_system: cosmic_text::FontSystem,
-    width_cache: std::collections::HashMap<u32, std::collections::HashMap<String, f32>>,
+    scratch_buffer: cosmic_text::Buffer,
+    scratch_size_bits: u32,
+    current_cache: std::collections::HashMap<u32, std::collections::HashMap<String, f32>>,
+    previous_cache: std::collections::HashMap<u32, std::collections::HashMap<String, f32>>,
     cached_entries: usize,
+    generation_capacity: usize,
 }
 
 impl FiraSansShaper {
     fn new() -> Self {
+        Self::with_generation_capacity(FIRA_SANS_WIDTH_CACHE_GENERATION_CAPACITY)
+    }
+
+    fn with_generation_capacity(generation_capacity: usize) -> Self {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_source(cosmic_text::fontdb::Source::Binary(Arc::new(
+            iced_graphics::text::FIRA_SANS_REGULAR,
+        )));
+        let font_system = cosmic_text::FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let default_size = TextMetrics::FASTMD.body_size;
+        let scratch_buffer =
+            cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(default_size, default_size));
         Self {
-            font_system: cosmic_text::FontSystem::new_with_fonts([
-                cosmic_text::fontdb::Source::Binary(Arc::new(
-                    iced_graphics::text::FIRA_SANS_REGULAR,
-                )),
-            ]),
-            width_cache: std::collections::HashMap::new(),
+            font_system,
+            scratch_buffer,
+            scratch_size_bits: default_size.to_bits(),
+            current_cache: std::collections::HashMap::new(),
+            previous_cache: std::collections::HashMap::new(),
             cached_entries: 0,
+            generation_capacity: generation_capacity.max(1),
+        }
+    }
+
+    fn lookup(&mut self, size_bits: u32, text: &str) -> Option<f32> {
+        if let Some(&cached) = self
+            .current_cache
+            .get(&size_bits)
+            .and_then(|by_text| by_text.get(text))
+        {
+            return Some(cached);
+        }
+
+        if let Some(&cached) = self
+            .previous_cache
+            .get(&size_bits)
+            .and_then(|by_text| by_text.get(text))
+        {
+            self.insert(size_bits, text, cached);
+            return Some(cached);
+        }
+
+        None
+    }
+
+    fn insert(&mut self, size_bits: u32, text: &str, width: f32) {
+        if self.cached_entries >= self.generation_capacity {
+            self.previous_cache = std::mem::take(&mut self.current_cache);
+            self.cached_entries = 0;
+        }
+        let by_text = self.current_cache.entry(size_bits).or_default();
+        if by_text.insert(text.to_owned(), width).is_none() {
+            self.cached_entries += 1;
         }
     }
 
     fn measure(&mut self, text: &str, size: f32) -> f32 {
         let size_bits = size.to_bits();
-        if let Some(&cached) = self
-            .width_cache
-            .get(&size_bits)
-            .and_then(|by_text| by_text.get(text))
-        {
+        if let Some(cached) = self.lookup(size_bits, text) {
             return cached;
         }
 
         // `Buffer::new_empty` leaves the wrap width unset, so nothing is
         // wrapped: every paragraph stays on one line and `shape_until_scroll`
         // shapes the whole buffer rather than a viewport slice.
-        let mut buffer = cosmic_text::Buffer::new_empty(cosmic_text::Metrics::new(size, size));
+        if self.scratch_size_bits != size_bits {
+            self.scratch_buffer
+                .set_metrics(&mut self.font_system, cosmic_text::Metrics::new(size, size));
+            self.scratch_size_bits = size_bits;
+        }
         let attrs =
             cosmic_text::Attrs::new().family(cosmic_text::Family::Name(FIRA_SANS_FAMILY_NAME));
-        buffer.set_text(
+        self.scratch_buffer.set_text(
             &mut self.font_system,
             text,
             &attrs,
             cosmic_text::Shaping::Advanced,
             None,
         );
-        let width = buffer.layout_runs().map(|run| run.line_w).sum::<f32>();
+        let width = self
+            .scratch_buffer
+            .layout_runs()
+            .map(|run| run.line_w)
+            .sum::<f32>();
 
-        if self.cached_entries >= FIRA_SANS_WIDTH_CACHE_CAPACITY {
-            self.width_cache.clear();
-            self.cached_entries = 0;
-        }
-        self.width_cache
-            .entry(size_bits)
-            .or_default()
-            .insert(text.to_owned(), width);
-        self.cached_entries += 1;
-
+        self.insert(size_bits, text, width);
         width
+    }
+
+    fn measure_font_width(&mut self, text: &str, font: Font, size: f32) -> f32 {
+        if text.is_empty() || !size.is_finite() || size <= 0.0 {
+            return 0.0;
+        }
+        if font.family == Family::Monospace {
+            return heuristic_width(text, font, size);
+        }
+        usable_width(self.measure(text, size), heuristic_width(text, font, size))
     }
 }
 
@@ -427,6 +473,49 @@ pub fn fira_sans_width(text: &str, font: Font, size: f32) -> f32 {
     )
 }
 
+/// Measures a batch of `(text, font, size)` requests under a single lock of
+/// the shared `FiraSansShaper` mutex.
+///
+/// Falls back to [`heuristic_width`] if the lock is poisoned.
+#[must_use]
+pub fn measure_fira_sans_batch(requests: &[(&str, Font, f32)]) -> Vec<f32> {
+    let Ok(mut shaper) = fira_sans_shaper().lock() else {
+        return requests
+            .iter()
+            .map(|&(text, font, size)| {
+                if text.is_empty() || !size.is_finite() || size <= 0.0 {
+                    0.0
+                } else {
+                    heuristic_width(text, font, size)
+                }
+            })
+            .collect();
+    };
+    requests
+        .iter()
+        .map(|&(text, font, size)| shaper.measure_font_width(text, font, size))
+        .collect()
+}
+
+/// Runs `f` with an [`IcedTextMeasurer`] backed by a single lock acquisition on
+/// the shared `FiraSansShaper`, avoiding per-token mutex locking.
+///
+/// Falls back to [`IcedTextMeasurer::heuristic`] if the lock is poisoned.
+pub fn with_fira_sans_measurer<R>(
+    metrics: TextMetrics,
+    f: impl FnOnce(&IcedTextMeasurer<'_>) -> R,
+) -> R {
+    let Ok(shaper) = fira_sans_shaper().lock() else {
+        let fallback = IcedTextMeasurer::heuristic(metrics);
+        return f(&fallback);
+    };
+    let cell = std::cell::RefCell::new(shaper);
+    let width_of =
+        |text: &str, font: Font, size: f32| cell.borrow_mut().measure_font_width(text, font, size);
+    let measurer = IcedTextMeasurer::new(&width_of, metrics);
+    f(&measurer)
+}
+
 /// The sizes the adapter measures and lays out at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextMetrics {
@@ -451,6 +540,7 @@ impl TextMetrics {
 pub struct IcedTextMeasurer<'a> {
     width_of: &'a dyn Fn(&str, Font, f32) -> f32,
     metrics: TextMetrics,
+    use_fira_batch: bool,
 }
 
 impl<'a> IcedTextMeasurer<'a> {
@@ -461,7 +551,22 @@ impl<'a> IcedTextMeasurer<'a> {
     /// available; [`heuristic_width`] is the default.
     #[must_use]
     pub fn new(width_of: &'a dyn Fn(&str, Font, f32) -> f32, metrics: TextMetrics) -> Self {
-        Self { width_of, metrics }
+        Self {
+            width_of,
+            metrics,
+            use_fira_batch: false,
+        }
+    }
+
+    /// Builds a measurer backed by [`fira_sans_width`] that acquires the
+    /// shared shaper lock once per table in [`solve_table_layout`].
+    #[must_use]
+    pub fn fira_sans(metrics: TextMetrics) -> Self {
+        Self {
+            width_of: &fira_sans_width,
+            metrics,
+            use_fira_batch: true,
+        }
     }
 
     /// Builds the default measurer: the deterministic
@@ -471,6 +576,7 @@ impl<'a> IcedTextMeasurer<'a> {
         Self {
             width_of: &heuristic_width,
             metrics,
+            use_fira_batch: false,
         }
     }
 
@@ -665,7 +771,16 @@ pub fn solve_table_layout(
     measurer: &IcedTextMeasurer<'_>,
 ) -> TableLayout {
     let pad = padding.sanitised();
-    TableLayoutBuilder::new(measurer, solver_available_width(available_width), strategy)
+    let avail = solver_available_width(available_width);
+    if measurer.use_fira_batch {
+        return with_fira_sans_measurer(measurer.metrics, |batched| {
+            TableLayoutBuilder::new(batched, avail, strategy)
+                .with_padding(pad.horizontal(), pad.vertical())
+                .with_spacing(COLUMN_SPACING, ROW_SPACING)
+                .build(cells)
+        });
+    }
+    TableLayoutBuilder::new(measurer, avail, strategy)
         .with_padding(pad.horizontal(), pad.vertical())
         .with_spacing(COLUMN_SPACING, ROW_SPACING)
         .build(cells)

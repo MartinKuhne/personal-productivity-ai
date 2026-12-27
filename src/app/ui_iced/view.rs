@@ -37,7 +37,7 @@ use crate::markdown::table_width::DeficitStrategy;
 use crate::ui::theme::Palette;
 use crate::ui_iced::about::about_card;
 use crate::ui_iced::agent::agent_panel;
-use crate::ui_iced::app::{AppState, OverlayLayer, TooltipId};
+use crate::ui_iced::app::{AppState, OverlayLayer, TooltipId, band1_order};
 use crate::ui_iced::batch_dialog::{BatchDialogViewModel, batch_modal};
 use crate::ui_iced::dialogs::dialog_card;
 use crate::ui_iced::editor::editor_modal;
@@ -45,15 +45,16 @@ use crate::ui_iced::find_dialog::FindDialogViewModel;
 use crate::ui_iced::layout;
 use crate::ui_iced::message::{LayoutMessage, Message, MovableCard};
 use crate::ui_iced::overlay::modal_centered;
-use crate::ui_iced::panels::center::{VIEWER_PADDING, center_panel_rendered};
+use crate::ui_iced::panels::center::{VIEWER_PADDING, center_panel_rendered_virtual};
 use crate::ui_iced::panels::left::left_panel;
 use crate::ui_iced::panels::right::{
     TOC_ROW_RIGHT_PAD_PIXELS, TOC_ROW_VERTICAL_PAD_PIXELS, toc_indent_pixels,
 };
 use crate::ui_iced::panels::top::top_bar;
+use crate::ui_iced::pointer_area::cursor_tracker;
 use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
-use crate::ui_iced::render::{RenderContext, render_cached_document, render_document};
-use crate::ui_iced::table_width::{IcedTextMeasurer, TextMetrics, fira_sans_width};
+use crate::ui_iced::render::{RenderContext, render_cached_document_virtual, render_document};
+use crate::ui_iced::table_width::{IcedTextMeasurer, TextMetrics};
 use hoarfrost::surface::tooltip::{TooltipAnchor, TooltipStyle};
 use hoarfrost::token::color::Palette as ProPalette;
 use hoarfrost::token::typography::{self, TypeRung};
@@ -61,7 +62,7 @@ use hoarfrost::widget::button::ButtonVariant;
 use hoarfrost::widget::button_widget::Button;
 use iced::Length;
 use iced::Size;
-use iced::widget::{column, container, mouse_area, scrollable, stack, text};
+use iced::widget::{Space, column, container, scrollable, stack, text};
 use std::path::PathBuf;
 
 /// Vertical gap between the layout bands, in logical pixels.
@@ -123,31 +124,35 @@ fn base_bands(state: &AppState) -> iced::Element<'_, Message> {
     ]
     .spacing(BAND_SPACING_PIXELS);
 
-    // MouseArea positions are relative to their own bounds. Tracking here,
-    // around the full-window content, gives context menus the same root-space
-    // coordinates that menu_overlay uses, regardless of pane or scroll offsets.
-    mouse_area(bands)
-        .on_move(|point| Message::Layout(LayoutMessage::CursorMoved { point }))
-        .into()
+    // CursorTracker records root-space pointer coordinates into the lock-free
+    // CursorSlot during Widget::update with zero published messages, giving
+    // context menus, dialogs, and tooltips exact coordinates without waking
+    // the Elm loop on idle mouse movement.
+    cursor_tracker(bands, state.overlay.cursor_slot.clone()).into()
 }
 
 /// The center pane body: always renders tabbed markdown views (open document
 /// or empty-state prompt).
 fn center_body(state: &AppState) -> iced::Element<'_, Message> {
     let document = state.models.center.has_tabs().then(|| document_body(state));
-    center_panel_rendered(&state.models.center, document)
+    center_panel_rendered_virtual(&state.models.center, document, |snapshot| {
+        Message::Layout(LayoutMessage::DocumentScrolled {
+            offset_y: snapshot.offset_y,
+            viewport_height: snapshot.viewport_height,
+        })
+    })
 }
 
 /// Builds a [`RenderContext`] from explicit document-rendering inputs, wiring
-/// the active table-wrap strategy, the real Fira Sans glyph measurer, and any
-/// active in-document find highlight state.
+/// the active table-wrap strategy, the single-lock Fira Sans glyph measurer,
+/// and any active in-document find highlight state.
 pub(crate) fn build_document_render_context<'a>(
     strategy: DeficitStrategy,
     loaded_path: Option<PathBuf>,
     find: &'a FindDialogViewModel,
 ) -> RenderContext<'a> {
     let mut ctx = RenderContext::new(strategy, loaded_path)
-        .with_measurer(IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD));
+        .with_measurer(IcedTextMeasurer::fira_sans(TextMetrics::FASTMD));
     if let Some(term) = find.active_search_term() {
         ctx = ctx.with_search(term).with_active_match(find.match_index);
     }
@@ -163,23 +168,41 @@ pub(crate) fn document_render_context(state: &AppState) -> RenderContext<'_> {
     build_document_render_context(strategy, tabs.loaded_path.clone(), &state.models.find)
 }
 
-/// The active document rendered through the markdown path
+/// The active document rendered through the zero-copy virtualized markdown path
 /// (front-matter table above the body, FTWA table solve, task checkboxes).
 ///
 /// Reuses [`AppState::document_cache`] whenever its key matches (`TBL-044`),
-/// avoiding markdown re-parsing and FTWA re-solving on every mouse movement.
-fn document_body(state: &AppState) -> iced::Element<'static, Message> {
+/// avoiding markdown re-parsing, FTWA re-solving, and per-frame string clones.
+fn document_body(state: &AppState) -> iced::Element<'_, Message> {
     let tabs = &state.app.orchestrator.tabs;
     let width = document_width(state);
     let ctx = document_render_context(state);
-    if let Some((front_matter_rows, blocks)) = state.document_cache.get_if_matching(
-        &tabs.current_markdown,
-        tabs.current_yaml.as_ref(),
-        tabs.loaded_path.as_ref(),
-        width,
-        &ctx,
-    ) {
-        return render_cached_document(front_matter_rows, blocks, &ctx);
+    let cached = tabs
+        .current_doc_revision()
+        .and_then(|rev| {
+            state
+                .document_cache
+                .get_if_matching_rev(rev, tabs.loaded_path.as_ref(), width, &ctx)
+        })
+        .or_else(|| {
+            state.document_cache.get_if_matching(
+                &tabs.current_markdown,
+                tabs.current_yaml.as_ref(),
+                tabs.loaded_path.as_ref(),
+                width,
+                &ctx,
+            )
+        });
+    if let Some((front_matter_rows, blocks)) = cached
+        && let Some(height_index) = state.document_cache.height_index()
+    {
+        return render_cached_document_virtual(
+            front_matter_rows,
+            blocks,
+            height_index,
+            state.overlay.doc_scroll,
+            &ctx,
+        );
     }
 
     let events = parse_markdown_to_events(&tabs.current_markdown);
@@ -279,23 +302,65 @@ fn toc_entry_button(entry: &ToCEntry) -> Button<'static, Message> {
     .with_tooltip(entry.title.clone())
 }
 
-/// The overlay host: the bands with every mounted floating window stacked
-/// above them, bottom-most first.
+/// The overlay host: `base_bands` at slot 0, fixed positional slots for every
+/// persistent overlay (using zero-size placeholders when closed so opening a
+/// sibling never shifts indices and wipes widget `Tree` state), and transient
+/// tail siblings (`gesture_capture_layer`, context menu, hamburger, tooltip).
 ///
-/// The tree/tab context menu and the top-bar hamburger are both rendered by
-/// the `hoarfrost` menu engine and appended as sibling layers immediately above
-/// `base_bands`, each with its own click-away blocker and solved card geometry.
-/// Keeping `base_bands` permanently at index `0` of the root `stack` preserves
-/// its iced widget `Tree` (cached shaped paragraphs and scroll offsets) across
-/// menu open/close transitions. Higher windows are stacked above them as
-/// full-screen overlays. The reducer keeps the two menus mutually exclusive, so
-/// at most one menu surface is live per frame.
+/// Band-1 movable cards (`Logs`, `AgentDebug`) are rendered in
+/// [`band1_order`] z-order so click-to-raise visually promotes the clicked card
+/// above the other. Transient menus (`ZBand::Menu`, escape rank 3) sit at the
+/// tail above modals (`ZBand::Modal`, rank 2) and Band-1 cards (rank 1).
 ///
 /// The tooltip subsystem (`UIF-ATOM-007`) mounts as a presentation layer above
 /// all z-bands — it is not a z-band itself and does not participate in escape
 /// handling. Dismissal is a pre-pass in the reducer.
 fn overlay_host(state: &AppState) -> iced::Element<'_, Message> {
-    let mut all = vec![base_bands(state)];
+    let [band1_bottom, band1_top] = band1_order(&state.overlay);
+    let is_mounted = |layer: OverlayLayer| match layer {
+        OverlayLayer::ContextMenu => state.overlay.context_menu.is_some(),
+        OverlayLayer::Editor => state.overlay.editor.is_some(),
+        OverlayLayer::Dialog => state.overlay.dialog.is_open(),
+        OverlayLayer::Logs => state.models.logs.visible,
+        OverlayLayer::AgentDebug => state.models.debug.visible,
+        OverlayLayer::FindDialog => state.models.find.open,
+        OverlayLayer::Tools => state.overlay.tools.is_open(),
+        OverlayLayer::Options => state.overlay.options.is_open(),
+        OverlayLayer::About => state.overlay.about.is_about(),
+        OverlayLayer::Batch => state.overlay.batch.is_open(),
+        OverlayLayer::AskQuestions => state.overlay.ask_questions.is_open(),
+    };
+    let slot = |layer: OverlayLayer| {
+        if is_mounted(layer) {
+            overlay_element(layer, state)
+        } else {
+            empty_slot()
+        }
+    };
+
+    // Fixed positional slots (indices 0..=10) keep every persistent overlay's
+    // widget `Tree` intact across sibling open/close transitions.
+    let mut all = vec![
+        base_bands(state),
+        slot(OverlayLayer::Editor),
+        slot(OverlayLayer::Dialog),
+        slot(band1_bottom),
+        slot(band1_top),
+        slot(OverlayLayer::FindDialog),
+        slot(OverlayLayer::Tools),
+        slot(OverlayLayer::Options),
+        slot(OverlayLayer::About),
+        slot(OverlayLayer::Batch),
+        slot(OverlayLayer::AskQuestions),
+    ];
+
+    // Tail sibling for active Band-1 drag/resize gesture capture so live cards
+    // never flip between framed and stacked tags when a gesture starts/ends.
+    if let Some(capturing_card) = capturing_movable_card(state) {
+        all.push(crate::ui_iced::movable_shell::gesture_capture_layer(
+            capturing_card,
+        ));
+    }
 
     if let Some(menu) = state.overlay.context_menu.as_ref() {
         all.extend(crate::ui_iced::context_menu::overlay_layers(
@@ -311,14 +376,6 @@ fn overlay_host(state: &AppState) -> iced::Element<'_, Message> {
         ));
     }
 
-    all.extend(
-        state
-            .mounted_layers()
-            .into_iter()
-            .filter(|layer| *layer != OverlayLayer::ContextMenu)
-            .map(|layer| overlay_element(layer, state)),
-    );
-
     // Tooltip presentation layer — mounted above all z-bands (`UIF-ATOM-007`).
     if let Some(tooltip_element) = tooltip_layer(state) {
         all.push(tooltip_element);
@@ -327,28 +384,37 @@ fn overlay_host(state: &AppState) -> iced::Element<'_, Message> {
     stack(all).into()
 }
 
+/// Returns the movable card currently holding pointer drag/resize capture, if any.
+fn capturing_movable_card(state: &AppState) -> Option<MovableCard> {
+    if state
+        .overlay
+        .logs_movable
+        .as_ref()
+        .is_some_and(|host| host.is_capturing())
+    {
+        return Some(MovableCard::Logs);
+    }
+    if state
+        .overlay
+        .debug_movable
+        .as_ref()
+        .is_some_and(|host| host.is_capturing())
+    {
+        return Some(MovableCard::AgentDebug);
+    }
+    None
+}
+
 /// Tooltip presentation layer — mounted above all z-bands (`UIF-ATOM-007`).
 ///
-/// This is a pure presentation layer, not a z-band. It renders the currently
-/// active tooltip (if any) using the Hoarfrost tooltip subsystem's styling and
-/// placement. The tooltip subsystem handles:
-/// - Hover delay (400ms pointer, 0ms keyboard focus)
-/// - Warm handoff (100ms window for cross-control immediate show)
-/// - Placement (below, left-aligned with flip/clamp)
-/// - Styling (surface.overlay fill, border.strong border, text.primary text)
+/// Pure presentation layer: reads the reducer-updated
+/// [`TooltipState::visible`](crate::ui_iced::app::TooltipState::visible) flag
+/// and [`OverlayState::live_cursor`](crate::ui_iced::app::OverlayState::live_cursor)
+/// instead of calling `TimeMs::now()` during `view()`.
 fn tooltip_layer(state: &AppState) -> Option<iced::Element<'_, Message>> {
     let tooltip = &state.overlay.tooltip;
     let active_tooltip = tooltip.active_tooltip?;
-    let now = hoarfrost::surface::tooltip::TimeMs::now();
-
-    // Check visibility for the active tooltip
-    let is_visible = match active_tooltip {
-        TooltipId::SearchTrigger => tooltip.search_trigger_controller.tick(now).is_visible(),
-        TooltipId::SearchClear => tooltip.search_clear_controller.tick(now).is_visible(),
-        TooltipId::ToolsError => tooltip.tools_error_controller.tick(now).is_visible(),
-    };
-
-    if !is_visible {
+    if !tooltip.visible {
         return None;
     }
 
@@ -369,7 +435,7 @@ fn tooltip_layer(state: &AppState) -> Option<iced::Element<'_, Message>> {
 
     // For now, use a simple anchored tooltip at cursor position
     // TODO: Proper anchor resolution from control layout
-    let cursor = state.overlay.cursor.unwrap_or(iced::Point::ORIGIN);
+    let cursor = state.overlay.live_cursor().unwrap_or(iced::Point::ORIGIN);
     let anchor = anchor.unwrap_or(TooltipAnchor::Pointer(cursor));
 
     // Measure card size (approximate)
@@ -508,19 +574,21 @@ fn movable_overlay_layer<'a>(
         return empty_layer();
     };
 
-    let framed = crate::ui_iced::overlay::movable_layer(build(host), host.geometry());
+    // Capture overlay lives as a tail sibling in `overlay_host` so live cards
+    // keep a stable widget `Tree` tag when a drag or resize begins/ends.
+    crate::ui_iced::overlay::movable_layer(build(host), host.geometry())
+}
 
-    if host.is_capturing() {
-        iced::widget::stack(vec![
-            framed,
-            crate::ui_iced::movable_shell::gesture_capture_layer(card),
-        ])
-        .width(iced::Length::Fill)
-        .height(iced::Length::Fill)
+/// Zero-size placeholder preserving fixed positional slots inside
+/// [`overlay_host`] without capturing pointer events.
+///
+/// Uses `Length::Shrink` rather than fixed `0×0` so iced's `Stack::push`
+/// retains every slot and `Tree::diff` never shifts sibling indices.
+fn empty_slot() -> iced::Element<'static, Message> {
+    container(Space::new())
+        .width(Length::Shrink)
+        .height(Length::Shrink)
         .into()
-    } else {
-        framed
-    }
 }
 
 /// An empty full-screen layer, standing in for a state the selector said was

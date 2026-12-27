@@ -99,12 +99,12 @@ pub const APP_VISUAL_SCOPE_PREFIXES: [&str; 1] = ["ui_iced/"];
 /// [`APP_ALLOW_LIST`] instead.
 pub const APP_GEOMETRY_CONSTANTS: &[SurfaceGeometryConstant] = &[
     SurfaceGeometryConstant {
-        file: "ui_iced/app.rs",
+        file: "ui_iced/app/boot.rs",
         name: "WINDOW_WIDTH_POINTS",
         spec: "§4.1 — Main Window `WINDOW_DEFAULT = 1000 x 700`, width",
     },
     SurfaceGeometryConstant {
-        file: "ui_iced/app.rs",
+        file: "ui_iced/app/boot.rs",
         name: "WINDOW_HEIGHT_POINTS",
         spec: "§4.1 — Main Window `WINDOW_DEFAULT = 1000 x 700`, height",
     },

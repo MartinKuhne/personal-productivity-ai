@@ -855,10 +855,12 @@ fn start_batch_uses_its_command_prompt_snapshot_not_dialog_state_or_disk() {
         concurrency: 1,
     };
 
-    orch.apply_user_command(crate::bus::events::user_command::UserCommand::StartBatch {
-        config,
-        prompt_text: "command-selected prompt text".to_string(),
-    });
+    orch.apply_user_command(crate::bus::events::user_command::UserCommand::StartBatch(
+        Box::new(crate::bus::events::user_command::StartBatchCommand {
+            config,
+            prompt_text: "command-selected prompt text".to_string(),
+        }),
+    ));
 
     assert!(
         orch.dialogs.batch_handle.is_some(),

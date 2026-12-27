@@ -19,7 +19,9 @@ use hoarfrost::widget::button_widget::Button;
 
 use crate::bus::events::user_command::UserCommand;
 use crate::ui::app::FastMdApp;
-use crate::ui::find_dialog::{count_document_matches, format_match_status};
+use crate::ui::find_dialog::{
+    FindMatchCache, count_document_matches, count_matches_in_events, format_match_status,
+};
 use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::Message;
@@ -99,16 +101,69 @@ impl FindDialogViewModel {
     /// Snapshots the find dialog state from `app` and the tracked `shift_held` modifier.
     ///
     /// Match counting is skipped while the dialog is closed so idle frames pay
-    /// no markdown-parsing cost.
+    /// no markdown-parsing cost. Reuses pre-parsed [`Document`](crate::markdown::Document)
+    /// events when synced on [`Tabs`](crate::ui::tabs::Tabs).
     #[must_use]
     pub fn from_app(app: &FastMdApp, shift_held: bool) -> Self {
         let dialogs = &app.orchestrator.dialogs;
-        let markdown = &app.orchestrator.tabs.current_markdown;
+        let tabs = &app.orchestrator.tabs;
+        let markdown = &tabs.current_markdown;
         let open = dialogs.find_dialog_open;
         let has_document = !markdown.is_empty();
         let query = dialogs.find_query.clone();
         let total_matches = if open && has_document && !query.trim().is_empty() {
-            count_document_matches(markdown, &query)
+            if let Some(doc) = tabs.current_document() {
+                count_matches_in_events(doc.events(), &query)
+            } else {
+                count_document_matches(markdown, &query)
+            }
+        } else {
+            0
+        };
+        let match_index = if total_matches == 0 {
+            0
+        } else {
+            dialogs.find_match_index.min(total_matches - 1)
+        };
+
+        Self {
+            open,
+            query,
+            match_index,
+            total_matches,
+            has_document,
+            shift_held,
+        }
+    }
+
+    /// Snapshots the find dialog state using a caller-owned [`FindMatchCache`]
+    /// so repeated `update()` calls reuse cached match counts and block indices
+    /// without re-parsing or re-scanning markdown.
+    #[must_use]
+    pub fn from_app_cached(app: &FastMdApp, shift_held: bool, cache: &mut FindMatchCache) -> Self {
+        let dialogs = &app.orchestrator.dialogs;
+        let tabs = &app.orchestrator.tabs;
+        let markdown = &tabs.current_markdown;
+        let open = dialogs.find_dialog_open;
+        let has_document = !markdown.is_empty();
+        let query = dialogs.find_query.clone();
+        let total_matches = if open && has_document && !query.trim().is_empty() {
+            if let Some(doc) = tabs.current_document() {
+                cache
+                    .get_or_compute_with_events(
+                        doc.events(),
+                        &query,
+                        tabs.current_doc_revision(),
+                        tabs.loaded_path.as_deref(),
+                        0,
+                        0,
+                    )
+                    .total_matches
+            } else {
+                cache
+                    .get_or_compute(markdown, &query, None, tabs.loaded_path.as_deref())
+                    .total_matches
+            }
         } else {
             0
         };

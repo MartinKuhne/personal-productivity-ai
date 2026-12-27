@@ -37,11 +37,9 @@
 //!
 //! # Not implemented
 //!
-//! * **Viewport culling.** Off-screen events are rendered in full. iced
-//!   `scrollable` virtualises nothing by itself, and culling needs live
-//!   scroll offsets that the pure view does not have.
 //! * **Scroll-to-target execution.** The pure layer still *marks* the
-//!   first block matching a search term ([`RenderBlock::scroll_to_me`]),
+//!   first block matching a search term ([`RenderBlock::scroll_to_me`]) and
+//!   computes prefix-sum offsets via [`BlockHeightIndex`],
 //!   but performing the scroll needs a `Task` against a `scrollable` `Id`,
 //!   which is reducer work.
 //! * **Column alignment.** GFM's `|:---|:--:|` row never reaches the
@@ -58,19 +56,27 @@ pub mod sticky_scroll;
 pub mod table;
 pub mod yaml;
 
+use crate::markdown::Document;
 use crate::markdown::model::{InlineElem, RenderEvent};
-use crate::markdown::table_width::DeficitStrategy;
+use crate::markdown::table_layout::TextMeasurer;
+use crate::markdown::table_width::{
+    Breakpoint, CellTokens, DeficitStrategy, compute_column_breakpoints,
+    first_wrap_column_breakpoint, ftwa,
+};
 use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::{Message, RenderMessage};
-use crate::ui_iced::table_width::TablePadding;
-use crate::ui_iced::table_width::{IcedTextMeasurer, TextMetrics};
+use crate::ui_iced::table_width::{
+    COLUMN_SPACING, IcedTextMeasurer, TablePadding, TextMetrics, solver_available_width,
+};
 use hoarfrost::token::{shape, space, typography};
 use hoarfrost::widget::toggle_model::CheckState;
 use hoarfrost::widget::toggle_widget::Checkbox;
 use iced::widget::{Column, Space, container, rule, text};
 use iced::{Alignment, Element, Length};
+use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use code::CodeBlockModel;
 use inline::SpanModel;
@@ -540,6 +546,453 @@ pub fn render_cached_document(
         .into()
 }
 
+/// Minimum number of rendered blocks before [`render_cached_document_virtual`]
+/// switches to prefix-sum viewport culling.
+pub const VIRTUALIZATION_BLOCK_THRESHOLD: usize = 120;
+
+/// Default document viewport height assumed before the scrollable reports live
+/// geometry, so first-frame and Tier-2 tests render a full initial window.
+const DEFAULT_DOC_VIEWPORT_HEIGHT: f32 = 800.0;
+
+/// Overscan margin (logical pixels) rendered above and below the visible
+/// viewport to keep scrolling smooth.
+const DOC_OVERSCAN_PX: f32 = 600.0;
+
+/// Estimated average characters per wrapped prose line for block height math.
+const ESTIMATED_CHARS_PER_LINE_FLOOR: usize = 24;
+
+/// Snapshot of the document viewer's vertical scroll position and viewport
+/// height, reported by `scrollable::on_scroll`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollSnapshot {
+    /// Current vertical scroll offset in logical pixels.
+    pub offset_y: f32,
+    /// Current visible height of the document viewport in logical pixels.
+    pub viewport_height: f32,
+}
+
+impl Default for ScrollSnapshot {
+    fn default() -> Self {
+        Self {
+            offset_y: 0.0,
+            viewport_height: DEFAULT_DOC_VIEWPORT_HEIGHT,
+        }
+    }
+}
+
+impl ScrollSnapshot {
+    /// Constructs a sanitized scroll snapshot (clamping negative or non-finite
+    /// values to safe defaults).
+    #[must_use]
+    pub fn new(offset_y: f32, viewport_height: f32) -> Self {
+        let safe_offset = if offset_y.is_finite() {
+            offset_y.max(0.0)
+        } else {
+            0.0
+        };
+        let safe_height = if viewport_height.is_finite() && viewport_height > 0.0 {
+            viewport_height
+        } else {
+            DEFAULT_DOC_VIEWPORT_HEIGHT
+        };
+        Self {
+            offset_y: safe_offset,
+            viewport_height: safe_height,
+        }
+    }
+
+    /// Returns the `[start_y, end_y]` window expanded by `overscan_px` on both
+    /// sides.
+    #[must_use]
+    pub fn visible_window(self, overscan_px: f32) -> (f32, f32) {
+        let overscan = if overscan_px.is_finite() {
+            overscan_px.max(0.0)
+        } else {
+            0.0
+        };
+        let start = (self.offset_y - overscan).max(0.0);
+        let end = self.offset_y + self.viewport_height + overscan;
+        (start, end)
+    }
+}
+
+/// Prefix-sum vertical height index over rendered document blocks for O(log N)
+/// viewport culling and scroll-to-block offset estimation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlockHeightIndex {
+    /// Cumulative top offsets of length `block_count + 1` (includes
+    /// [`BLOCK_SPACING`] gaps between adjacent blocks).
+    offsets: Vec<f32>,
+    /// Per-block estimated or measured height (excluding inter-block gap).
+    heights: Vec<f32>,
+    /// Height of the front-matter block above the body, when present.
+    front_matter_height: f32,
+}
+
+impl BlockHeightIndex {
+    /// Builds a prefix-sum index from `blocks` and optional front-matter rows.
+    #[must_use]
+    pub fn from_blocks(
+        front_matter_rows: &[yaml::YamlRowModel],
+        blocks: &[RenderBlock],
+        available_width: f32,
+    ) -> Self {
+        let front_matter_height = if front_matter_rows.is_empty() {
+            0.0
+        } else {
+            front_matter_rows.len() as f32 * (typography::BODY.line_height + yaml::YAML_ROW_SPACING)
+                + DOCUMENT_SPACING
+        };
+
+        let mut heights = Vec::with_capacity(blocks.len());
+        let mut offsets = Vec::with_capacity(blocks.len() + 1);
+        offsets.push(0.0);
+        let mut cursor = 0.0_f32;
+        for (idx, block) in blocks.iter().enumerate() {
+            let h = estimate_block_height(block, available_width);
+            heights.push(h);
+            cursor += h;
+            if idx + 1 < blocks.len() {
+                cursor += BLOCK_SPACING;
+            }
+            offsets.push(cursor);
+        }
+
+        Self {
+            offsets,
+            heights,
+            front_matter_height,
+        }
+    }
+
+    /// Number of indexed blocks.
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.heights.len()
+    }
+
+    /// Total estimated height of the document body (including front matter).
+    #[must_use]
+    pub fn total_height(&self) -> f32 {
+        self.front_matter_height + self.offsets.last().copied().unwrap_or(0.0)
+    }
+
+    /// Height reserved for the front-matter block above the body.
+    #[must_use]
+    pub fn front_matter_height(&self) -> f32 {
+        self.front_matter_height
+    }
+
+    /// Top Y offset of `index` relative to the start of the document body.
+    #[must_use]
+    pub fn block_top(&self, index: usize) -> f32 {
+        self.offsets.get(index).copied().unwrap_or(0.0)
+    }
+
+    /// Bottom Y offset of `index` relative to the start of the document body.
+    #[must_use]
+    pub fn block_bottom(&self, index: usize) -> f32 {
+        self.block_top(index) + self.heights.get(index).copied().unwrap_or(0.0)
+    }
+
+    /// Target scrollable Y offset to bring block `index` to the top of the
+    /// viewer (includes front-matter height).
+    #[must_use]
+    pub fn scroll_offset_for_block(&self, index: usize) -> f32 {
+        self.front_matter_height + self.block_top(index)
+    }
+
+    /// Updates the measured height of a single block and shifts subsequent
+    /// prefix-sum offsets accordingly.
+    pub fn update_measured_height(&mut self, index: usize, height: f32) {
+        if index >= self.heights.len() || !height.is_finite() || height < 0.0 {
+            return;
+        }
+        let delta = height - self.heights[index];
+        if delta.abs() <= f32::EPSILON {
+            return;
+        }
+        self.heights[index] = height;
+        for offset in &mut self.offsets[index + 1..] {
+            *offset = (*offset + delta).max(0.0);
+        }
+    }
+
+    /// Returns the half-open block index range overlapping `scroll` expanded by
+    /// `overscan_px` on both sides.
+    #[must_use]
+    pub fn visible_range(&self, scroll: ScrollSnapshot, overscan_px: f32) -> Range<usize> {
+        let count = self.heights.len();
+        if count == 0 {
+            return 0..0;
+        }
+
+        let (win_start, win_end) = scroll.visible_window(overscan_px);
+        let body_start = (win_start - self.front_matter_height).max(0.0);
+        let body_end = (win_end - self.front_matter_height).max(0.0);
+
+        let start = self
+            .heights
+            .iter()
+            .enumerate()
+            .position(|(i, h)| self.offsets[i] + *h >= body_start)
+            .unwrap_or(count.saturating_sub(1));
+
+        // Use binary search on `offsets` for O(log N) upper bound discovery.
+        let raw_end = self.offsets[..count].partition_point(|&top| top <= body_end);
+        let end = raw_end.max(start + 1).min(count);
+        start..end
+    }
+
+    /// Returns `(top_spacer_px, bottom_spacer_px)` representing blocks outside
+    /// `range`, excluding the inter-block gaps adjacent to the live window.
+    #[must_use]
+    pub fn spacers_for_range(&self, range: &Range<usize>) -> (f32, f32) {
+        let count = self.heights.len();
+        if count == 0 || range.start >= range.end {
+            return (0.0, 0.0);
+        }
+        let top = if range.start == 0 {
+            0.0
+        } else {
+            self.front_matter_height + (self.offsets[range.start] - BLOCK_SPACING).max(0.0)
+        };
+        let body_total = self.offsets[count];
+        let bottom = if range.end >= count {
+            0.0
+        } else {
+            (body_total - self.block_bottom(range.end - 1) - BLOCK_SPACING).max(0.0)
+        };
+        (top, bottom)
+    }
+}
+
+/// Estimates the rendered height (logical pixels) of one [`RenderBlock`] at
+/// `available_width` for prefix-sum virtualization.
+#[must_use]
+pub fn estimate_block_height(block: &RenderBlock, available_width: f32) -> f32 {
+    let width = available_width.max(120.0);
+    let chars_per_line =
+        ((width / (typography::BODY.size * 0.5)) as usize).max(ESTIMATED_CHARS_PER_LINE_FLOOR);
+
+    match &block.kind {
+        BlockKind::Heading { level, spans } => {
+            let line_h = heading::heading_size(*level) * 1.3;
+            let chars: usize = spans.iter().map(|s| s.text.chars().count()).sum();
+            let head_cpl = ((width / (heading::heading_size(*level) * 0.55)) as usize).max(16);
+            let lines = chars.div_ceil(head_cpl).max(1);
+            lines as f32 * line_h
+        }
+        BlockKind::Paragraph { spans, indent, .. } => {
+            let chars: usize = spans.iter().map(|s| s.text.chars().count()).sum();
+            let effective_width = (width - *indent as f32 * INDENT_UNIT).max(100.0);
+            let effective_cpl = ((effective_width / (typography::BODY.size * 0.5)) as usize)
+                .max(ESTIMATED_CHARS_PER_LINE_FLOOR);
+            let lines = chars.div_ceil(effective_cpl).max(1);
+            lines as f32 * typography::BODY.line_height
+        }
+        BlockKind::Code(model) => {
+            let line_count = model.content.lines().count().max(1);
+            let caption = if code::has_language_caption(model) {
+                typography::CAPTION.line_height + code::CODE_SPACING
+            } else {
+                0.0
+            };
+            caption
+                + line_count as f32 * code::CODE_RUNG.line_height
+                + 2.0 * code::CODE_PADDING
+                + 2.0 * code::CODE_BORDER_WIDTH
+        }
+        BlockKind::Table(model) => {
+            let rows = model.rows.len().max(1);
+            let scroll_reserve = if model.needs_horizontal_scroll {
+                sticky_scroll::SCROLLBAR_TRACK_RESERVE
+            } else {
+                0.0
+            };
+            let _ = chars_per_line;
+            rows as f32
+                * (typography::BODY.line_height + 2.0 * crate::ui_iced::table_width::CELL_PADDING_Y)
+                + scroll_reserve
+                + 2.0 * table::TABLE_PERIMETER_WIDTH
+        }
+        BlockKind::Spacer(amount) => (*amount).max(0.0),
+        BlockKind::Separator => SEPARATOR_WIDTH,
+    }
+}
+
+/// Renders a paragraph / list-item block borrowing span text directly from
+/// `spans` (`Cow::Borrowed`) to eliminate per-frame `String` clones.
+#[must_use]
+pub fn paragraph_block_borrowed<'a>(
+    spans: &'a [SpanModel],
+    indent: usize,
+    marker: Option<&ListMarker>,
+    task: Option<TaskCheckbox>,
+    ctx: &RenderContext<'_>,
+) -> Element<'a, Message> {
+    let mut row = iced::widget::Row::new()
+        .align_y(Alignment::Center)
+        .spacing(if task.is_some() {
+            TASK_CHECKBOX_SPACING
+        } else {
+            0.0
+        });
+
+    if indent > 0 {
+        row = row.push(Space::new().width(Length::Fixed(indent as f32 * INDENT_UNIT)));
+    }
+    if let Some(marker) = marker {
+        row = row.push(
+            text(marker.text())
+                .size(LIST_MARKER_SIZE)
+                .line_height(typography::BODY.iced_line_height())
+                .color(ctx.palette.text),
+        );
+    }
+    if let Some(task) = task {
+        let toggle = task_toggle_message(ctx.source_file.as_ref(), task, !task.checked);
+        let check_state = if task.checked {
+            CheckState::Checked
+        } else {
+            CheckState::Unchecked
+        };
+        let source_name = ctx
+            .source_file
+            .as_ref()
+            .map(|p| p.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown"))
+            .unwrap_or("inline");
+        let focus_id = format!("render.task.{}.{}", source_name, task.task_index);
+        let box_widget = match toggle {
+            Some(message) => {
+                Checkbox::standalone("", check_state, focus_id, move |_| Some(message.clone()))
+            }
+            None => Checkbox::standalone(
+                "",
+                check_state,
+                format!("render.task.{}.disabled", task.task_index),
+                |_| None,
+            ),
+        };
+        row = row.push(box_widget.with_palette(Palette::pro()));
+    }
+
+    row.push(inline::rich_text_block_borrowed(
+        spans,
+        ctx.source_file.as_deref(),
+    ))
+    .into()
+}
+
+/// Renders one block borrowing all text and table cells directly from `block`.
+#[must_use]
+pub fn render_block_borrowed<'a>(
+    block: &'a RenderBlock,
+    table_index: usize,
+    ctx: &RenderContext<'_>,
+) -> Element<'a, Message> {
+    match &block.kind {
+        BlockKind::Heading { spans, .. } => {
+            heading::heading_block_borrowed(spans, ctx.source_file.as_deref())
+        }
+        BlockKind::Paragraph {
+            spans,
+            indent,
+            marker,
+            task,
+        } => paragraph_block_borrowed(spans, *indent, marker.as_ref(), *task, ctx),
+        BlockKind::Code(model) => code::code_block_borrowed(model),
+        BlockKind::Table(model) => table::table_widget_borrowed(model, table_index),
+        BlockKind::Spacer(amount) => Space::new().height(*amount).into(),
+        BlockKind::Separator => rule::horizontal(SEPARATOR_WIDTH).into(),
+    }
+}
+
+/// Renders pre-solved front-matter rows and document blocks borrowing directly
+/// from the cached slices with zero per-frame `String` or table-cell clones.
+#[must_use]
+pub fn render_cached_document_borrowed<'a>(
+    front_matter_rows: &'a [yaml::YamlRowModel],
+    blocks: &'a [RenderBlock],
+    ctx: &RenderContext<'_>,
+) -> Element<'a, Message> {
+    let mut children: Vec<Element<'a, Message>> = Vec::with_capacity(2);
+    if !front_matter_rows.is_empty() {
+        children.push(yaml::yaml_block_borrowed(front_matter_rows));
+    }
+    let mut table_index = 0usize;
+    let body_items = blocks.iter().map(|block| {
+        let idx = table_index;
+        if matches!(block.kind, BlockKind::Table(_)) {
+            table_index += 1;
+        }
+        render_block_borrowed(block, idx, ctx)
+    });
+    children.push(
+        Column::with_children(body_items)
+            .spacing(BLOCK_SPACING)
+            .width(Length::Fill)
+            .into(),
+    );
+
+    container(Column::with_children(children).spacing(DOCUMENT_SPACING))
+        .width(Length::Fill)
+        .into()
+}
+
+/// Renders pre-solved front-matter rows and blocks using zero-copy borrowing
+/// and prefix-sum viewport culling when `blocks.len() > VIRTUALIZATION_BLOCK_THRESHOLD`.
+#[must_use]
+pub fn render_cached_document_virtual<'a>(
+    front_matter_rows: &'a [yaml::YamlRowModel],
+    blocks: &'a [RenderBlock],
+    height_index: &BlockHeightIndex,
+    scroll: ScrollSnapshot,
+    ctx: &RenderContext<'_>,
+) -> Element<'a, Message> {
+    if blocks.len() <= VIRTUALIZATION_BLOCK_THRESHOLD {
+        return render_cached_document_borrowed(front_matter_rows, blocks, ctx);
+    }
+
+    let range = height_index.visible_range(scroll, DOC_OVERSCAN_PX);
+    let (top_spacer, bottom_spacer) = height_index.spacers_for_range(&range);
+
+    let mut table_index = blocks[..range.start]
+        .iter()
+        .filter(|b| matches!(b.kind, BlockKind::Table(_)))
+        .count();
+
+    let mut body_children: Vec<Element<'a, Message>> = Vec::with_capacity(range.len() + 2);
+    if top_spacer > 0.0 {
+        body_children.push(Space::new().height(top_spacer).into());
+    }
+    for block in &blocks[range.clone()] {
+        let idx = table_index;
+        if matches!(block.kind, BlockKind::Table(_)) {
+            table_index += 1;
+        }
+        body_children.push(render_block_borrowed(block, idx, ctx));
+    }
+    if bottom_spacer > 0.0 {
+        body_children.push(Space::new().height(bottom_spacer).into());
+    }
+
+    let mut children: Vec<Element<'a, Message>> = Vec::with_capacity(2);
+    if range.start == 0 && !front_matter_rows.is_empty() {
+        children.push(yaml::yaml_block_borrowed(front_matter_rows));
+    }
+    children.push(
+        Column::with_children(body_children)
+            .spacing(BLOCK_SPACING)
+            .width(Length::Fill)
+            .into(),
+    );
+
+    container(Column::with_children(children).spacing(DOCUMENT_SPACING))
+        .width(Length::Fill)
+        .into()
+}
+
 /// Renders a whole document: front-matter block (when present) above the
 /// markdown body.
 ///
@@ -560,59 +1013,641 @@ pub fn render_document(
     render_cached_document(&front_matter_rows, &blocks, ctx)
 }
 
-#[derive(Debug)]
-struct CachedDocumentEntry {
-    markdown: String,
-    front_matter: Option<serde_norway::Value>,
-    loaded_path: Option<PathBuf>,
-    strategy: DeficitStrategy,
-    available_width_bits: u32,
-    search_term: Option<String>,
-    active_match_index: usize,
-    front_matter_rows: Vec<yaml::YamlRowModel>,
-    blocks: Vec<RenderBlock>,
+/// Quantizes a viewport width into 1px buckets for Layer 2 cache keys so
+/// sub-pixel layout jitter does not trigger redundant FTWA re-solves.
+#[must_use]
+pub fn width_bucket_px(available_width: f32) -> u32 {
+    if !available_width.is_finite() || available_width <= 0.0 {
+        0
+    } else {
+        available_width.round() as u32
+    }
 }
 
-impl CachedDocumentEntry {
-    fn matches(
+/// Pre-measured, width-independent FTWA inputs for one markdown table.
+struct PreMeasuredTable {
+    n_cols: usize,
+    max_w: Vec<f32>,
+    min_w: Vec<f32>,
+    sum_max: f32,
+    sum_min: f32,
+    cell_tokens_per_col: Vec<Vec<CellTokens>>,
+    space_w: f32,
+    standard_breakpoints: Option<Vec<Vec<Breakpoint>>>,
+    first_wrap_breakpoints: Option<Vec<Vec<Breakpoint>>>,
+}
+
+impl std::fmt::Debug for PreMeasuredTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreMeasuredTable")
+            .field("n_cols", &self.n_cols)
+            .field("max_w", &self.max_w)
+            .field("min_w", &self.min_w)
+            .field("sum_max", &self.sum_max)
+            .field("sum_min", &self.sum_min)
+            .field("space_w", &self.space_w)
+            .field("has_standard_bps", &self.standard_breakpoints.is_some())
+            .field("has_first_wrap_bps", &self.first_wrap_breakpoints.is_some())
+            .finish()
+    }
+}
+
+impl PreMeasuredTable {
+    fn from_cells(
+        cells: &[Vec<Vec<InlineElem>>],
+        padding_h: f32,
+        measurer: &IcedTextMeasurer<'_>,
+    ) -> Self {
+        let n_cols = cells.iter().map(|row| row.len()).max().unwrap_or(0);
+        if n_cols == 0 {
+            return Self {
+                n_cols: 0,
+                max_w: Vec::new(),
+                min_w: Vec::new(),
+                sum_max: 0.0,
+                sum_min: 0.0,
+                cell_tokens_per_col: Vec::new(),
+                space_w: 0.0,
+                standard_breakpoints: None,
+                first_wrap_breakpoints: None,
+            };
+        }
+
+        let mut max_w = vec![0.0_f32; n_cols];
+        let mut min_w = vec![0.0_f32; n_cols];
+        let mut cell_tokens_per_col: Vec<Vec<CellTokens>> = vec![Vec::new(); n_cols];
+
+        for row in cells {
+            for (j, cell) in row.iter().enumerate() {
+                let (cell_max, cell_min, tokens) = measurer.measure_cell(cell);
+                if cell_max > max_w[j] {
+                    max_w[j] = cell_max;
+                }
+                if cell_min > min_w[j] {
+                    min_w[j] = cell_min;
+                }
+                cell_tokens_per_col[j].push(tokens);
+            }
+        }
+
+        for w in &mut max_w {
+            if *w <= 0.0 {
+                *w = 1.0;
+            }
+            *w += padding_h;
+        }
+        for w in &mut min_w {
+            if *w <= 0.0 {
+                *w = 1.0;
+            }
+            *w += padding_h;
+        }
+
+        let sum_max = max_w.iter().sum();
+        let sum_min = min_w.iter().sum();
+        let space_w = measurer.space_width();
+
+        Self {
+            n_cols,
+            max_w,
+            min_w,
+            sum_max,
+            sum_min,
+            cell_tokens_per_col,
+            space_w,
+            standard_breakpoints: None,
+            first_wrap_breakpoints: None,
+        }
+    }
+
+    fn ensure_standard_breakpoints(&mut self) {
+        if self.standard_breakpoints.is_none() {
+            let space_w = self.space_w;
+            let bps = self
+                .cell_tokens_per_col
+                .iter()
+                .map(|col_tokens| compute_column_breakpoints(col_tokens, space_w))
+                .collect();
+            self.standard_breakpoints = Some(bps);
+        }
+    }
+
+    fn ensure_first_wrap_breakpoints(&mut self) {
+        if self.first_wrap_breakpoints.is_none() {
+            let space_w = self.space_w;
+            let max_w = &self.max_w;
+            let bps = self
+                .cell_tokens_per_col
+                .iter()
+                .enumerate()
+                .map(|(j, col_tokens)| first_wrap_column_breakpoint(col_tokens, space_w, max_w[j]))
+                .collect();
+            self.first_wrap_breakpoints = Some(bps);
+        }
+    }
+
+    /// Runs pure FTWA width math on pre-measured inputs — skipping cell
+    /// re-measurement, unused row-height `greedy_line_count`, and cell clones.
+    fn solve(&mut self, available_width: f32, strategy: DeficitStrategy) -> SolvedTableGeometry {
+        if self.n_cols == 0 {
+            return SolvedTableGeometry {
+                column_widths: Vec::new(),
+                total_width: 0.0,
+                needs_horizontal_scroll: false,
+            };
+        }
+
+        let avail = solver_available_width(available_width);
+        let content_avail = (avail - (self.n_cols as f32 - 1.0) * COLUMN_SPACING).max(0.0);
+        let skip_breakpoints = matches!(
+            strategy,
+            DeficitStrategy::ProportionalToSlack | DeficitStrategy::WaterFillRatio
+        ) || content_avail >= self.sum_max
+            || content_avail < self.sum_min;
+
+        let empty_bps: Vec<Vec<Breakpoint>>;
+        let breakpoints = if skip_breakpoints {
+            empty_bps = vec![Vec::new(); self.n_cols];
+            empty_bps.as_slice()
+        } else if strategy == DeficitStrategy::HybridMinPenaltyWaterFill {
+            self.ensure_first_wrap_breakpoints();
+            self.first_wrap_breakpoints.as_deref().unwrap()
+        } else {
+            self.ensure_standard_breakpoints();
+            self.standard_breakpoints.as_deref().unwrap()
+        };
+
+        let decision = ftwa(
+            &self.max_w,
+            &self.min_w,
+            breakpoints,
+            content_avail,
+            strategy,
+        );
+        let total_width =
+            decision.widths.iter().sum::<f32>() + (self.n_cols as f32 - 1.0) * COLUMN_SPACING;
+
+        SolvedTableGeometry {
+            column_widths: decision.widths,
+            total_width,
+            needs_horizontal_scroll: decision.needs_horizontal_scroll,
+        }
+    }
+}
+
+/// Width-solved table geometry stored in Layer 2.
+#[derive(Clone, Debug)]
+struct SolvedTableGeometry {
+    column_widths: Vec<f32>,
+    total_width: f32,
+    needs_horizontal_scroll: bool,
+}
+
+/// Unhighlighted block descriptors produced by Layer 1.
+#[derive(Debug)]
+enum BaseBlock {
+    Heading {
+        level: u32,
+        spans: Vec<SpanModel>,
+        searchable: Vec<bool>,
+    },
+    Paragraph {
+        spans: Vec<SpanModel>,
+        indent: usize,
+        marker: Option<ListMarker>,
+        task: Option<TaskCheckbox>,
+        searchable: Vec<bool>,
+    },
+    Code(CodeBlockModel),
+    Table {
+        table_index: usize,
+        rows: Vec<Vec<Vec<SpanModel>>>,
+        has_searchable: Vec<Vec<Vec<bool>>>,
+    },
+    Spacer(f32),
+    Separator,
+}
+
+fn searchable_mask(elems: &[InlineElem]) -> Vec<bool> {
+    elems
+        .iter()
+        .map(|e| {
+            matches!(
+                e,
+                InlineElem::Text(_, _) | InlineElem::Link(_, _) | InlineElem::Html(_)
+            )
+        })
+        .collect()
+}
+
+fn spans_contain_query(spans: &[SpanModel], mask: &[bool], term_lower: &str) -> bool {
+    spans
+        .iter()
+        .zip(mask.iter())
+        .any(|(s, &is_searchable)| is_searchable && s.text.to_lowercase().contains(term_lower))
+}
+
+impl BaseBlock {
+    fn matches_query(&self, term_lower: &str) -> bool {
+        if term_lower.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Heading {
+                spans, searchable, ..
+            }
+            | Self::Paragraph {
+                spans, searchable, ..
+            } => spans_contain_query(spans, searchable, term_lower),
+            Self::Code(model) => model.content.to_lowercase().contains(term_lower),
+            Self::Table {
+                rows,
+                has_searchable,
+                ..
+            } => rows.iter().zip(has_searchable.iter()).any(|(row, rmask)| {
+                row.iter()
+                    .zip(rmask.iter())
+                    .any(|(cell, cmask)| spans_contain_query(cell, cmask, term_lower))
+            }),
+            Self::Spacer(_) | Self::Separator => false,
+        }
+    }
+
+    fn build_render_block(
+        &self,
+        tables: &[SolvedTableGeometry],
+        term_lower: Option<&str>,
+        is_active: bool,
+        palette: Palette,
+    ) -> RenderBlock {
+        let kind = match self {
+            Self::Heading { level, spans, .. } => {
+                let spans = match term_lower {
+                    Some(q) => inline::highlight_spans(spans.clone(), q, is_active, palette),
+                    None => spans.clone(),
+                };
+                BlockKind::Heading {
+                    level: *level,
+                    spans,
+                }
+            }
+            Self::Paragraph {
+                spans,
+                indent,
+                marker,
+                task,
+                ..
+            } => {
+                let spans = match term_lower {
+                    Some(q) => inline::highlight_spans(spans.clone(), q, is_active, palette),
+                    None => spans.clone(),
+                };
+                BlockKind::Paragraph {
+                    spans,
+                    indent: *indent,
+                    marker: *marker,
+                    task: *task,
+                }
+            }
+            Self::Code(model) => match term_lower {
+                Some(q) => BlockKind::Code(code::code_block_model_with_search_arc(
+                    model.language.as_deref(),
+                    Arc::clone(&model.content),
+                    Some(q),
+                    is_active,
+                    palette,
+                )),
+                None => BlockKind::Code(model.clone()),
+            },
+            Self::Table {
+                table_index, rows, ..
+            } => {
+                let geom = &tables[*table_index];
+                let mapped_rows = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(row_index, row)| {
+                        let is_header = row_index == 0;
+                        row.iter()
+                            .enumerate()
+                            .map(|(col_index, cell_spans)| {
+                                let spans = match term_lower {
+                                    Some(q) => inline::highlight_spans(
+                                        cell_spans.clone(),
+                                        q,
+                                        is_active,
+                                        palette,
+                                    ),
+                                    None => cell_spans.clone(),
+                                };
+                                table::TableCellModel {
+                                    spans,
+                                    width: geom
+                                        .column_widths
+                                        .get(col_index)
+                                        .copied()
+                                        .unwrap_or(0.0),
+                                    is_header,
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                BlockKind::Table(table::TableModel {
+                    rows: mapped_rows,
+                    column_widths: geom.column_widths.clone(),
+                    needs_horizontal_scroll: geom.needs_horizontal_scroll,
+                    total_width: geom.total_width,
+                })
+            }
+            Self::Spacer(amount) => BlockKind::Spacer(*amount),
+            Self::Separator => BlockKind::Separator,
+        };
+        RenderBlock {
+            kind,
+            scroll_to_me: is_active,
+        }
+    }
+}
+
+fn padding_bits(padding: TablePadding) -> [u32; 4] {
+    let p = padding.sanitised();
+    [
+        p.top.to_bits(),
+        p.bottom.to_bits(),
+        p.left.to_bits(),
+        p.right.to_bits(),
+    ]
+}
+
+/// Layer 1: parsed document descriptors and pre-measured table inputs.
+#[derive(Debug)]
+struct Layer1Entry {
+    doc_revision: Option<u64>,
+    markdown: Option<String>,
+    front_matter: Option<serde_norway::Value>,
+    loaded_path: Option<PathBuf>,
+    padding_bits: [u32; 4],
+    palette: Palette,
+    rev: u64,
+    yaml_pairs: Vec<(String, String)>,
+    base_blocks: Vec<BaseBlock>,
+    tables: Vec<PreMeasuredTable>,
+}
+
+impl Layer1Entry {
+    fn matches_rev(
+        &self,
+        doc_revision: u64,
+        loaded_path: Option<&PathBuf>,
+        ctx: &RenderContext<'_>,
+    ) -> bool {
+        self.doc_revision == Some(doc_revision)
+            && self.loaded_path.as_ref() == loaded_path
+            && self.padding_bits == padding_bits(ctx.table_padding)
+            && self.palette == ctx.palette
+    }
+
+    fn matches_raw(
         &self,
         markdown: &str,
         front_matter: Option<&serde_norway::Value>,
         loaded_path: Option<&PathBuf>,
-        available_width: f32,
         ctx: &RenderContext<'_>,
     ) -> bool {
-        let normalized_term = ctx.search_term.filter(|term| !term.trim().is_empty());
-        let search_matches = self.search_term.as_deref() == normalized_term
-            && (normalized_term.is_none() || self.active_match_index == ctx.active_match_index);
-        self.available_width_bits == available_width.to_bits()
-            && self.strategy == ctx.strategy
-            && search_matches
+        self.doc_revision.is_none()
             && self.loaded_path.as_ref() == loaded_path
+            && self.padding_bits == padding_bits(ctx.table_padding)
+            && self.palette == ctx.palette
             && self.front_matter.as_ref() == front_matter
-            && self.markdown == markdown
+            && self.markdown.as_deref() == Some(markdown)
+    }
+
+    fn build_from_events(
+        events: &[RenderEvent],
+        front_matter: Option<&serde_norway::Value>,
+        doc_revision: Option<u64>,
+        markdown: Option<String>,
+        loaded_path: Option<&PathBuf>,
+        ctx: &RenderContext<'_>,
+        rev: u64,
+    ) -> Self {
+        let padding_h = ctx.table_padding.sanitised().horizontal();
+        let yaml_pairs = front_matter
+            .and_then(crate::markdown::parse_yaml_to_pairs)
+            .unwrap_or_default();
+
+        let mut base_blocks = Vec::with_capacity(events.len());
+        let mut tables = Vec::new();
+        let mut task_index = 0usize;
+
+        for event in events {
+            if let RenderEvent::Heading { elems, .. } = event
+                && heading::is_blank_heading(elems)
+            {
+                continue;
+            }
+            let block = match event {
+                RenderEvent::FlushInline {
+                    elems,
+                    needs_bullet,
+                    task_checked,
+                    indent,
+                    list_ordinal,
+                } => {
+                    let spans = inline::spans_from_inline(elems, inline::BODY_SIZE, ctx.palette);
+                    let block = BaseBlock::Paragraph {
+                        spans,
+                        indent: *indent,
+                        marker: needs_bullet.then(|| match list_ordinal {
+                            Some(ordinal) => ListMarker::Ordinal(*ordinal),
+                            None => ListMarker::Bullet,
+                        }),
+                        task: task_checked.map(|checked| TaskCheckbox {
+                            task_index,
+                            checked,
+                        }),
+                        searchable: searchable_mask(elems),
+                    };
+                    if task_checked.is_some() {
+                        task_index += 1;
+                    }
+                    block
+                }
+                RenderEvent::CodeBlock { language, content } => {
+                    BaseBlock::Code(code::code_block_model(language.as_deref(), content))
+                }
+                RenderEvent::Heading { level, elems } => BaseBlock::Heading {
+                    level: *level,
+                    spans: heading::heading_spans(elems, *level, ctx.palette),
+                    searchable: searchable_mask(elems),
+                },
+                RenderEvent::Table(cells) => {
+                    let table_index = tables.len();
+                    tables.push(PreMeasuredTable::from_cells(
+                        cells,
+                        padding_h,
+                        &ctx.measurer,
+                    ));
+                    let strong = ctx.palette.text_strong;
+                    let mut has_searchable = Vec::with_capacity(cells.len());
+                    let rows = cells
+                        .iter()
+                        .enumerate()
+                        .map(|(row_index, row)| {
+                            let is_header = row_index == 0;
+                            let mut row_masks = Vec::with_capacity(row.len());
+                            let mapped_row = row
+                                .iter()
+                                .map(|cell| {
+                                    row_masks.push(searchable_mask(cell));
+                                    let mut spans = inline::spans_from_inline(
+                                        cell,
+                                        inline::BODY_SIZE,
+                                        ctx.palette,
+                                    );
+                                    if is_header {
+                                        for span in &mut spans {
+                                            span.color = strong;
+                                        }
+                                    }
+                                    spans
+                                })
+                                .collect();
+                            has_searchable.push(row_masks);
+                            mapped_row
+                        })
+                        .collect();
+                    BaseBlock::Table {
+                        table_index,
+                        rows,
+                        has_searchable,
+                    }
+                }
+                RenderEvent::Space(amount) => BaseBlock::Spacer(*amount),
+                RenderEvent::Separator => BaseBlock::Separator,
+            };
+            base_blocks.push(block);
+        }
+
+        Self {
+            doc_revision,
+            markdown,
+            front_matter: front_matter.cloned(),
+            loaded_path: loaded_path.cloned(),
+            padding_bits: padding_bits(ctx.table_padding),
+            palette: ctx.palette,
+            rev,
+            yaml_pairs,
+            base_blocks,
+            tables,
+        }
     }
 }
 
-/// Cached pre-parsed and FTWA-solved document descriptors (`TBL-044`).
+/// Layer 2: width-solved table geometry and YAML column widths.
+#[derive(Debug)]
+struct Layer2Entry {
+    layer1_rev: u64,
+    width_bucket: u32,
+    strategy: DeficitStrategy,
+    rev: u64,
+    yaml_widths: (f32, f32),
+    tables: Vec<SolvedTableGeometry>,
+}
+
+impl Layer2Entry {
+    fn matches(&self, layer1_rev: u64, width_bucket: u32, strategy: DeficitStrategy) -> bool {
+        self.layer1_rev == layer1_rev
+            && self.width_bucket == width_bucket
+            && self.strategy == strategy
+    }
+}
+
+/// Layer 3: highlighted `RenderBlock` models and prefix-sum height index.
+#[derive(Debug)]
+struct Layer3Entry {
+    layer2_rev: u64,
+    search_term: Option<String>,
+    active_match_index: usize,
+    matching_blocks: Vec<usize>,
+    active_block_index: Option<usize>,
+    front_matter_rows: Vec<yaml::YamlRowModel>,
+    blocks: Vec<RenderBlock>,
+    height_index: BlockHeightIndex,
+}
+
+impl Layer3Entry {
+    fn matches(
+        &self,
+        layer2_rev: u64,
+        normalized_term: Option<&str>,
+        active_match_index: usize,
+    ) -> bool {
+        self.layer2_rev == layer2_rev
+            && self.search_term.as_deref() == normalized_term
+            && (normalized_term.is_none() || self.active_match_index == active_match_index)
+    }
+}
+
+/// 3-layer cached document render pipeline (`TBL-044`).
 ///
-/// Retained on [`AppState`](crate::ui_iced::app::AppState) and refreshed in
-/// [`AppState::rebuild_view_models`](crate::ui_iced::app::AppState::rebuild_view_models)
-/// only when the document text, front matter, source path, table-wrap
-/// strategy, available render width, or active in-document search state
-/// actually changes. Unrelated UI messages (`CursorMoved`, menu hover, tooltip
-/// ticks) therefore hit the cache without re-parsing markdown or re-shaping
-/// table cells.
+/// * **Layer 1** (keyed on `doc_revision` or fallback `(markdown, front_matter, path, padding, palette)`):
+///   parsed `BaseBlock` descriptors + pre-measured table inputs (`max_w`, `min_w`, token widths, lazy breakpoints).
+/// * **Layer 2** (keyed on `(layer1_rev, width_bucket_px, strategy)`):
+///   solved FTWA column widths & `needs_horizontal_scroll` (pure fast math, no re-measurement or row-height work).
+/// * **Layer 3** (keyed on `(layer2_rev, search_term, active_match_index)`):
+///   highlighted [`RenderBlock`] models and prefix-sum [`BlockHeightIndex`].
+///   Advancing `active_match_index` only re-splits the old and new active blocks.
 #[derive(Debug, Default)]
 pub struct DocumentRenderCache {
-    entry: Option<CachedDocumentEntry>,
-    rebuilds: u64,
+    layer1: Option<Layer1Entry>,
+    layer2: Option<Layer2Entry>,
+    layer3: Option<Layer3Entry>,
+    layer1_rebuilds: u64,
+    layer2_rebuilds: u64,
+    layer3_rebuilds: u64,
 }
 
 impl DocumentRenderCache {
+    /// Refreshes cache layers as needed from a pre-parsed [`Arc<Document>`],
+    /// keying Layer 1 on the monotonic `doc_revision` in O(1) without hashing
+    /// or re-parsing markdown.
+    ///
+    /// Returns `true` if any layer was recomputed, `false` on a full hit.
+    pub fn refresh_with_doc(
+        &mut self,
+        doc_revision: u64,
+        doc: &Arc<Document>,
+        loaded_path: Option<&PathBuf>,
+        available_width: f32,
+        ctx: &RenderContext<'_>,
+    ) -> bool {
+        let l1_hit = self
+            .layer1
+            .as_ref()
+            .is_some_and(|l1| l1.matches_rev(doc_revision, loaded_path, ctx));
+        let mut rebuilt = false;
+        if !l1_hit {
+            self.layer1_rebuilds += 1;
+            let entry = Layer1Entry::build_from_events(
+                doc.events(),
+                doc.yaml(),
+                Some(doc_revision),
+                None,
+                loaded_path,
+                ctx,
+                self.layer1_rebuilds,
+            );
+            self.layer1 = Some(entry);
+            rebuilt = true;
+        }
+        rebuilt |= self.refresh_layers_2_and_3(available_width, ctx);
+        rebuilt
+    }
+
     /// Refreshes the cached descriptors when any input differs from the last
-    /// build. Returns `true` if the cache was recomputed, `false` on a cache
-    /// hit.
+    /// build. Returns `true` if any layer was recomputed, `false` on a full hit.
     pub fn refresh(
         &mut self,
         markdown: &str,
@@ -621,34 +1656,184 @@ impl DocumentRenderCache {
         available_width: f32,
         ctx: &RenderContext<'_>,
     ) -> bool {
-        if self.entry.as_ref().is_some_and(|cached| {
-            cached.matches(markdown, front_matter, loaded_path, available_width, ctx)
-        }) {
-            return false;
+        let l1_hit = self
+            .layer1
+            .as_ref()
+            .is_some_and(|l1| l1.matches_raw(markdown, front_matter, loaded_path, ctx));
+        let mut rebuilt = false;
+        if !l1_hit {
+            self.layer1_rebuilds += 1;
+            let events = crate::markdown::parse_markdown_to_events(markdown);
+            let entry = Layer1Entry::build_from_events(
+                &events,
+                front_matter,
+                None,
+                Some(markdown.to_owned()),
+                loaded_path,
+                ctx,
+                self.layer1_rebuilds,
+            );
+            self.layer1 = Some(entry);
+            rebuilt = true;
+        }
+        rebuilt |= self.refresh_layers_2_and_3(available_width, ctx);
+        rebuilt
+    }
+
+    fn refresh_layers_2_and_3(&mut self, available_width: f32, ctx: &RenderContext<'_>) -> bool {
+        let l1 = self.layer1.as_mut().expect("layer1 initialized");
+        let l1_rev = l1.rev;
+        let width_bucket = width_bucket_px(available_width);
+        let strategy = ctx.strategy;
+        let mut rebuilt = false;
+
+        let l2_hit = self
+            .layer2
+            .as_ref()
+            .is_some_and(|l2| l2.matches(l1_rev, width_bucket, strategy));
+        if !l2_hit {
+            self.layer2_rebuilds += 1;
+            let solved_width = available_width.max(0.0);
+            let yaml_widths = yaml::yaml_column_widths(solved_width);
+            let tables = l1
+                .tables
+                .iter_mut()
+                .map(|tbl| tbl.solve(solved_width, strategy))
+                .collect();
+            self.layer2 = Some(Layer2Entry {
+                layer1_rev: l1_rev,
+                width_bucket,
+                strategy,
+                rev: self.layer2_rebuilds,
+                yaml_widths,
+                tables,
+            });
+            rebuilt = true;
         }
 
-        let events = crate::markdown::parse_markdown_to_events(markdown);
-        let front_matter_rows = front_matter
-            .map(|yaml| yaml::yaml_rows_from_value(yaml, available_width))
-            .unwrap_or_default();
-        let blocks = blocks_from_events(&events, available_width, ctx);
+        let l2 = self.layer2.as_ref().expect("layer2 initialized");
+        let l2_rev = l2.rev;
+        let normalized_term = ctx.search_term.filter(|term| !term.trim().is_empty());
+        let l3_hit = self
+            .layer3
+            .as_ref()
+            .is_some_and(|l3| l3.matches(l2_rev, normalized_term, ctx.active_match_index));
+        if l3_hit {
+            return rebuilt;
+        }
 
-        self.entry = Some(CachedDocumentEntry {
-            markdown: markdown.to_owned(),
-            front_matter: front_matter.cloned(),
-            loaded_path: loaded_path.cloned(),
-            strategy: ctx.strategy,
-            available_width_bits: available_width.to_bits(),
-            search_term: ctx
-                .search_term
-                .filter(|term| !term.trim().is_empty())
-                .map(str::to_owned),
+        let term_lower = normalized_term.map(str::to_lowercase);
+        self.layer3_rebuilds += 1;
+
+        // Fast incremental path: when only `active_match_index` moved within
+        // the same Layer 2 layout and same query, re-highlight only the old
+        // and new active blocks.
+        let can_patch_active_only = self.layer3.as_ref().is_some_and(|l3| {
+            l3.layer2_rev == l2_rev
+                && l3.search_term.as_deref() == normalized_term
+                && normalized_term.is_some()
+        });
+        if can_patch_active_only {
+            let l3 = self.layer3.as_mut().expect("layer3 exists");
+            let q = term_lower.as_deref();
+            let old_active = l3.active_block_index;
+            let new_active = l3.matching_blocks.get(ctx.active_match_index).copied();
+            if let Some(old_idx) = old_active
+                && old_idx < l3.blocks.len()
+                && old_idx < l1.base_blocks.len()
+            {
+                l3.blocks[old_idx] =
+                    l1.base_blocks[old_idx].build_render_block(&l2.tables, q, false, ctx.palette);
+            }
+            if let Some(new_idx) = new_active
+                && new_idx < l3.blocks.len()
+                && new_idx < l1.base_blocks.len()
+            {
+                l3.blocks[new_idx] =
+                    l1.base_blocks[new_idx].build_render_block(&l2.tables, q, true, ctx.palette);
+            }
+            l3.active_match_index = ctx.active_match_index;
+            l3.active_block_index = new_active;
+            return true;
+        }
+
+        let (key_width, value_width) = l2.yaml_widths;
+        let front_matter_rows = l1
+            .yaml_pairs
+            .iter()
+            .enumerate()
+            .map(|(index, (key, value))| yaml::YamlRowModel {
+                key: key.clone(),
+                value: value.clone(),
+                key_width,
+                value_width,
+                striped: yaml::is_striped(index),
+            })
+            .collect::<Vec<_>>();
+
+        let mut matching_blocks = Vec::new();
+        let mut active_block_index = None;
+        let mut blocks = Vec::with_capacity(l1.base_blocks.len());
+        for (idx, base) in l1.base_blocks.iter().enumerate() {
+            let is_match = term_lower.as_deref().is_some_and(|q| base.matches_query(q));
+            let is_active = if is_match {
+                let ord = matching_blocks.len();
+                matching_blocks.push(idx);
+                if ord == ctx.active_match_index {
+                    active_block_index = Some(idx);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let active_term = if is_match {
+                term_lower.as_deref()
+            } else {
+                None
+            };
+            blocks.push(base.build_render_block(&l2.tables, active_term, is_active, ctx.palette));
+        }
+
+        let height_index =
+            BlockHeightIndex::from_blocks(&front_matter_rows, &blocks, available_width);
+
+        self.layer3 = Some(Layer3Entry {
+            layer2_rev: l2_rev,
+            search_term: normalized_term.map(str::to_owned),
             active_match_index: ctx.active_match_index,
+            matching_blocks,
+            active_block_index,
             front_matter_rows,
             blocks,
+            height_index,
         });
-        self.rebuilds += 1;
         true
+    }
+
+    /// Borrows the cached `(front_matter_rows, blocks)` when every cache key
+    /// component matches the caller's live `doc_revision` inputs.
+    #[must_use]
+    pub fn get_if_matching_rev(
+        &self,
+        doc_revision: u64,
+        loaded_path: Option<&PathBuf>,
+        available_width: f32,
+        ctx: &RenderContext<'_>,
+    ) -> Option<(&[yaml::YamlRowModel], &[RenderBlock])> {
+        let l1 = self.layer1.as_ref()?;
+        let l2 = self.layer2.as_ref()?;
+        let l3 = self.layer3.as_ref()?;
+        let normalized_term = ctx.search_term.filter(|term| !term.trim().is_empty());
+        if l1.matches_rev(doc_revision, loaded_path, ctx)
+            && l2.matches(l1.rev, width_bucket_px(available_width), ctx.strategy)
+            && l3.matches(l2.rev, normalized_term, ctx.active_match_index)
+        {
+            Some((&l3.front_matter_rows, &l3.blocks))
+        } else {
+            None
+        }
     }
 
     /// Borrows the cached `(front_matter_rows, blocks)` when every cache key
@@ -662,18 +1847,56 @@ impl DocumentRenderCache {
         available_width: f32,
         ctx: &RenderContext<'_>,
     ) -> Option<(&[yaml::YamlRowModel], &[RenderBlock])> {
-        let cached = self.entry.as_ref()?;
-        if cached.matches(markdown, front_matter, loaded_path, available_width, ctx) {
-            Some((&cached.front_matter_rows, &cached.blocks))
+        let l1 = self.layer1.as_ref()?;
+        let l2 = self.layer2.as_ref()?;
+        let l3 = self.layer3.as_ref()?;
+        let normalized_term = ctx.search_term.filter(|term| !term.trim().is_empty());
+        if l1.matches_raw(markdown, front_matter, loaded_path, ctx)
+            && l2.matches(l1.rev, width_bucket_px(available_width), ctx.strategy)
+            && l3.matches(l2.rev, normalized_term, ctx.active_match_index)
+        {
+            Some((&l3.front_matter_rows, &l3.blocks))
         } else {
             None
         }
     }
 
-    /// Number of times this cache has parsed markdown and solved layouts.
+    /// Returns the cached prefix-sum [`BlockHeightIndex`] for the current Layer 3 blocks.
+    #[must_use]
+    pub fn height_index(&self) -> Option<&BlockHeightIndex> {
+        self.layer3.as_ref().map(|l3| &l3.height_index)
+    }
+
+    /// Returns the estimated scrollable Y offset of the active search match block.
+    #[must_use]
+    pub fn scroll_offset_for_active_match(&self) -> Option<f32> {
+        let l3 = self.layer3.as_ref()?;
+        let idx = l3.active_block_index?;
+        Some(l3.height_index.scroll_offset_for_block(idx))
+    }
+
+    /// Number of times Layer 1 parsed markdown and measured table cells.
+    #[must_use]
+    pub fn layer1_rebuilds(&self) -> u64 {
+        self.layer1_rebuilds
+    }
+
+    /// Number of times Layer 2 ran FTWA width solving.
+    #[must_use]
+    pub fn layer2_rebuilds(&self) -> u64 {
+        self.layer2_rebuilds
+    }
+
+    /// Number of times Layer 3 rebuilt highlighted block models.
+    #[must_use]
+    pub fn layer3_rebuilds(&self) -> u64 {
+        self.layer3_rebuilds
+    }
+
+    /// Number of times this cache has rebuilt its final render blocks (Layer 3).
     #[must_use]
     pub fn rebuild_count(&self) -> u64 {
-        self.rebuilds
+        self.layer3_rebuilds
     }
 }
 

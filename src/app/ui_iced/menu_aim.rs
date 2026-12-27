@@ -375,34 +375,25 @@ fn retire_deeper_branch(
     retired
 }
 
-/// The task that wakes the corridor up, exactly `ms` late and no later.
+/// The task that wakes the corridor up, after `ms` without blocking a pool thread.
 ///
-/// # Why this sleeps on a worker thread
+/// # Why this uses [`crate::ui_iced::timer::delay`]
 ///
-/// iced 0.14 has **no** `Task::later`. The delayed-command constructor
-/// older releases shipped is gone, and the timer that would replace it —
-/// `iced::time::every` — lives in
-/// `iced_futures::backend::native::{tokio,smol}::time`, neither of
-/// which this application enables: `iced`'s default `thread-pool`
-/// backend exports an **empty** `time` module
-/// (`iced_futures-0.14.0/src/backend/native/thread_pool.rs:20`). So the
-/// only way to get a message at a future instant, without adding a
-/// dependency or swapping the app's async backend out from under every
-/// existing subscription, is to sleep on the worker the task runs on.
-///
-/// The cost is bounded: one sleep per hover crossing, each at most
-/// `hoarfrost::surface::menu::aim::grace_ms` (150 ms), on a
-/// `futures` pool sized to the CPU count — and it is never the UI thread
-/// that sleeps, which is what [FMD-060] and [FMD-061] actually require.
-/// A wake that arrives after its reason has gone is inert: `on_deadline`
-/// re-reads the corridor and does nothing.
+/// iced 0.14 has **no** `Task::later`, and `iced::time::every` lives in
+/// `iced_futures::backend::native::{tokio,smol}::time`, neither of which this
+/// application enables: iced's default `thread-pool` backend exports an empty
+/// `time` module (`iced_futures-0.14.0/src/backend/native/thread_pool.rs:20`).
+/// Awaiting our shared min-heap timer yields immediately instead of sleeping
+/// on an iced `ThreadPool` worker, so rapid menu hover crosses never starve
+/// async work ([FMD-060], [FMD-061]). A wake that arrives after its reason has
+/// gone is inert: `on_deadline` re-reads the corridor and does nothing.
 #[must_use]
 pub fn wake_task(card: &MenuId, wake_after_ms: Option<u64>) -> Option<Task<Message>> {
     let millis = wake_after_ms?;
     let card = card.clone();
 
     Some(Task::future(async move {
-        std::thread::sleep(Duration::from_millis(millis));
+        crate::ui_iced::timer::delay(Duration::from_millis(millis)).await;
         Message::Menu(MenuMessage::AimExpired { card })
     }))
 }

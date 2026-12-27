@@ -166,6 +166,7 @@
 //!
 //! Unit tests live in the sibling `editor_tests.rs` sidecar.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -177,6 +178,7 @@ use hoarfrost::token::{shape, space, typography};
 use hoarfrost::widget::button::ButtonVariant;
 use hoarfrost::widget::button_widget::Button;
 
+use crate::markdown::validation::validate_markdown_live;
 use crate::markdown::{DocumentContent, MarkdownErrorKind, MarkdownParseError, validate_markdown};
 use crate::ui::strings;
 use crate::ui::theme::{EditorColors, Palette};
@@ -350,21 +352,95 @@ pub fn display_line_column(cursor: EditorCursor) -> (usize, usize) {
     (cursor.position.line + 1, cursor.position.column + 1)
 }
 
-/// A bounded linear undo / redo history of text snapshots ([UI-042]).
+/// Compact reversible UTF-8 byte-range edit between two consecutive buffer
+/// states.
 ///
-/// The pure core of the editor: no iced types, no I/O, no clock. `cursor`
-/// indexes the snapshot that is the buffer's *current* state, so undo and
-/// redo are index moves rather than a second stack.
+/// Forward replaces `prefix_len..prefix_len + deleted.len()` with `inserted`;
+/// backward replaces `prefix_len..prefix_len + inserted.len()` with `deleted`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditDelta {
+    /// Common UTF-8 byte prefix shared by both states.
+    prefix_len: usize,
+    /// Bytes removed from the previous state at `prefix_len`.
+    deleted: String,
+    /// Bytes inserted into the next state at `prefix_len`.
+    inserted: String,
+}
+
+impl EditDelta {
+    /// Computes the minimal UTF-8-aligned prefix/suffix diff between `before`
+    /// and `after`, returning `None` when the two strings are identical.
+    fn between(before: &str, after: &str) -> Option<Self> {
+        if before == after {
+            return None;
+        }
+
+        let b_bytes = before.as_bytes();
+        let a_bytes = after.as_bytes();
+        let min_len = b_bytes.len().min(a_bytes.len());
+
+        let mut prefix = 0usize;
+        while prefix < min_len && b_bytes[prefix] == a_bytes[prefix] {
+            prefix += 1;
+        }
+        while prefix > 0 && (!before.is_char_boundary(prefix) || !after.is_char_boundary(prefix)) {
+            prefix -= 1;
+        }
+
+        let max_suffix = min_len - prefix;
+        let mut suffix = 0usize;
+        while suffix < max_suffix
+            && b_bytes[b_bytes.len() - 1 - suffix] == a_bytes[a_bytes.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        while suffix > 0
+            && (!before.is_char_boundary(before.len() - suffix)
+                || !after.is_char_boundary(after.len() - suffix))
+        {
+            suffix -= 1;
+        }
+
+        Some(Self {
+            prefix_len: prefix,
+            deleted: before[prefix..before.len() - suffix].to_owned(),
+            inserted: after[prefix..after.len() - suffix].to_owned(),
+        })
+    }
+
+    /// Transitions `target` from `before` to `after`.
+    fn apply_forward(&self, target: &mut String) {
+        target.replace_range(
+            self.prefix_len..self.prefix_len + self.deleted.len(),
+            &self.inserted,
+        );
+    }
+
+    /// Transitions `target` from `after` back to `before`.
+    fn apply_backward(&self, target: &mut String) {
+        target.replace_range(
+            self.prefix_len..self.prefix_len + self.inserted.len(),
+            &self.deleted,
+        );
+    }
+}
+
+/// A bounded linear undo / redo history backed by compact edit deltas ([UI-042]).
+///
+/// The pure core of the editor: no iced types, no I/O, no clock. Only the
+/// active `current` document is materialized in full; undo and redo transitions
+/// store minimal UTF-8 byte-range `EditDelta` records instead of duplicating
+/// the entire document for every step.
 ///
 /// Invariants:
-/// * `snapshots.len() <= capacity`
-/// * `cursor < snapshots.len()` whenever the history is non-empty
-/// * pushing a snapshot equal to the current one changes nothing
+/// * `len() <= capacity`
+/// * pushing a snapshot equal to `current` changes nothing
 /// * pushing after an undo drops the redo tail
 #[derive(Clone, Debug)]
 pub struct EditorHistory {
-    snapshots: Vec<String>,
-    cursor: usize,
+    current: Option<String>,
+    undo_deltas: VecDeque<EditDelta>,
+    redo_deltas: Vec<EditDelta>,
     capacity: usize,
 }
 
@@ -381,15 +457,16 @@ impl EditorHistory {
         Self::with_capacity(UNDO_CAPACITY)
     }
 
-    /// An empty history holding at most `capacity` snapshots.
+    /// An empty history holding at most `capacity` states.
     ///
     /// A `capacity` of `0` is raised to `1`: a history that cannot hold a
-    /// snapshot is not a history, and silently doing nothing would be worse.
+    /// state is not a history, and silently doing nothing would be worse.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            snapshots: Vec::new(),
-            cursor: 0,
+            current: None,
+            undo_deltas: VecDeque::new(),
+            redo_deltas: Vec::new(),
             capacity: capacity.max(1),
         }
     }
@@ -399,79 +476,84 @@ impl EditorHistory {
     /// * A snapshot equal to the current one is **coalesced** — no entry is
     ///   added and the redo tail survives, so no-op edits cannot flood the
     ///   stack or destroy redo capability.
-    /// * Otherwise the redo tail is discarded and the snapshot is pushed.
-    /// * Over capacity, the **oldest** snapshot is evicted, so the cap holds
+    /// * Otherwise the redo tail is discarded and the minimal delta is pushed.
+    /// * Over capacity, the **oldest** delta is evicted, so the cap holds
     ///   while the most recent [`UNDO_CAPACITY`] states stay reachable.
     pub fn push(&mut self, snapshot: impl Into<String>) {
         let snapshot = snapshot.into();
 
-        if self.current() == Some(snapshot.as_str()) {
-            return;
-        }
+        if let Some(current) = self.current.as_ref() {
+            let Some(delta) = EditDelta::between(current, &snapshot) else {
+                return;
+            };
+            // Drop the redo branch: a new edit invalidates everything ahead.
+            self.redo_deltas.clear();
+            self.undo_deltas.push_back(delta);
+            self.current = Some(snapshot);
 
-        // Drop the redo branch: a new edit invalidates everything ahead.
-        self.snapshots.truncate(self.cursor + 1);
-        self.snapshots.push(snapshot);
-        self.cursor = self.snapshots.len() - 1;
-
-        if self.snapshots.len() > self.capacity {
-            let evicted = self.snapshots.len() - self.capacity;
-            self.snapshots.drain(..evicted);
-            self.cursor -= evicted;
+            while 1 + self.undo_deltas.len() > self.capacity {
+                self.undo_deltas.pop_front();
+            }
+        } else {
+            self.current = Some(snapshot);
         }
     }
 
     /// The snapshot the buffer currently holds, `None` when empty.
     #[must_use]
     pub fn current(&self) -> Option<&str> {
-        self.snapshots.get(self.cursor).map(String::as_str)
+        self.current.as_deref()
     }
 
     /// Whether [`Self::undo`] would return a snapshot.
     #[must_use]
     pub fn can_undo(&self) -> bool {
-        self.cursor > 0
+        !self.undo_deltas.is_empty()
     }
 
     /// Whether [`Self::redo`] would return a snapshot.
     #[must_use]
     pub fn can_redo(&self) -> bool {
-        self.cursor + 1 < self.snapshots.len()
+        !self.redo_deltas.is_empty()
     }
 
     /// Step one state back and return the text to restore, or `None` at the
     /// oldest state.
     pub fn undo(&mut self) -> Option<&str> {
-        if !self.can_undo() {
-            return None;
-        }
-        self.cursor -= 1;
-        self.current()
+        let delta = self.undo_deltas.pop_back()?;
+        let current = self.current.as_mut()?;
+        delta.apply_backward(current);
+        self.redo_deltas.push(delta);
+        Some(current.as_str())
     }
 
     /// Step one state forward and return the text to restore, or `None` at
     /// the newest state.
     pub fn redo(&mut self) -> Option<&str> {
-        if !self.can_redo() {
-            return None;
-        }
-        self.cursor += 1;
-        self.current()
+        let delta = self.redo_deltas.pop()?;
+        let current = self.current.as_mut()?;
+        delta.apply_forward(current);
+        self.undo_deltas.push_back(delta);
+        Some(current.as_str())
     }
 
-    /// How many snapshots are held.
+    /// How many states are reachable (current + undo + redo).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.snapshots.len()
+        if self.current.is_some() {
+            1 + self.undo_deltas.len() + self.redo_deltas.len()
+        } else {
+            0
+        }
     }
 
     /// Whether nothing has been recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.snapshots.is_empty()
+        self.current.is_none()
     }
 
-    /// The configured snapshot ceiling.
+    /// The configured state ceiling.
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -479,8 +561,26 @@ impl EditorHistory {
 
     /// Forget everything and reset the position.
     pub fn clear(&mut self) {
-        self.snapshots.clear();
-        self.cursor = 0;
+        self.current = None;
+        self.undo_deltas.clear();
+        self.redo_deltas.clear();
+    }
+
+    /// Approximate string bytes held across `current` and all deltas.
+    #[cfg(test)]
+    fn retained_string_bytes(&self) -> usize {
+        let current = self.current.as_ref().map_or(0, String::len);
+        let undo: usize = self
+            .undo_deltas
+            .iter()
+            .map(|d| d.deleted.len() + d.inserted.len())
+            .sum();
+        let redo: usize = self
+            .redo_deltas
+            .iter()
+            .map(|d| d.deleted.len() + d.inserted.len())
+            .sum();
+        current + undo + redo
     }
 }
 
@@ -502,6 +602,9 @@ pub struct EditorViewModel {
     front_matter: Option<String>,
     /// The body as opened, for the dirty check.
     original_body: String,
+    /// Cached dirty state updated on content mutations without re-allocating
+    /// `self.content.text()`.
+    dirty: bool,
     /// 1-based cursor line for the status bar (UI-038).
     line: usize,
     /// 1-based cursor column for the status bar (UI-038).
@@ -522,8 +625,9 @@ impl fmt::Debug for EditorViewModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EditorViewModel")
             .field("path", &self.path)
-            .field("text_len", &self.content.text().len())
+            .field("text_len", &self.history.current().map_or(0, str::len))
             .field("front_matter", &self.front_matter)
+            .field("dirty", &self.dirty)
             .field("line", &self.line)
             .field("column", &self.column)
             .field("validation_error", &self.validation_error)
@@ -542,8 +646,15 @@ impl EditorViewModel {
     /// which is what makes the *first* keystroke undoable.
     #[must_use]
     pub fn open(path: impl Into<PathBuf>, raw_content: &str) -> Self {
-        let document = DocumentContent::parse(raw_content);
+        Self::open_with_document(path, DocumentContent::parse(raw_content))
+    }
+
+    /// Opens an editor directly from an already-parsed [`DocumentContent`],
+    /// avoiding a second front-matter parse when lifting from `TextBuffer`.
+    #[must_use]
+    pub fn open_with_document(path: impl Into<PathBuf>, document: DocumentContent) -> Self {
         let body = document.body;
+        let validation_error = validate_markdown(&body).err();
 
         let mut history = EditorHistory::new();
         history.push(body.clone());
@@ -554,13 +665,13 @@ impl EditorViewModel {
             history,
             front_matter: document.front_matter,
             original_body: body,
+            dirty: false,
             line: 1,
             column: 1,
-            validation_error: None,
+            validation_error,
             save_error: None,
         };
         vm.refresh_cursor();
-        vm.revalidate();
         vm
     }
 
@@ -710,7 +821,7 @@ impl EditorViewModel {
     /// Whether the body differs from what was opened.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.text() != self.original_body
+        self.dirty
     }
 
     /// Whether [`Self::undo`] can do anything (UI-042).
@@ -747,7 +858,8 @@ impl EditorViewModel {
 
         if kind == ActionKind::ContentChange {
             let text = self.text();
-            self.validation_error = validate_markdown(&text).err();
+            self.validation_error = validate_markdown_live(&text).err();
+            self.dirty = text != self.original_body;
             self.history.push(text);
         }
 
@@ -783,8 +895,9 @@ impl EditorViewModel {
     /// also why the caret lands at the document start (see the module docs).
     fn restore(&mut self, text: &str) {
         self.content = text_editor::Content::with_text(text);
+        self.dirty = text != self.original_body;
         self.refresh_cursor();
-        self.revalidate();
+        self.validation_error = validate_markdown(text).err();
     }
 
     /// Re-reads the cursor into the 1-based status-bar fields (UI-038).
@@ -792,11 +905,6 @@ impl EditorViewModel {
         let (line, column) = display_line_column(self.content.cursor());
         self.line = line;
         self.column = column;
-    }
-
-    /// Re-runs UI-043 validation over the current body.
-    fn revalidate(&mut self) {
-        self.validation_error = validate_markdown(&self.text()).err();
     }
 }
 

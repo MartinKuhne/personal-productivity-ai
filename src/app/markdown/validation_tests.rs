@@ -294,3 +294,42 @@ fn the_fence_helpers_enforce_the_commonmark_limits() {
         "unterminated_code_fence: a closed block has nothing to report"
     );
 }
+
+#[test]
+fn validate_markdown_live_matches_full_validator() {
+    let bodies = [
+        "",
+        valid_gfm_body(),
+        "```rust\nlet x = 1;\n```\n",
+        "# Title\n\n```\nunclosed",
+        "~~~python\nprint(1)\n",
+        "    ```\nnot a fence\n",
+    ];
+    for body in bodies {
+        assert_eq!(
+            super::validate_markdown_live(body),
+            validate_markdown(body),
+            "live and full validators must agree for {body:?}"
+        );
+    }
+}
+
+#[test]
+fn validate_markdown_live_matches_full_on_nested_crlf_indented_and_unicode_fences() {
+    let bodies = [
+        "````md\n```\ninner\n```\n````\n",
+        "````\n```\nnever closed\n",
+        "a\r\n```\r\nunclosed crlf\r\n",
+        "```\nline\n   ```\n",
+        "~~~\nline\n```\nstill open",
+        "日本語 café 🚀\n  ~~~\nunclosed",
+        "```rust\r\nfn x() {}\r\n```\r\n",
+    ];
+    for body in bodies {
+        assert_eq!(
+            super::validate_markdown_live(body),
+            validate_markdown(body),
+            "live/full mismatch for {body:?}"
+        );
+    }
+}

@@ -184,6 +184,14 @@ impl UserFileOperationWorker {
             .map_err(|error| format!("file operation worker queue closed: {error}"))
     }
 
+    /// Returns a cloned queue sender so background UI tasks (such as an
+    /// off-thread save dialog) can enqueue work without hopping back to the UI
+    /// thread.
+    #[must_use]
+    pub fn sender(&self) -> Sender<UserFileOperation> {
+        self.sender.clone()
+    }
+
     fn run_worker(receiver: Arc<Mutex<Receiver<UserFileOperation>>>, tx: BackgroundEventSender) {
         loop {
             let operation = {

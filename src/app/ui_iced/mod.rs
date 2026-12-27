@@ -4,8 +4,9 @@
 //! The runtime bootstrap is exercised by the `fastmd` binary itself
 //! (`src/app/main.rs`), which drives this launch chain. The subsystem tree is:
 //!
-//! - [`fonts`] — `iced::font::load` bootstrap for the FastMD font
-//!   collections,
+//! - [`fonts`] — synchronous `font_system().write()` bootstrap for the FastMD
+//!   font collections (latched once so glyphs resolve on frame 0;
+//!   `font_boot_task` replays the latched outcome),
 //! - [`theme`] — FastMD palette tokens mapped into a custom `iced::Theme`,
 //! - [`persisted`] — `PersistedUiState` save/load behind an injected
 //!   storage handler, plus scale composition and window-field mapping
@@ -23,6 +24,12 @@
 //!   scrim that swallows input, and the confirm/cancel button pair.
 //! - [`menu_surface`] — the shared framework-menu card chrome and solved
 //!   geometry every menu card is painted from.
+//! - [`menu_aim`] — driving the submenu aiming corridor from live row hover
+//!   (`UIF-PRIN-008`, `UIF-FMENU-002`).
+//! - [`timer`] — shared non-blocking min-heap timer thread for delayed UI
+//!   tasks under iced's default `thread-pool` executor.
+//! - [`pointer_area`] — zero-message pointer tracking (`CursorTracker` /
+//!   `CursorSlot`) and press-coordinate widgets (`PointerPressArea`).
 //! - [`hamburger`] and [`context_menu`] — the two menu surfaces driven by
 //!   the `hoarfrost` menu engine: nested message-driven surfaces
 //!   ([MENU-001]..[MENU-015]) and the file-tree / tab context menu
@@ -41,6 +48,8 @@
 //!   over a read-only snapshot of the same `background::logs` ring buffer,
 //!   the reused filter predicate, the category pick list and the pure
 //!   auto-scroll intent rule.
+//! - [`find_dialog`] — the modeless Ctrl+F in-document find overlay paired
+//!   with framework-free `ui::find_dialog` and `FindMatchCache`.
 //! - [`dialogs`] — the small individual dialogs: the shared name-entry
 //!   dialog (create-directory UI-011 / create-document UI-015), rename,
 //!   move and the delete confirmation, as a pure
@@ -76,10 +85,10 @@
 //!   Clear riding the command channel (UI-048).
 //! - [`agent`] — the agent panel: the streaming conversation view over the
 //!   reused `AgentTranscript` (user turns themed, assistant turns through
-//!   iced's **built-in** `iced::widget::markdown`), the UI-048
-//!   thinking-delimiter gate and disclosure, the prompt row with send /
-//!   queue / cancel and the chat-model `pick_list`, and the reused
-//!   follow-the-stream report (UI-048).
+//!   iced's **built-in** `iced::widget::markdown` with incremental `push_str`
+//!   streaming), the UI-048 thinking-delimiter gate and disclosure, the
+//!   prompt row with send / queue / cancel, and the reused follow-the-stream
+//!   report (UI-048).
 //! - [`search`] — the content-search view model: query / committed filter /
 //!   result snapshot / in-progress flag as pure transitions, with the
 //!   filesystem scan left to the reused `ui::tree_search` engine and the
@@ -94,13 +103,15 @@
 //!   synchronously by background work.
 //! - [`logo`] — the shared "Document + Bolt" mark: the single place the
 //!   Phosphor-bolt stand-in is constructed.
-//! - [`app`] — the iced application root: the framework-free [`app::AppState`]
-//!   (a thin wrapper over the domain `FastMdApp`), the parallel framework-free
-//!   constructor, the `boot` task chain and the verified `launch()` builder
-//!   chain.
-//! - [`update`] — the top-level reducer: the close/save flow, the pane-grid
-//!   reduction, the `Message::Command` publish-and-execute half and the
-//!   boot-report reductions.
+//! - [`app`] (`app/{mod, boot, state, overlay_state, view_models, skill_cache}.rs`) —
+//!   the iced application root: the framework-free [`app::AppState`] (a thin
+//!   wrapper over the domain `FastMdApp`), [`app::DirtyModels`] selective
+//!   flushing, `SkillListingCache`, [`app::OverlayState`], [`app::ViewModels`],
+//!   the `boot` task chain and the verified `launch()` builder chain.
+//! - [`update`] (`update/{mod, frame_tail, command_router, inbound, menu, overlay, panels}.rs`) —
+//!   the top-level reducer: the close/save flow, the pane-grid reduction, the
+//!   `Message::Command` publish-and-execute half, inbound reductions, menu
+//!   cascades, overlay/dialog reducers, and the per-frame tail.
 //! - [`view`] - the top-level view: the two-band layout with the real top
 //!   toolbar and the middle three-pane grid (left directory tree / center
 //!   tabbed markdown / right agent dialog, with no bottom command band and
@@ -112,6 +123,8 @@
 //!   open-in-system-editor, reveal-in-file-explorer and open-URL, reached through
 //!   the injectable [`os_shell::OsShell`] seam held on [`app::AppState`] so a
 //!   test records the intent instead of launching a real process.
+//! - `glyph_resolution` — `#[cfg(test)]` glyph-resolution probe verifying
+//!   which physical font face each UI symbol resolves to.
 //! - `test_helpers` — `#[cfg(test)]` framework-free fixtures that build a
 //!   `FastMdApp` or a whole [`app::AppState`] over in-memory storage for
 //!   the iced sidecar tests ([RUST-006]).
@@ -173,6 +186,7 @@ pub mod os_shell;
 pub mod overlay;
 pub mod panels;
 pub mod persisted;
+pub mod pointer_area;
 pub mod render;
 pub mod search;
 pub mod subscription;
@@ -180,6 +194,7 @@ pub mod table_width;
 #[cfg(test)]
 pub mod test_helpers;
 pub mod theme;
+pub mod timer;
 #[cfg(test)]
 pub mod token_guard_tests;
 pub mod token_lint_gate;

@@ -51,6 +51,25 @@ fn test_format_result_error() {
     assert!(msg.contains("Error"));
     assert!(msg.contains("read_note"));
     assert!(msg.contains("not found"));
+
+    let val: serde_json::Value = serde_json::from_str(result).unwrap();
+    assert_eq!(format_tool_result_value("read_note", &val), msg);
+}
+
+#[test]
+fn test_format_tool_result_value_matches_string_path() {
+    let val = serde_json::json!({"status": "success", "data": {"size_bytes": 128}});
+    let raw = val.to_string();
+    assert_eq!(
+        format_tool_result_value("create_note", &val),
+        format_tool_result_message("create_note", &raw)
+    );
+
+    let short = serde_json::Value::String("ok".to_string());
+    assert_eq!(
+        format_tool_result_value("custom_tool", &short),
+        format_tool_result_message("custom_tool", "ok")
+    );
 }
 
 #[test]
@@ -1070,4 +1089,27 @@ fn test_format_result_generic_search_fallbacks() {
         format_tool_result_message("search_calendar", &bare_array).contains("3 item(s) found"),
         "a bare array payload is counted directly"
     );
+}
+
+#[test]
+fn test_format_tool_result_value_all_json_variants() {
+    let variants = [
+        serde_json::Value::Null,
+        serde_json::Value::Bool(true),
+        serde_json::Value::Bool(false),
+        serde_json::json!(42),
+        serde_json::json!(3.5),
+        serde_json::json!("short"),
+        serde_json::Value::String("x".repeat(200)),
+        serde_json::json!([1, 2, "three"]),
+        serde_json::json!({}),
+        serde_json::json!({"nested": {"ok": true}}),
+    ];
+    for val in variants {
+        let out = format_tool_result_value("custom_tool", &val);
+        assert!(
+            out.contains("custom_tool"),
+            "tool name must appear in formatted output for {val:?}: {out:?}"
+        );
+    }
 }

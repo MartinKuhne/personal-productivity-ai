@@ -29,6 +29,11 @@
 
 use crate::ui::theme::Palette;
 use hoarfrost::token::color::Palette as ProPalette;
+use std::sync::LazyLock;
+
+/// Cached FastMD dark iced theme so repeated `.theme(...)` queries clone only an `Arc`.
+static FASTMD_DARK_THEME: LazyLock<iced::Theme> =
+    LazyLock::new(|| iced::Theme::custom(FASTMD_THEME_NAME, iced_theme_palette(&Palette::pro())));
 
 /// Name under which the FastMD custom iced theme is registered.
 pub const FASTMD_THEME_NAME: &str = "FastMD Dark";
@@ -71,16 +76,15 @@ pub fn scrim_color() -> iced::Color {
     hoarfrost::surface::zorder::scrim_for(&Palette::pro())
 }
 
-/// Builds the canned FastMD dark iced theme.
+/// Returns the cached FastMD dark iced theme.
 ///
-/// Uses `iced::Theme::custom(name, palette)` — `iced_core-0.14.0/src/
-/// theme.rs:91-96` — over the framework dark tokens, so the iced widgets'
-/// derived styles (containers, scrollables, tables) resolve against the
-/// same palette the token module declares. Hand this to
-/// `iced::application(...).theme(...)`.
+/// Built once via `iced::Theme::custom(name, palette)` (`iced_core-0.14.0/src/
+/// theme.rs:91-96`) over the framework dark tokens and memoized in a
+/// [`LazyLock`] so every `.theme(...)` query reuses the same instance (an
+/// `Arc` clone) instead of rebuilding it on every frame.
 #[must_use]
 pub fn fastmd_dark_theme() -> iced::Theme {
-    iced::Theme::custom(FASTMD_THEME_NAME, iced_theme_palette(&Palette::pro()))
+    FASTMD_DARK_THEME.clone()
 }
 
 #[cfg(test)]

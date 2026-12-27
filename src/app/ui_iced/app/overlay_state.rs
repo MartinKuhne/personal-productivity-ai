@@ -1,456 +1,37 @@
-//! Iced application root — the framework-free state construction, the `boot`
-//! entry and the `launch()` builder chain.
-//!
-//! # What lives here
-//!
-//! * [`AppState`] — the iced runtime state. It is a **thin wrapper** around
-//!   the framework-free [`FastMdApp`] domain state plus the iced-specific runtime
-//!   bits the domain struct does not carry: the OS scale baseline, the
-//!   pane-grid, the live [`BusReceivers`] and the injected [`UiStateStorage`].
-//!   It is constructible with zero framework references, as is the whole
-//!   `ui_iced` tree.
-//! * [`build_state`] — the framework-free constructor. It wires the background
-//!   `Task`, MCP config subscriber, agent session, directory tracker and
-//!   persisted-UI-state projection, resolves the persisted snapshot through
-//!   the injected [`UiStateStorage`], direct-injects the loaded [`AppConfig`]
-//!   and hands the real background-event channel to the subscription bridge.
-//! * [`boot`] / [`boot_with_persisted`] — the iced `BootFn` body: build the
-//!   state, then return the batched boot task chain (font registration and
-//!   the scale-baseline capture). The `ConfigArrived` publish is synchronous
-//!   inside [`build_state`].
-//! * [`launch`] — the full verified builder chain.
-//!
-//! # Why the orchestrator's `rx` is inert
-//!
-//! The background-event channel `rx: std::sync::mpsc::Receiver<BackgroundEvent>`
-//! is **single-owner**. [`build_state`] moves the real receiver into the
-//! [`BusReceivers`] bridge so background notifications arrive as
-//! `Message::Inbound`; the orchestrator's own drain is therefore never used
-//! and is handed an inert, never-fed channel instead. `try_recv` on that
-//! channel returns immediately, so the unused drain cannot stall the update
-//! loop — background work reaches the UI through exactly one inbound path.
-//!
-//! # Verified iced 0.14 builder chain
-//!
-//! Read from `iced-0.14.0/src/application.rs` (local registry source):
-//!
-//! | Builder method | Line |
-//! | --- | --- |
-//! | `iced::application(boot, update, view)` | `application.rs` (helper) |
-//! | `.font(bytes)` | `:245` |
-//! | `.window(window::Settings)` | `:253` |
-//! | `.exit_on_close_request(bool)` | `:269` |
-//! | `.window_size(Size)` | `:280` |
-//! | `.position(window::Position)` | `:324` |
-//! | `.title(...)` | `:346` |
-//! | `.subscription(...)` | `:363` |
-//! | `.theme(...)` | `:378` |
-//! | `.scale_factor(...)` | `:410` |
-//! | `.presets(...)` | `:448` |
-//! | `.run() -> Result` | `:186` |
-//!
-//! The `(State, Task)` boot contract is `BootFn`/`IntoBoot`
-//! (`application.rs:535-566`); `UpdateFn` is `:609-617`; `ViewFn` is
-//! `:628-638`.
-//!
-//! Unit tests live in the sibling `app_tests.rs` sidecar.
+//! Floating-window state, menu/tooltip trackers, z-order registry sync, and Escape unwinding.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
 
-use iced::widget::pane_grid;
-use iced::{Point, Rectangle, Size, Task};
-
-use crate::background::Task as BackgroundTask;
-use crate::background::logs::BackgroundLogs;
-use crate::bus::core::Bus;
-use crate::bus::events::config::ConfigArrived;
-use crate::config::{AppConfig, ConfigStorageHandler, ContentLibrary, SkillFile};
-use crate::error_codes::menu as menu_codes;
-use crate::ui::agent::panel_state::AgentPanelState;
-use crate::ui::agent::transcript::AgentTranscript;
-use crate::ui::app::FastMdApp;
-use crate::ui::strings;
-use crate::ui::{Dialogs, FileSelection, PanelLayout, PersistedUiState, Tabs, TextBuffer};
-use crate::ui_iced::about::{AboutViewModel, AboutWindowState};
-use crate::ui_iced::agent::panel_state::{AgentPanelViewModel, AgentTranscriptCache};
-use crate::ui_iced::agent_debug::{AgentDebugViewModel, AgentDebugWindowState};
-use crate::ui_iced::ask_questions_dialog::{
-    AskQuestionsDialogState, AskQuestionsViewModel, IcedQuestionGate,
-};
-use crate::ui_iced::attributions::AttributionsViewModel;
-use crate::ui_iced::batch_dialog::{BatchDialogState, BatchDialogViewModel, BatchRunStatus};
-use crate::ui_iced::context_menu::{self, ContextRow, ContextTarget};
-use crate::ui_iced::dialogs::{DialogKind, DialogState};
-use crate::ui_iced::editor::EditorViewModel;
-use crate::ui_iced::find_dialog::FindDialogViewModel;
-use crate::ui_iced::fonts;
-use crate::ui_iced::layout;
-use crate::ui_iced::logs::{BackgroundLogsViewModel, ScrollSnapshot};
-use crate::ui_iced::menu_surface::{refusal_label, refusal_row};
-use crate::ui_iced::message::{BootMessage, Message, WindowMessage};
-use crate::ui_iced::options_dialog::{OptionsDialogState, OptionsDialogViewModel};
-use crate::ui_iced::os_shell::{OpenerShell, OsShell};
-use crate::ui_iced::panels::center::CenterPanelViewModel;
-use crate::ui_iced::panels::left::LeftPanelViewModel;
-use crate::ui_iced::panels::top::TopBarViewModel;
-use crate::ui_iced::persisted::{self, UiStateGeometryStorage, UiStateStorage};
-use crate::ui_iced::search::SearchViewModel;
-use crate::ui_iced::subscription::{self, BusReceivers};
-use crate::ui_iced::tools_dialog::{ToolsDialogState, ToolsDialogViewModel};
-use crate::ui_iced::update::update;
-use crate::ui_iced::view::view;
-use crate::workspace::Tags;
-use crate::workspace::watcher::Workspace;
-use fastmd_agent::AgentSession;
-use hoarfrost::binding::pre_rank::DragCapture;
-use hoarfrost::binding::pre_rank::PreRankCoordinator;
+use hoarfrost::binding::pre_rank::{DragCapture, PreRankCoordinator};
 use hoarfrost::focus::FocusState;
 use hoarfrost::surface::menu::aim::AimCorridor;
 use hoarfrost::surface::menu::cascade::{IgnoredReason, MenuCascade, MenuTreeKind};
 use hoarfrost::surface::menu::model::{Menu, MenuId};
-use hoarfrost::surface::movable::GeometryStorage;
-use hoarfrost::surface::movable::MovableHost;
-use hoarfrost::surface::movable::MovableSpec;
+use hoarfrost::surface::movable::{GeometryStorage, MovableHost, MovableSpec};
 use hoarfrost::surface::tooltip::{HoverController, TooltipAnchor, WarmSession};
-use hoarfrost::surface::zorder::DeclineReason;
-use hoarfrost::surface::zorder::PreRankedEscape;
-use hoarfrost::surface::zorder::Surface;
-use hoarfrost::surface::zorder::SurfaceId;
-use hoarfrost::surface::zorder::SurfaceKind;
-use hoarfrost::surface::zorder::SurfaceRegistry;
-use hoarfrost::surface::zorder::UnwindAnswer;
-use hoarfrost::surface::zorder::escape_with_pre_rank;
+use hoarfrost::surface::zorder::{
+    DeclineReason, PreRankedEscape, Surface, SurfaceId, SurfaceKind, SurfaceRegistry, UnwindAnswer,
+    escape_with_pre_rank,
+};
+use iced::{Point, Rectangle, Size};
 
-/// Default window width, in logical points, applied when the persisted state
-/// carries no window size.
-pub const WINDOW_WIDTH_POINTS: f32 = 1000.0;
+use crate::error_codes::menu as menu_codes;
+use crate::ui_iced::about::AboutWindowState;
+use crate::ui_iced::agent_debug::AgentDebugWindowState;
+use crate::ui_iced::ask_questions_dialog::AskQuestionsDialogState;
+use crate::ui_iced::batch_dialog::BatchDialogState;
+use crate::ui_iced::context_menu::{self, ContextRow, ContextTarget};
+use crate::ui_iced::dialogs::{DialogKind, DialogState};
+use crate::ui_iced::editor::EditorViewModel;
+use crate::ui_iced::logs::ScrollSnapshot;
+use crate::ui_iced::menu_surface::{refusal_label, refusal_row};
+use crate::ui_iced::message::Message;
+use crate::ui_iced::options_dialog::OptionsDialogState;
+use crate::ui_iced::search::SearchViewModel;
+use crate::ui_iced::tools_dialog::ToolsDialogState;
 
-/// Default window height, in logical points; see [`WINDOW_WIDTH_POINTS`].
-pub const WINDOW_HEIGHT_POINTS: f32 = 700.0;
-
-/// Name given to the CLI-injected / current-directory workspace content
-/// library.
-const WORKSPACE_LIBRARY_NAME: &str = "Workspace";
-
-/// Content-library kind for a plain-text workspace ([RUST-021]).
-const WORKSPACE_LIBRARY_KIND: &str = "text";
-
-/// Environment variable that redirects the UI-state snapshot to an explicit
-/// file ([`ui_state_storage_from_env`]), so cross-run restore experiments can
-/// point it inside a scratch dir.
-pub const UI_STATE_PATH_ENV: &str = "FASTMD_ICED_UI_STATE_PATH";
-
-/// Name of the production boot preset produced by [`launch_presets`].
-///
-/// The tier-4 `.ice` harness selects a boot strategy by this string; the
-/// live launch chain never reads it (see [`launch_presets`]).
-pub const LAUNCH_PRESET_DEFAULT: &str = "default";
-
-/// The iced application state.
-///
-/// A thin wrapper: the framework-free [`FastMdApp`] domain state plus the
-/// iced-specific runtime bits — the view-model half ([`ViewModels`]) and the
-/// floating-window half ([`OverlayState`]).
-pub struct AppState {
-    /// The framework-free FastMD domain state (orchestrator + panels + persisted
-    /// snapshot). All domain accessors route through here.
-    pub app: FastMdApp,
-    /// Live bus receivers for the inbound subscription bridge. Built eagerly in
-    /// [`build_state`], before that function publishes the startup
-    /// `ConfigArrived`, so the publish is never missed.
-    pub receivers: BusReceivers,
-    /// Injected UI-state storage handler ([RUST-024]). Used by the
-    /// close/save reduction in [`crate::ui_iced::update`].
-    pub storage: Arc<dyn UiStateStorage>,
-    /// Injected platform-shell seam ([RUST-024]). Every OS side effect the
-    /// reducer performs — open in editor, reveal in explorer, open a URL — goes
-    /// through this handle and nowhere else, so a test can install
-    /// [`RecordingOsShell`](crate::ui_iced::os_shell::RecordingOsShell) and
-    /// observe the intent instead of launching a real process ([RUST-006]).
-    /// [`build_state`] wires the production [`OpenerShell`].
-    pub shell: Arc<dyn OsShell>,
-    /// OS-reported DPI baseline captured at boot; `None` until the chained
-    /// `window::latest()` → `window::scale_factor` task settles.
-    ///
-    /// Diagnostic only — read through [`AppState::effective_scale_factor`].
-    /// iced already multiplies the `.scale_factor(...)` closure's return value
-    /// by this same OS factor, so it must NOT be folded back into the request
-    /// (see [`AppState::requested_scale_factor`]).
-    pub os_scale: Option<f32>,
-    /// The last known logical window size; the pane-resize ratio input. Seeded
-    /// from the booted (persisted) window size.
-    pub viewport: Size,
-    /// The middle three-pane grid state.
-    pub panes: pane_grid::State<layout::PaneKind>,
-    /// The middle-band pane/split ids discovered at construction.
-    pub band: layout::MiddleBandPanes,
-    /// Every panel and dialog view-model the view renders, rebuilt at the end
-    /// of each `update` by [`AppState::rebuild_view_models`].
-    pub models: ViewModels,
-    /// Cached pre-parsed and FTWA-solved document blocks (`TBL-044`), refreshed
-    /// only when document text, front matter, path, wrap strategy, render
-    /// width, or active find highlight state changes.
-    pub document_cache: crate::ui_iced::render::DocumentRenderCache,
-    /// Cached folder and note skill directory listings, refreshed on config or
-    /// relevant filesystem events rather than on every `update`.
-    pub skill_cache: SkillListingCache,
-    /// Cached parsed turns for the right-pane agent transcript, refreshed only
-    /// when `agent_transcript.content` changes.
-    pub transcript_cache: AgentTranscriptCache,
-    /// Reducer-owned floating-window state.
-    pub overlay: OverlayState,
-}
-
-/// Cached read-only listings of the `Skills/Folder` and `Skills/Note`
-/// directories so unrelated UI updates do not call `std::fs::read_dir` on the
-/// UI thread.
-#[derive(Debug, Default)]
-pub struct SkillListingCache {
-    folder_dir: Option<PathBuf>,
-    note_dir: Option<PathBuf>,
-    folder_skills: Vec<SkillFile>,
-    note_skills: Vec<SkillFile>,
-    dirty: bool,
-    rebuilds: u64,
-}
-
-impl SkillListingCache {
-    /// Returns the cached `(folder_skills, note_skills)` listings, re-reading
-    /// disk only when invalidated or when either resolved directory path
-    /// changed.
-    pub fn resolve(&mut self, app: &FastMdApp) -> (&[SkillFile], &[SkillFile]) {
-        let folder_dir = crate::ui_iced::panels::left::folder_skill_dir(app);
-        let note_dir = crate::ui_iced::panels::left::note_skill_dir(app);
-        if !self.dirty
-            && self.folder_dir.as_ref() == Some(&folder_dir)
-            && self.note_dir.as_ref() == Some(&note_dir)
-        {
-            return (&self.folder_skills, &self.note_skills);
-        }
-
-        self.folder_skills = AppConfig::list_skill_files_in(&folder_dir);
-        self.note_skills = AppConfig::list_skill_files_in(&note_dir);
-        self.folder_dir = Some(folder_dir);
-        self.note_dir = Some(note_dir);
-        self.dirty = false;
-        self.rebuilds += 1;
-        (&self.folder_skills, &self.note_skills)
-    }
-
-    /// Marks the cached skill listings stale so the next rebuild re-reads disk.
-    pub fn invalidate(&mut self) {
-        self.dirty = true;
-    }
-
-    /// Marks the cached listings stale when `path` overlaps either cached skill
-    /// directory (either inside it or an ancestor of it).
-    pub fn invalidate_if_affects(&mut self, path: &Path) {
-        let affects = |dir: &Path| path.starts_with(dir) || dir.starts_with(path);
-        if self.folder_dir.as_deref().is_some_and(affects)
-            || self.note_dir.as_deref().is_some_and(affects)
-        {
-            self.dirty = true;
-        }
-    }
-
-    /// Number of times this cache has read the skill directories from disk.
-    #[must_use]
-    pub fn rebuild_count(&self) -> u64 {
-        self.rebuilds
-    }
-}
-
-impl AppState {
-    /// The value to hand to iced's `.scale_factor(...)` builder.
-    ///
-    /// **This is the user multiplier alone.** iced 0.14 multiplies whatever this
-    /// closure returns by the window's own OS DPI factor before it builds the
-    /// viewport (`iced_winit-0.14.1/src/window/state.rs:68` and `:212`:
-    /// `Viewport::with_physical_size(physical, window.scale_factor() * scale_factor)`),
-    /// so folding [`AppState::os_scale`] in here would apply the OS scale
-    /// **twice**. The persisted multiplier sits on top of the OS baseline, and
-    /// iced supplies that baseline itself.
-    #[must_use]
-    pub fn requested_scale_factor(&self) -> f32 {
-        self.app.persisted_ui_state.font_size_scale.unwrap_or(1.0)
-    }
-
-    /// The effective on-screen scale: the OS DPI factor iced applies times the
-    /// persisted user multiplier.
-    ///
-    /// Diagnostic only — never feed this to `.scale_factor(...)`, it would
-    /// double-count the OS factor (see [`Self::requested_scale_factor`]).
-    #[must_use]
-    pub fn effective_scale_factor(&self) -> f32 {
-        persisted::compose_scale_factor(
-            self.os_scale.unwrap_or(1.0),
-            self.app.persisted_ui_state.font_size_scale,
-        )
-    }
-
-    /// Re-snapshots every view-model from the domain state and the
-    /// reducer-held overlay state.
-    ///
-    /// This is how the view-model lifetime problem is resolved: every panel
-    /// function returns an `Element<'_, Message>` that **borrows** its
-    /// view-model, so a view-model built inside `view` cannot outlive the
-    /// call (E0515). Building them at the end of `update` instead — where
-    /// the domain state has just finished mutating — lets `view` stay a pure
-    /// borrow over `&AppState`.
-    pub fn rebuild_view_models(&mut self) {
-        self.models = ViewModels::from_app_cached(
-            &self.app,
-            &self.overlay,
-            &mut self.skill_cache,
-            &mut self.transcript_cache,
-        );
-        self.overlay.find_open = self.models.find.open;
-        self.refresh_document_cache();
-        self.refresh_hamburger_rects();
-        self.refresh_context_rects();
-        self.sync_movable_hosts();
-    }
-
-    /// Refreshes [`Self::document_cache`] when the visible document's inputs
-    /// have changed (`TBL-044`), skipping parsing and FTWA layout on cache
-    /// hits and whenever the empty state owns the center pane.
-    fn refresh_document_cache(&mut self) {
-        if !self.models.center.has_tabs() {
-            return;
-        }
-        let width = crate::ui_iced::view::document_width(self);
-        let tabs = &self.app.orchestrator.tabs;
-        let strategy = self.app.orchestrator.config.deficit_strategy();
-        let ctx = crate::ui_iced::view::build_document_render_context(
-            strategy,
-            tabs.loaded_path.clone(),
-            &self.models.find,
-        );
-        self.document_cache.refresh(
-            &tabs.current_markdown,
-            tabs.current_yaml.as_ref(),
-            tabs.loaded_path.as_ref(),
-            width,
-            &ctx,
-        );
-    }
-
-    /// Reconcile the two Band-1 movable hosts with the visibility the
-    /// view-models just reported (`UIF-MOV-001`, INT-6).
-    ///
-    /// Run from [`rebuild_view_models`](Self::rebuild_view_models) so the
-    /// hosts track exactly the `logs.visible` / `debug.visible` the overlay
-    /// host mounts — there is no second copy of "is this card open" that
-    /// could disagree — and so a viewport resize reaches them. The second
-    /// half matters: `MovableHost` clamps against the viewport it was
-    /// given, so a card that outlives a window shrink has to be pulled back
-    /// into reach or its title bar ends up off-screen and unreachable,
-    /// which is the failure `UIF-MOV-002` exists to prevent.
-    ///
-    /// Idempotent: opening an already-open card and closing an
-    /// already-closed one are both no-ops, so running this on every
-    /// `update` costs two `Option` matches and a viewport comparison.
-    ///
-    /// [RUST-020]: mutates only `overlay`'s hosts/registry/focus and the
-    /// persisted geometry through the injected handler. Publishes nothing
-    /// to a bus and touches no filesystem path directly — the write goes
-    /// through [`UiStateGeometryStorage`], which is the whole point of the
-    /// [`GeometryStorage`] seam ([RUST-024]).
-    pub fn sync_movable_hosts(&mut self) {
-        let viewport = Rectangle::new(Point::ORIGIN, self.viewport);
-        let logs_visible = self.models.logs.visible;
-        let debug_visible = self.models.debug.visible;
-
-        let OverlayState {
-            debug_movable,
-            logs_movable,
-            logs_visible: logs_visible_flag,
-            surfaces,
-            utility_focus,
-            ..
-        } = &mut self.overlay;
-
-        *logs_visible_flag = self.models.logs.visible;
-
-        let mut storage =
-            UiStateGeometryStorage::new(&mut self.app.persisted_ui_state, self.storage.as_ref());
-
-        sync_one_movable_host(
-            debug_movable,
-            SURFACE_ID_AGENT_DEBUG,
-            strings::AGENT_DEBUG_WINDOW,
-            debug_visible,
-            viewport,
-            utility_focus,
-            surfaces,
-            &mut storage,
-        );
-        sync_one_movable_host(
-            logs_movable,
-            SURFACE_ID_LOGS,
-            strings::BACKGROUND_LOGS_WINDOW,
-            logs_visible,
-            viewport,
-            utility_focus,
-            surfaces,
-            &mut storage,
-        );
-    }
-
-    /// Recomputes the solved rectangles of the open hamburger cards
-    /// (`UIF-FMENU-001`, `UIF-FMENU-002`) into
-    /// [`OverlayState::hamburger_rects`].
-    ///
-    /// Run from [`rebuild_view_models`](Self::rebuild_view_models) so the
-    /// geometry stays current against **both** inputs the cards depend on:
-    /// a viewport resize, and a chat-model list that changed while the menu
-    /// was open and therefore changed the card's height. Because the
-    /// cascade's open state and the anchor inputs are both pure here, the
-    /// rectangles the registry holds are the rectangles the view paints —
-    /// there is no second solve that could disagree.
-    ///
-    /// A closed tree refreshes to an empty list, so the registered surface
-    /// never keeps a stale region after dismissal.
-    ///
-    /// [RUST-020]: mutates only `overlay.hamburger_rects`; no I/O.
-    pub fn refresh_hamburger_rects(&mut self) {
-        self.overlay.hamburger_rects = if self.overlay.hamburger_open {
-            crate::ui_iced::hamburger::open_card_rects(
-                &self.overlay.hamburger_cascade,
-                self.viewport,
-            )
-        } else {
-            Vec::new()
-        };
-    }
-
-    /// Recomputes the solved rectangles of the open context-menu cards into
-    /// [`ContextMenu::rects`] (`UIF-CMENU-001`).
-    ///
-    /// Same reason as [`refresh_hamburger_rects`](Self::refresh_hamburger_rects):
-    /// the placement depends on the viewport, and a resize that lands while a
-    /// context menu is open must move the card the same way the solver would
-    /// have placed it on the frame that opened it. The anchor itself is fixed
-    /// at open time — the pointer that opened the menu, not the live cursor —
-    /// so only the viewport side of the solve is ever refreshed here.
-    ///
-    /// [RUST-020]: mutates only `overlay.context_menu.rects`; no I/O.
-    pub fn refresh_context_rects(&mut self) {
-        if let Some(menu) = self.overlay.context_menu.as_mut() {
-            menu.rects = context_menu::open_card_rects(&menu.cascade, menu.anchor, self.viewport);
-        }
-    }
-
-    /// Which floating windows are showing, bottom-most layer first.
-    /// Delegates to [`mounted_layers`].
-    #[must_use]
-    pub fn mounted_layers(&self) -> Vec<OverlayLayer> {
-        mounted_layers(&self.overlay, &self.models)
-    }
-}
-
+use super::view_models::ViewModels;
 /// A floating context menu: the target it was opened on, the live menu
 /// cascade, and the geometry solved for it.
 ///
@@ -607,7 +188,7 @@ fn log_context_open_refused(
 ///
 /// Spelled as a short label rather than `?target` so the field stays a stable,
 /// groupable token instead of a debug dump that changes shape with the payload.
-fn context_target_kind(target: &ContextTarget) -> &'static str {
+pub(super) fn context_target_kind(target: &ContextTarget) -> &'static str {
     match target {
         ContextTarget::TreeDirectory { .. } => "tree_directory",
         ContextTarget::TreeFile { .. } => "tree_file",
@@ -638,6 +219,12 @@ pub struct TooltipState {
     pub warm_session: WarmSession,
     /// The currently active tooltip, if any.
     pub active_tooltip: Option<TooltipId>,
+    /// Reducer-computed visibility for the active tooltip so `view()` never
+    /// reads wall-clock time (`TimeMs::now()`).
+    pub visible: bool,
+    /// Monotonic generation bumped on every enter/exit so stale delayed ticks
+    /// from `ui_iced::timer::delay` are ignored.
+    pub tick_generation: u64,
 }
 
 /// Which tooltip is currently active.
@@ -799,6 +386,12 @@ pub struct OverlayState {
     pub search: SearchViewModel,
     /// Last reported pointer position, the anchor source for context menus.
     pub cursor: Option<iced::Point>,
+    /// Zero-message lock-free pointer slot updated by
+    /// [`CursorTracker`](crate::ui_iced::pointer_area::CursorTracker) inside
+    /// `view::base_bands`.
+    pub cursor_slot: crate::ui_iced::pointer_area::CursorSlot,
+    /// Last reported center document viewer viewport for virtualized rendering.
+    pub doc_scroll: crate::ui_iced::render::ScrollSnapshot,
     /// The agent transcript's "Thinking Process" disclosure state.
     pub thinking_expanded: bool,
     /// Last reported background-logs viewport.
@@ -831,7 +424,7 @@ pub struct OverlayState {
     /// Owned here rather than by the panel because the panel is a pure
     /// view: the row's `mouse_area` reports the crossing, the reducer
     /// records it, and it comes back down as
-    /// [`LeftPanelViewModel::hovered_row`](super::panels::left::LeftPanelViewModel::hovered_row)
+    /// [`LeftPanelViewModel::hovered_row`](crate::ui_iced::panels::left::LeftPanelViewModel::hovered_row)
     /// for the view to branch on (§6).
     ///
     /// Keyed by **path**, never by row index. iced 0.14 reconciles
@@ -844,7 +437,7 @@ pub struct OverlayState {
     ///
     /// Cleared on the row's own `RowLeft`, and pruned whenever the
     /// visible row list no longer contains it — see
-    /// `prune_hovered_row` in `ui_iced/update.rs`, which runs in the
+    /// `prune_hovered_row` in `ui_iced/update/frame_tail.rs`, which runs in the
     /// frame tail right after the tree cache is refreshed.
     pub hovered_tree_row: Option<PathBuf>,
     /// The `hoarfrost` z-band index of the surfaces currently open
@@ -904,9 +497,9 @@ pub struct OverlayState {
     /// `Esc`-closable; the explicit `SURFACE_ID_LOGS` arm of
     /// `ClosableSurfaces::unwind` is what holds that refusal.
     pub logs_movable: Option<MovableHost>,
-    /// Mirror of [`BackgroundLogsViewModel::visible`]
+    /// Mirror of [`BackgroundLogsViewModel::visible`](crate::ui_iced::logs::BackgroundLogsViewModel::visible)
     /// (`crate::ui_iced::logs::BackgroundLogsViewModel`), written by
-    /// [`AppState::sync_movable_hosts`].
+    /// [`AppState::sync_movable_hosts`](crate::ui_iced::app::AppState::sync_movable_hosts).
     ///
     /// The log viewer's visibility has never been a reducer-held field — it
     /// is application state owned by
@@ -947,7 +540,7 @@ pub struct OverlayState {
     /// Whether the agent prompt input currently holds keyboard focus.
     ///
     /// Drives conditional mounting of
-    /// [`subscription::prompt_history_keyboard_events`] so ArrowUp/ArrowDown
+    /// [`crate::ui_iced::subscription::prompt_history_keyboard_events`] so ArrowUp/ArrowDown
     /// recall prompts only while the user is in the prompt field.
     pub prompt_input_focused: bool,
     /// Whether `agent_panel_state.command_input` was most recently populated by
@@ -986,6 +579,8 @@ impl Default for OverlayState {
             utility_focus: FocusState::new(),
             search: SearchViewModel::new(),
             cursor: None,
+            cursor_slot: crate::ui_iced::pointer_area::CursorSlot::new(),
+            doc_scroll: crate::ui_iced::render::ScrollSnapshot::default(),
             thinking_expanded: true,
             logs_scroll: None,
             agent_scroll: None,
@@ -1073,7 +668,7 @@ fn sync_surface_with_regions(
 /// [`OverlayState::close_topmost`], not from every update, so it must never
 /// be relied on to correct a drag the user has just finished.
 #[allow(clippy::too_many_arguments)]
-fn sync_one_movable_host(
+pub(super) fn sync_one_movable_host(
     slot: &mut Option<MovableHost>,
     id: &str,
     title: &'static str,
@@ -1122,6 +717,14 @@ fn cancel_drag_capture(_capture: &DragCapture) -> bool {
 }
 
 impl OverlayState {
+    /// Returns the latest pointer position from the zero-message
+    /// [`CursorSlot`](crate::ui_iced::pointer_area::CursorSlot), falling back
+    /// to [`Self::cursor`] for reducer/test paths that write it directly.
+    #[must_use]
+    pub fn live_cursor(&self) -> Option<Point> {
+        self.cursor_slot.get().or(self.cursor)
+    }
+
     /// Reconciles the derived [`SurfaceRegistry`] against the
     /// reducer-held window-state fields (`UIF-ZORD-*`, `UIF-WIN-003`).
     ///
@@ -1155,8 +758,8 @@ impl OverlayState {
     ///
     /// The hamburger and the tree/tab context menu are registered with the
     /// **solved card rectangles** the framework anchor solver produced
-    /// ([`refresh_hamburger_rects`](AppState::refresh_hamburger_rects) and
-    /// [`refresh_context_rects`](AppState::refresh_context_rects)), one
+    /// ([`refresh_hamburger_rects`](crate::ui_iced::app::AppState::refresh_hamburger_rects) and
+    /// [`refresh_context_rects`](crate::ui_iced::app::AppState::refresh_context_rects)), one
     /// region per open card. That closes the INT-2 review area for both menu
     /// surfaces: `route_pointer` now answers
     /// `hoarfrost::surface::zorder::PointerTarget::Surface`
@@ -1773,11 +1376,32 @@ pub const SURFACE_ID_LOGS: &str = "overlay.logs";
 /// Registry id of the modeless in-document find overlay (Ctrl+F).
 pub const SURFACE_ID_FIND_DIALOG: &str = "overlay.find_dialog";
 
+/// Returns the Band-1 movable utility draw order (`[bottom, top]`) derived
+/// from [`OverlayState::surfaces`], so click-to-raise visually promotes the
+/// clicked card above the other.
+#[must_use]
+pub fn band1_order(overlay: &OverlayState) -> [OverlayLayer; 2] {
+    let mut logs_pos = None;
+    let mut debug_pos = None;
+    for (idx, surface) in overlay.surfaces.surfaces().iter().enumerate() {
+        match surface.id().as_str() {
+            SURFACE_ID_LOGS => logs_pos = Some(idx),
+            SURFACE_ID_AGENT_DEBUG => debug_pos = Some(idx),
+            _ => {}
+        }
+    }
+    match (logs_pos, debug_pos) {
+        (Some(l), Some(d)) if l > d => [OverlayLayer::AgentDebug, OverlayLayer::Logs],
+        _ => [OverlayLayer::Logs, OverlayLayer::AgentDebug],
+    }
+}
+
 /// The z-ordered set of showing layers, bottom-most first.
 ///
 /// The order is the draw order: the context menu sits above the panels, the
-/// editor above that, then the small dialogs, the log viewer, the debug
-/// window, the tools dialog, the identity window and the batch dialog last.
+/// editor above that, then the small dialogs, the Band-1 movable cards
+/// ordered by [`band1_order`], the find dialog, the tools dialog, options,
+/// about, batch, and ask-questions last.
 ///
 /// [RUST-020]: pure.
 #[must_use]
@@ -1792,11 +1416,14 @@ pub fn mounted_layers(overlay: &OverlayState, models: &ViewModels) -> Vec<Overla
     if overlay.dialog.is_open() {
         layers.push(OverlayLayer::Dialog);
     }
-    if models.logs.visible {
-        layers.push(OverlayLayer::Logs);
-    }
-    if models.debug.visible {
-        layers.push(OverlayLayer::AgentDebug);
+    for card in band1_order(overlay) {
+        match card {
+            OverlayLayer::Logs if models.logs.visible => layers.push(OverlayLayer::Logs),
+            OverlayLayer::AgentDebug if models.debug.visible => {
+                layers.push(OverlayLayer::AgentDebug)
+            }
+            _ => {}
+        }
     }
     if models.find.open {
         layers.push(OverlayLayer::FindDialog);
@@ -1818,839 +1445,3 @@ pub fn mounted_layers(overlay: &OverlayState, models: &ViewModels) -> Vec<Overla
     }
     layers
 }
-
-/// Every panel and dialog view-model the iced view renders.
-///
-/// The view holds no state of its own: each field is a snapshot the reducer
-/// rebuilt after the last mutation, which is what lets
-/// [`crate::ui_iced::view::view`] borrow them (see
-/// [`AppState::rebuild_view_models`] for why they cannot be built there).
-#[derive(Debug)]
-pub struct ViewModels {
-    /// Top toolbar.
-    pub top: TopBarViewModel,
-    /// Left file-tree / search panel.
-    pub left: LeftPanelViewModel,
-    /// Center tab strip and document viewer.
-    pub center: CenterPanelViewModel,
-    /// Right-pane agent dialog panel.
-    pub agent: AgentPanelViewModel,
-    /// Background-process log viewer.
-    pub logs: BackgroundLogsViewModel,
-    /// Agent debug window.
-    pub debug: AgentDebugViewModel,
-    /// Tools dialog card.
-    pub tools: ToolsDialogViewModel,
-    /// Options dialog card.
-    pub options: OptionsDialogViewModel,
-    /// Batch prompt dialog card.
-    pub batch: BatchDialogViewModel,
-    /// Interactive `ask_questions` modal card.
-    pub ask_questions: AskQuestionsViewModel,
-    /// About card.
-    pub about: AboutViewModel,
-    /// Third-party attributions card.
-    pub attributions: AttributionsViewModel,
-    /// In-document find overlay (Ctrl+F).
-    pub find: FindDialogViewModel,
-}
-
-impl ViewModels {
-    /// Snapshots every view-model off `app`, merging in the reducer-held state
-    /// that the individual `from_app` constructors cannot see.
-    ///
-    /// Five merges are required because each underlying `from_app` reports a
-    /// default where the iced reducer owns the real value:
-    ///
-    /// * the left panel's search fields come from [`SearchViewModel`], because
-    ///   `LeftPanelViewModel::from_app` reads the domain `TreeSearch`, which
-    ///   stays empty in this build;
-    /// * the left panel's `multi_select` comes from
-    ///   [`OverlayState::modifiers`], because `LeftPanelViewModel::from_app`
-    ///   has no modifier input and reports `false` (UI-022);
-    /// * the left panel's `hovered_row` comes from
-    ///   [`OverlayState::hovered_tree_row`], because the pointer crossing is
-    ///   reported by the row's `mouse_area` into the reducer and
-    ///   `LeftPanelViewModel::from_app` has no pointer input (INT-10);
-    /// * the agent panel's disclosure comes from
-    ///   [`OverlayState::thinking_expanded`], because
-    ///   `AgentPanelViewModel::from_app` hardcodes `true`;
-    /// * the debug window's expanded rows come from [`AgentDebugWindowState`],
-    ///   because `AgentDebugViewModel::from_app` returns an empty set.
-    ///
-    /// Side effects: everything a closed window or unchanged buffer would need
-    /// is skipped so a workspace scan or pointer burst cannot starve the UI
-    /// thread:
-    ///
-    /// * the Typst PATH probe is memoised process-wide
-    ///   (`fastmd_pdf::find_typst_binary`);
-    /// * the folder- and note-skill listings are read once per uncached rebuild
-    ///   (shared across the left panel and tab strip); [`Self::from_app_cached`]
-    ///   additionally memoises them in [`SkillListingCache`] until config or
-    ///   relevant filesystem events invalidate them;
-    /// * the Tools registry deep clone is built only while that dialog is open;
-    /// * the debug window's per-entry deep clone + JSON pretty-print is skipped
-    ///   while it is closed ([`AgentDebugViewModel::closed`]);
-    /// * the background-log ring buffer is not cloned while the viewer is
-    ///   closed ([`BackgroundLogsViewModel::closed`]) — which also stops the
-    ///   UI contending that mutex with the worker thread that fills it;
-    /// * [`Self::from_app_cached`] reuses [`AgentTranscriptCache`] so the agent
-    ///   transcript is only re-parsed when its content changes.
-    ///
-    /// [`AgentDebugViewModel::closed`]: crate::ui_iced::agent_debug::AgentDebugViewModel::closed
-    /// [`BackgroundLogsViewModel::closed`]: crate::ui_iced::logs::BackgroundLogsViewModel::closed
-    #[must_use]
-    pub fn from_app(app: &FastMdApp, overlay: &OverlayState) -> Self {
-        let folder_skills = crate::ui_iced::panels::left::folder_skill_files(app);
-        let note_skills = crate::ui_iced::panels::left::note_skill_files(app);
-        let turns = crate::ui_iced::agent::panel_state::turns_from_content(
-            &app.orchestrator.agent_transcript.content,
-        );
-        Self::build(app, overlay, folder_skills, note_skills, turns)
-    }
-
-    /// Snapshots every view-model off `app`, reusing `skill_cache` and
-    /// `transcript_cache` to avoid filesystem scans and transcript re-parsing
-    /// on unrelated updates.
-    #[must_use]
-    pub fn from_app_cached(
-        app: &FastMdApp,
-        overlay: &OverlayState,
-        skill_cache: &mut SkillListingCache,
-        transcript_cache: &mut AgentTranscriptCache,
-    ) -> Self {
-        let (folder_skills, note_skills) = skill_cache.resolve(app);
-        let folder_skills = folder_skills.to_vec();
-        let note_skills = note_skills.to_vec();
-        let turns = transcript_cache
-            .get_or_parse(&app.orchestrator.agent_transcript.content)
-            .to_vec();
-        Self::build(app, overlay, folder_skills, note_skills, turns)
-    }
-
-    /// Shared view-model assembly given pre-resolved skill listings and parsed
-    /// transcript turns.
-    fn build(
-        app: &FastMdApp,
-        overlay: &OverlayState,
-        folder_skills: Vec<SkillFile>,
-        note_skills: Vec<SkillFile>,
-        turns: Vec<crate::ui_iced::agent::panel_state::TranscriptTurn>,
-    ) -> Self {
-        let mut left =
-            LeftPanelViewModel::from_app_with_skills(app, folder_skills, note_skills.clone());
-        left.set_query(overlay.search.query());
-        left.is_searching = overlay.search.is_filtering();
-        left.results = overlay.search.results_arc();
-        // UI-022: `from_app` has no modifier input and defaults the field
-        // to `false`; the tracked keyboard state lives on the overlay, so
-        // the override happens here alongside the other search merges.
-        left.multi_select = overlay.modifiers.shift();
-        left.hovered_row = overlay.hovered_tree_row.clone();
-
-        let center = CenterPanelViewModel::from_app_with_note_skills(app, note_skills);
-
-        let agent = AgentPanelViewModel::from_app_with_turns(app, turns)
-            .with_thinking_expanded(overlay.thinking_expanded);
-
-        let mut debug = AgentDebugViewModel::from_app(app);
-        debug.expanded = overlay.debug.expanded_ids().clone();
-
-        let batch = if overlay.batch.is_open() {
-            overlay.batch.model().clone()
-        } else {
-            BatchDialogViewModel::from_config(&app.orchestrator.dialogs.batch_dialog_config)
-        }
-        .with_status(batch_run_status(&app.orchestrator.dialogs));
-
-        // The tools snapshot deep-clones the whole tool-group registry plus
-        // per-tool auth facts and char counts. It is only rendered while the
-        // dialog is open, so building it every message is pure waste during
-        // a workspace scan.
-        let tools = if overlay.tools.is_open() {
-            ToolsDialogViewModel::from_app(app)
-        } else {
-            ToolsDialogViewModel::empty()
-        };
-
-        let options = if overlay.options.is_open() {
-            OptionsDialogViewModel::from_state(&overlay.options)
-        } else {
-            OptionsDialogViewModel::empty()
-        };
-
-        let ask_questions = if overlay.ask_questions.is_open() {
-            AskQuestionsViewModel::from_state(&overlay.ask_questions)
-        } else {
-            AskQuestionsViewModel::empty()
-        };
-
-        Self {
-            top: TopBarViewModel::from_app(app),
-            left,
-            center,
-            agent,
-            logs: BackgroundLogsViewModel::from_app(app),
-            debug,
-            tools,
-            options,
-            batch,
-            ask_questions,
-            about: AboutViewModel::from_build(),
-            attributions: AttributionsViewModel::from_catalog(),
-            find: FindDialogViewModel::from_app(app, overlay.modifiers.shift()),
-        }
-    }
-}
-
-/// Projects the [`crate::ui::Dialogs`] batch-run fields onto the
-/// [`BatchRunStatus`] the card renders.
-///
-/// [RUST-020]: pure — reads the handle's liveness, mutates nothing.
-#[must_use]
-fn batch_run_status(dialogs: &crate::ui::Dialogs) -> BatchRunStatus {
-    use std::sync::atomic::Ordering;
-
-    BatchRunStatus {
-        has_handle: dialogs.batch_handle.is_some(),
-        finished: dialogs
-            .batch_handle
-            .as_ref()
-            .is_some_and(|handle| handle.thread.is_finished()),
-        cancel_requested: dialogs
-            .batch_cancel_flag
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed)),
-    }
-}
-
-/// `AppState` is not `Debug`-derivable (`FastMdApp` is not `Debug`), so the
-/// iced runtime bits are reported and the domain state is named opaquely.
-impl core::fmt::Debug for AppState {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AppState")
-            .field("app", &"<FastMdApp>")
-            .field("receivers", &"<BusReceivers>")
-            .field("storage", &"<dyn UiStateStorage>")
-            .field("shell", &"<dyn OsShell>")
-            .field("os_scale", &self.os_scale)
-            .field("viewport", &self.viewport)
-            .field("panes", &self.panes)
-            .field("band", &self.band)
-            .field("models", &self.models)
-            .field("skill_cache", &self.skill_cache)
-            .field("transcript_cache", &self.transcript_cache)
-            .field("overlay", &self.overlay)
-            .finish()
-    }
-}
-
-/// Everything [`launch`] / [`boot`] needs, fully injected ([RUST-024]).
-///
-/// The composition root (a binary) resolves the concrete handlers; the
-/// library never hardcodes a platform-default location. `Clone` so the
-/// iced `BootFn` closure can re-call [`boot_with_persisted`] without
-/// moving the captured handlers out.
-#[derive(Clone)]
-pub struct LaunchInputs {
-    /// The loaded application configuration (pre-CLI-injection).
-    pub config: AppConfig,
-    /// The `Bus<ConfigArrived>` fan-out channel.
-    pub config_bus: Bus<ConfigArrived>,
-    /// Injected configuration storage handler ([RUST-024]).
-    pub config_storage: Arc<dyn ConfigStorageHandler>,
-    /// Injected persisted-UI-state storage handler ([RUST-024]).
-    pub ui_state_storage: Arc<dyn UiStateStorage>,
-    /// Process arguments (`std::env::args()`), the input to the CLI
-    /// workspace injection performed by [`apply_cli_workspace`].
-    pub args: Vec<String>,
-}
-
-/// Builds the full [`AppState`] without touching the framework.
-///
-/// Three things the iced path needs are handled here:
-///
-/// 1. the persisted snapshot is supplied by the caller, loaded through the
-///    injected [`UiStateStorage`];
-/// 2. the loaded `config` is **direct-injected** into the orchestrator and
-///    the agent — the UI does not wait on the startup broadcast;
-/// 3. the real background-event `rx` is handed to the [`BusReceivers`]
-///    bridge, so the orchestrator's own `rx` drain is unused and gets an
-///    inert, never-fed channel. The bridge is the single inbound path.
-///
-/// The platform-shell seam is wired here as well: [`AppState::shell`] gets the
-/// production [`OpenerShell`], so this is the one place the concrete `opener`
-/// implementation is chosen. A test (or a replay harness that must not launch
-/// browsers) replaces the field with
-/// [`RecordingOsShell`](crate::ui_iced::os_shell::RecordingOsShell) after
-/// construction.
-///
-/// Side effects at construction: the FastMD font collections are
-/// registered synchronously into the shared iced font system (first thing,
-/// so no glyph can resolve before the faces exist), then the background
-/// worker thread (`BackgroundTask::new`), the MCP config-subscriber thread
-/// (`spawn_config_subscription`) and the `std::sync::mpsc` → async
-/// forwarding thread (inside [`BusReceivers`]) are spawned. The startup
-/// `ConfigArrived` is published synchronously right before returning, after
-/// every subscriber above is registered, so the `CONFIG_ARRIVAL_TIMEOUT`
-/// waits never miss it. Until then, none of them touch the filesystem.
-pub fn build_state(
-    config: AppConfig,
-    config_bus: &Bus<ConfigArrived>,
-    config_storage: Arc<dyn ConfigStorageHandler>,
-    ui_state_storage: Arc<dyn UiStateStorage>,
-    persisted: PersistedUiState,
-) -> AppState {
-    // Font registration, performed **synchronously** and first: the faces
-    // must be in the shared iced font system before anything resolves a
-    // glyph. `iced::font::load` would defer the same work to the iced
-    // scheduler (`Action::LoadFont` is only handled by the winit event loop,
-    // after `boot` returns), leaving the first frames shaping against a
-    // database without the FastMD collections. Same reasoning as the
-    // `ConfigArrived` publish below. The outcome is not logged here — it is
-    // latched, and [`fonts::font_boot_task`] replays it into
-    // `BootMessage::FontLoadFinished`, where `reduce_boot` raises the ERROR
-    // ([NFR-001]).
-    let _ = fonts::register_fonts();
-
-    // Background worker + event channel.
-    let background_task = BackgroundTask::new(config_bus.clone());
-    // The tools manager subscribes to the same bus and performs the one-time
-    // MCP initialisation off the UI thread.
-    let tool_context = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
-        crate::agent::AgentToolContext::new(crate::agent::tools::registry::ToolRegistry::new()),
-    ));
-    crate::agent::spawn_config_subscription(
-        tool_context.clone(),
-        config_bus.clone(),
-        background_task.tx.clone(),
-    );
-    let finished_watcher_slot = background_task.finished_watcher.clone();
-    let background_manager = Arc::new(Mutex::new(BackgroundLogs::new()));
-    crate::background::logs::register_ui_logs(background_manager.clone());
-
-    let browser_session = std::sync::Arc::new(crate::agent::BrowserSession::new(
-        &crate::config::AppConfig::default(),
-    ));
-    let pdf_backing_tracker = crate::agent::session::PdfBackingTracker::new();
-
-    // The agent's streaming-event bus + observer fan-out (bus observer for
-    // the UI, conversation logger for disk), so the UI sees the same
-    // `AgentEvent` stream the session produces.
-    let agent_event_bus = Bus::new();
-    let agent_event_reader = agent_event_bus.subscribe();
-    let agent_event_bus_clone = agent_event_bus.clone();
-    let observer_factory: crate::agent::events::AgentObserverFactory =
-        std::sync::Arc::new(move |session_id| {
-            let bus_observer =
-                std::sync::Arc::new(crate::bus::events::agent::BusAgentEventObserver::new(
-                    session_id,
-                    agent_event_bus_clone.clone(),
-                ));
-            let logger_observer = std::sync::Arc::new(
-                crate::ui::agent::conversation_logger::ConversationLoggerObserver::new(
-                    session_id,
-                    crate::config::AppConfig::get_system_library_path().join("Conversations"),
-                ),
-            );
-            std::sync::Arc::new(crate::bus::events::agent::CompositeAgentEventObserver::new(
-                vec![bus_observer, logger_observer],
-            ))
-        });
-
-    let (questions_tx, questions_rx) = futures::channel::mpsc::unbounded();
-    let question_gate = IcedQuestionGate::new(questions_tx, None);
-
-    let agent_builder = AgentSession::builder()
-        .with_observer_factory(observer_factory)
-        .with_file_observer(std::sync::Arc::new(
-            crate::agent::session::bus_observer::AppFileObserver::new(
-                background_task.file_event_bus.clone(),
-            ),
-        ))
-        .with_extension(browser_session.clone())
-        .with_extension(Arc::new(crate::agent::tools::browser::BrowserExt(
-            browser_session.clone(),
-        )))
-        .with_extension(Arc::new(
-            fastmd_agent::tools::question::UserQuestionGateExt(Arc::new(question_gate)),
-        ))
-        .with_extension(Arc::new(pdf_backing_tracker.clone()))
-        .with_tool_call_policy(Arc::new(pdf_backing_tracker.clone()))
-        .with_tool_context(tool_context.clone());
-    #[cfg(feature = "vector-search")]
-    let agent_builder = agent_builder.with_extension(Arc::new(
-        crate::agent::tools::vector_search::VectorSearchExt(
-            background_task.vector_search_service.clone(),
-        ),
-    ));
-    let agent = agent_builder.build();
-    // Direct injection: the agent gets the loaded config now, so it never
-    // depends on the startup broadcast for its own initialisation.
-    let agent_cfg = match config_storage.config_dir() {
-        Some(dir) => config.to_agent_config_with_path(dir.join("config.yaml")),
-        None => config.to_agent_config(),
-    };
-    agent.set_agent_config(agent_cfg);
-
-    let event_bus = background_task.file_event_bus;
-    let dir_event_bus = background_task.dir_event_bus;
-    // The single source of truth for file/directory state. Under the iced
-    // bridge the reducer applies every event the messages carry, so the
-    // projection's internal readers stay unwired (no double application).
-    let workspace = Workspace::new(None, Some(dir_event_bus.subscribe()));
-
-    // Project the persisted snapshot onto the live panel/selection/dialog
-    // state.
-    let mut persisted = persisted;
-    let mut layout = PanelLayout::new();
-    if let Some(w) = persisted.left_panel_width {
-        layout.left_panel_width = Some(w);
-    }
-    if let Some(w) = persisted.right_panel_width {
-        layout.right_panel_width = Some(w);
-    }
-    let mut selection = FileSelection::new();
-    for dir in &persisted.expanded_dirs {
-        selection.expanded_dirs.insert(dir.clone());
-    }
-    let mut dialogs = Dialogs::new();
-    dialogs.batch_dialog_config = crate::agent::batch::types::BatchDialogConfig {
-        available_dirs: config
-            .content_libraries
-            .iter()
-            .map(|lib| PathBuf::from(&lib.root_folder))
-            .collect(),
-        // Virtual label per root, taken from the same iterator order so the
-        // index alignment holds.
-        available_dir_labels: config
-            .content_libraries
-            .iter()
-            .map(|lib| lib.name.clone())
-            .collect(),
-        ..Default::default()
-    };
-    // First-run auto-show of the About window.
-    crate::ui_iced::about::apply_first_run_auto_show(
-        &mut persisted,
-        &mut dialogs,
-        crate::ui_iced::about::APP_VERSION,
-    );
-
-    let user_command_bus = crate::bus::core::Bus::new();
-    let user_command_reader = user_command_bus.subscribe();
-
-    // The real background-event channel goes to the [`BusReceivers`] bridge;
-    // the orchestrator's own `rx` drain is unused here, so it gets an inert,
-    // never-fed channel. `try_recv` on it returns immediately (no blocking) —
-    // the bridge is the single inbound path.
-    let (_inert_tx, inert_rx) = std::sync::mpsc::channel();
-    let receivers = BusReceivers::new(
-        config_bus,
-        &event_bus,
-        &dir_event_bus,
-        &agent_event_bus,
-        background_task.rx_futures,
-    )
-    .with_questions(questions_rx);
-
-    // Startup `ConfigArrived` publish, performed **synchronously**: the
-    // subscribers it must reach — the background worker thread
-    // (`BackgroundTask::new`), the MCP config subscriber
-    // (`spawn_config_subscription`) and the [`BusReceivers`] bridge's config
-    // lane (this publish is the third and last subscriber) — are all
-    // registered above, so ordering is guaranteed without a task
-    // round-trip. Deferring the send through an iced `Task` would hand it to
-    // the iced scheduler, which can land seconds after `boot` (behind the
-    // font-registration boot task); the waiting subscribers would then hit
-    // their `CONFIG_ARRIVAL_TIMEOUT`, fall back to `AppConfig::default()`
-    // and the initial library scan would discover nothing.
-    let subscribers = config_bus.publish(ConfigArrived::new(config.clone()));
-    tracing::info!(
-        name = "ui_iced.boot.config_published",
-        subscribers,
-        "startup ConfigArrived published for background workers"
-    );
-
-    let user_file_operation_worker =
-        crate::background::UserFileOperationWorker::spawn(background_task.tx.clone());
-
-    // Defect #12 / F-2: a pane width remembered by a previous session has to
-    // reach the pane grid, not just `PanelLayout`. Without this replay the
-    // grid boots at the seeded ratios of `middle_band_configuration()` every
-    // time and the restore is invisible. The replay is verbatim — the grid is
-    // told exactly what `PanelLayout` remembers.
-    let viewport = persisted::restore_window_size(&persisted)
-        .unwrap_or(Size::new(WINDOW_WIDTH_POINTS, WINDOW_HEIGHT_POINTS));
-    let (mut panes, band) = layout::middle_band_state();
-    layout::apply_pane_widths(&mut panes, &band, &layout, viewport.width);
-
-    let mut agent_panel_state = AgentPanelState::new();
-    agent_panel_state.prompt_history = crate::ui::agent::panel_state::PromptHistory::from_entries(
-        persisted.agent_prompt_history.clone(),
-    );
-    let mut app = FastMdApp::from_parts(
-        crate::orchestrator::AppOrchestrator {
-            content_libraries: config.content_libraries.clone(),
-            rx: inert_rx,
-            tx: background_task.tx,
-            user_file_operation_worker,
-            file_event_bus: event_bus,
-            dir_event_bus,
-            // Single inbound path: the [`BusReceivers`] bridge owns
-            // `Bus<FileChanged>` delivery and the reducer applies each
-            // `Inbound(FileChanged)` payload through
-            // `AppOrchestrator::apply_file_changed`. A live reader here would
-            // apply every event a second time, so it is inert — the same
-            // treatment `rx` above gets.
-            file_event_reader: None,
-            workspace,
-            pdf_backing_tracker,
-            tags: Tags::new(),
-            selection,
-            tabs: Tabs::new(),
-            _watcher: None,
-            agent,
-            dialogs,
-            text_buffer: TextBuffer::new(),
-            inline_editor_enabled: config.inline_editor_enabled,
-            background_manager,
-            config,
-            config_storage,
-            // Config arrivals reach the UI through the subscription bridge, not
-            // the orchestrator's sync reader.
-            config_reader: None,
-            pending_file_load: None,
-            pending_editor_open: None,
-            finished_watcher_slot,
-            tool_context,
-            agent_event_bus,
-            agent_event_reader: Some(agent_event_reader),
-            agent_event_lagged: false,
-            agent_transcript: AgentTranscript::new(uuid::Uuid::nil()),
-            agent_panel_state,
-            user_command_bus,
-            user_command_reader: Some(user_command_reader),
-        },
-        layout,
-        persisted,
-    );
-    app.orchestrator.refresh_llm_auth_status();
-
-    // The view-model half is seeded here so `view` is renderable from the
-    // very first frame; every later frame re-snapshots it at the end of
-    // `update`.
-    let overlay = OverlayState::default();
-    let mut skill_cache = SkillListingCache::default();
-    let mut transcript_cache = AgentTranscriptCache::default();
-    let models =
-        ViewModels::from_app_cached(&app, &overlay, &mut skill_cache, &mut transcript_cache);
-
-    AppState {
-        app,
-        receivers,
-        storage: ui_state_storage,
-        shell: Arc::new(OpenerShell),
-        os_scale: None,
-        viewport,
-        panes,
-        band,
-        models,
-        document_cache: crate::ui_iced::render::DocumentRenderCache::default(),
-        skill_cache,
-        transcript_cache,
-        overlay,
-    }
-}
-
-/// CLI-argument workspace injection: a pure function of `(config, args)` so it
-/// is unit-testable without a process.
-///
-/// Behaviour:
-/// 1. if `args[1]` names an existing directory, append it as a `Workspace`
-///    content library unless one with the same root is already present;
-/// 2. if the config still holds only the system library, append the current
-///    working directory as a `Workspace` content library.
-///
-/// [RUST-020]: mutates only `config`; reads the filesystem for existence /
-/// canonicalisation.
-pub fn apply_cli_workspace(config: &mut AppConfig, args: &[String]) {
-    if let Some(arg) = args.get(1) {
-        let path = PathBuf::from(arg);
-        if path.exists() && path.is_dir() {
-            let mut path_str = path
-                .canonicalize()
-                .unwrap_or(path)
-                .to_string_lossy()
-                .to_string();
-            if path_str.starts_with(r"\\?\") {
-                path_str = path_str[4..].to_string();
-            }
-            let found = config
-                .content_libraries
-                .iter()
-                .any(|lib| lib.root_folder == path_str);
-            if !found {
-                config.content_libraries.push(ContentLibrary {
-                    root_folder: path_str,
-                    name: WORKSPACE_LIBRARY_NAME.to_string(),
-                    kind: WORKSPACE_LIBRARY_KIND.to_string(),
-                    readonly: false,
-                    priority: 0,
-                });
-            }
-        }
-    }
-
-    if config.content_libraries.len() <= 1
-        && config
-            .content_libraries
-            .iter()
-            .all(|lib| lib.name == config.system_library_display_name())
-    {
-        let mut current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        if let Ok(canon) = std::fs::canonicalize(&current_dir) {
-            current_dir = canon;
-        }
-        let mut path_str = current_dir.to_string_lossy().to_string();
-        if path_str.starts_with(r"\\?\") {
-            path_str = path_str[4..].to_string();
-        }
-        config.content_libraries.push(ContentLibrary {
-            root_folder: path_str,
-            name: WORKSPACE_LIBRARY_NAME.to_string(),
-            kind: WORKSPACE_LIBRARY_KIND.to_string(),
-            readonly: false,
-            priority: 0,
-        });
-    }
-}
-
-/// Resolves the UI-state storage from the `FASTMD_ICED_UI_STATE_PATH` override.
-///
-/// A non-empty override stores snapshots in that explicit file
-/// ([`persisted::FileUiStateStorage`]); otherwise snapshots stay in-process
-/// ([`persisted::InMemoryUiStateStorage`]). The platform-default user
-/// location is deliberately NOT resolved here so nothing writes `%APPDATA%`
-/// by accident ([RUST-024], [RUST-006]).
-pub fn ui_state_storage_from_env(env_override: Option<String>) -> Arc<dyn UiStateStorage> {
-    match env_override {
-        Some(path) if !path.is_empty() => {
-            Arc::new(persisted::FileUiStateStorage::new(PathBuf::from(path)))
-        }
-        _ => Arc::new(persisted::InMemoryUiStateStorage::new()),
-    }
-}
-
-/// The iced `BootFn` body.
-///
-/// `impl BootFn<State, Message> for T where T: Fn() -> C, C: IntoBoot`
-/// (`iced-0.14.0/src/application.rs:540-566`): this returns the
-/// `(AppState, Task<Message>)` pair. The task chain is
-/// [`Task::batch`] of:
-///
-/// * the font-registration task, mapped onto
-///   [`BootMessage::FontLoadFinished`];
-/// * the scale-baseline capture — `iced::window::latest()`
-///   (`Task<Option<Id>>`) chained into `iced::window::scale_factor(id)`
-///   (`Task<f32>`) via `Task::then`, mapped onto
-///   [`WindowMessage::ScaleBaseline`].
-///
-/// The `ConfigArrived` publish for the background workers happens
-/// synchronously inside [`build_state`] and is therefore not part of the
-/// task chain (see its doc comment for why the publish is not deferred
-/// through `Task::perform`).
-pub fn boot(inputs: LaunchInputs) -> (AppState, Task<Message>) {
-    let persisted = persisted::load_ui_state(inputs.ui_state_storage.as_ref());
-    boot_with_persisted(inputs, persisted)
-}
-
-/// [`boot`] with the persisted snapshot supplied up-front, so [`launch`] can
-/// load it once and reuse it for both the window settings and the boot
-/// closure without a second read.
-pub fn boot_with_persisted(
-    inputs: LaunchInputs,
-    persisted: PersistedUiState,
-) -> (AppState, Task<Message>) {
-    let mut config = inputs.config;
-    // CLI workspace injection.
-    apply_cli_workspace(&mut config, &inputs.args);
-
-    let state = build_state(
-        config.clone(),
-        &inputs.config_bus,
-        inputs.config_storage,
-        inputs.ui_state_storage,
-        persisted,
-    );
-
-    let font_task = fonts::font_boot_task()
-        .map(|outcome| Message::Boot(BootMessage::FontLoadFinished(outcome)));
-    let scale_task = scale_baseline_task();
-
-    // The `ConfigArrived` publish is performed synchronously inside
-    // [`build_state`] (right after its last subscriber registers), not as a
-    // `Task::perform` here: a boot task is executed by the iced scheduler
-    // and can land seconds after `boot` returns, which would make every
-    // `CONFIG_ARRIVAL_TIMEOUT` subscriber miss the arrival and scan nothing.
-    (state, Task::batch([font_task, scale_task]))
-}
-
-/// Baseline capture: `window::latest()` → `window::scale_factor(id)`
-/// chained with `Task::then` (`iced_runtime-0.14.0/src/task.rs:128-156`).
-fn scale_baseline_task() -> Task<Message> {
-    iced::window::latest().then(|latest| match latest {
-        Some(id) => iced::window::scale_factor(id)
-            .map(|scale| Message::Window(WindowMessage::ScaleBaseline(scale))),
-        None => Task::none(),
-    })
-}
-
-/// Builds the `window::Settings` for the launched window.
-///
-/// Size and position seed from the loaded [`PersistedUiState`], falling back to
-/// the 1000×700 default ([`WINDOW_WIDTH_POINTS`] / [`WINDOW_HEIGHT_POINTS`]).
-/// `exit_on_close_request` is `false` so the runtime waits for the app to
-/// persist before closing (save-on-close).
-pub fn window_settings(persisted_state: &PersistedUiState) -> iced::window::Settings {
-    let size = persisted::restore_window_size(persisted_state)
-        .unwrap_or(Size::new(WINDOW_WIDTH_POINTS, WINDOW_HEIGHT_POINTS));
-    iced::window::Settings {
-        size,
-        position: persisted::restore_window_position(persisted_state),
-        icon: window_icon(),
-        exit_on_close_request: false,
-        ..Default::default()
-    }
-}
-
-/// Loads the application icon as an iced window icon.
-///
-/// Decodes the shared asset (`assets/icon-32.png`) via
-/// `crate::utils::app_icon::decode_app_icon_rgba`, then wraps the RGBA
-/// pixels with `iced::window::icon::from_rgba`. Falls back to `None` (iced
-/// default) if decoding fails.
-fn window_icon() -> Option<iced::window::Icon> {
-    let (rgba, width, height) = crate::utils::app_icon::decode_app_icon_rgba()?;
-    iced::window::icon::from_rgba(rgba, width, height).ok()
-}
-
-/// The named boot strategies the tier-4 `.ice` test harness selects by name.
-///
-/// A [`iced::Preset`] is a `(name, boot)` pair: the same
-/// [`boot_with_persisted`] body reached by a stable string instead of by
-/// whatever the launch chain happens to close over. `iced_test::run` picks
-/// one by name to build a reproducible environment for a `.ice` scenario
-/// instead of inheriting whatever the developer's persisted snapshot
-/// happens to hold.
-///
-/// (The path is `iced::Preset`, not `iced::program::Preset`: iced 0.14
-/// imports `program` privately at `iced-0.14.0/src/lib.rs:481` and
-/// re-exports only the struct itself at `:540`.)
-///
-/// # Production behaviour is unchanged
-///
-/// iced's `Application::boot()` calls the `boot` closure handed to
-/// `iced::application(...)` and **never consults the `presets` list**
-/// (`iced-0.14.0/src/application.rs:124-126`, which delegates to
-/// `self.boot.boot()`; the `presets` field is only threaded through the
-/// builder at `:165`, `:181` and read back by `Program::presets` at
-/// `:522-524`). Adding `.presets(...)` is therefore metadata for external
-/// tooling and cannot alter what the shipped app does.
-///
-/// # The set
-///
-/// * `"default"` — the production boot: the caller's `inputs` over the
-///   caller's `persisted` snapshot, exactly what the live launch chain
-///   runs.
-///
-/// Additional named fixtures (an empty-workspace preset, a
-/// pre-populated-dialog preset) belong here as more `.ice` scenarios are
-/// written; the signature already carries everything a preset needs.
-///
-/// [`boot_with_persisted`]: crate::ui_iced::app::boot_with_persisted
-#[must_use]
-pub fn launch_presets(
-    inputs: LaunchInputs,
-    persisted: PersistedUiState,
-) -> Vec<iced::Preset<AppState, Message>> {
-    vec![iced::Preset::new(
-        LAUNCH_PRESET_DEFAULT,
-        // Same re-callable, clone-per-call boot contract as the live chain: a
-        // user intent carries everything needed to replay it, and the
-        // captured handlers are never moved out, so the preset can be booted
-        // repeatedly by the harness.
-        move || boot_with_persisted(inputs.clone(), persisted.clone()),
-    )]
-}
-
-/// The full iced launch builder chain.
-///
-/// Wires [`boot`] + [`crate::ui_iced::update::update`] +
-/// [`crate::ui_iced::view::view`] through the verified
-/// `iced::application(...)` chain:
-///
-/// * `.title(strings::WINDOW_TITLE)` — "FastMD AI";
-/// * `.window(window_settings)` — persisted size/position + icon +
-///   `exit_on_close_request: false` (save-on-close);
-/// * `.theme(...)` — the custom FastMD dark theme ([`crate::ui_iced::theme`]);
-/// * `.scale_factor(...)` — the user multiplier; iced composes it with the
-///   OS DPI factor itself (see [`AppState::requested_scale_factor`]);
-/// * `.subscription(...)` — the bus bridge over the live [`BusReceivers`],
-///   plus the window and keyboard lanes;
-/// * `.presets(...)` — the named boot strategies for the tier-4 `.ice`
-///   harness ([`launch_presets`]). Metadata only: iced's
-///   `Application::boot()` never reads the list, so production behaviour
-///   is identical with or without it.
-///
-/// Fonts register through the boot task returned by [`boot`] rather than
-/// `.font(bytes)`.
-///
-/// Not unit-testable headlessly (it calls `.run()`); the pieces it composes
-/// are tested in the sidecar.
-pub fn launch(inputs: LaunchInputs) -> iced::Result {
-    let persisted = persisted::load_ui_state(inputs.ui_state_storage.as_ref());
-    let settings = window_settings(&persisted);
-    // Built before the boot closure captures `inputs`, so the preset list
-    // and the live boot strategy are the same pair of injected handlers.
-    let presets = launch_presets(inputs.clone(), persisted.clone());
-
-    let result = iced::application(
-        // The closure clones the captured inputs per call so the Elm boot
-        // stays re-callable and deterministic; it never moves the injected
-        // handlers out.
-        move || boot_with_persisted(inputs.clone(), persisted.clone()),
-        update,
-        view,
-    )
-    .title(crate::ui::strings::WINDOW_TITLE)
-    .window(settings)
-    .theme(|_state: &AppState| crate::ui_iced::theme::fastmd_dark_theme())
-    .scale_factor(|state: &AppState| state.requested_scale_factor())
-    .subscription(|state: &AppState| {
-        let base = subscription::subscription(&state.receivers);
-        // Either framework-driven menu needs the navigation-key stream. The
-        // two surfaces are mutually exclusive, so one gate covering both
-        // still yields at most one menu consumer at a time.
-        if state.overlay.hamburger_open || state.overlay.context_menu.is_some() {
-            iced::Subscription::batch([base, subscription::menu_keyboard_events()])
-        } else if state.overlay.prompt_input_focused {
-            iced::Subscription::batch([base, subscription::prompt_history_keyboard_events()])
-        } else {
-            base
-        }
-    })
-    .presets(presets)
-    .run();
-
-    // Shutdown: temp-file cleanup and UI-log unregistration run when the
-    // iced runtime returns.
-    crate::export::print::cleanup_temp_files();
-    crate::background::logs::unregister_ui_logs();
-
-    result
-}
-
-#[cfg(test)]
-#[path = "app_tests.rs"]
-mod tests;

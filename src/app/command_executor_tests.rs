@@ -658,9 +658,7 @@ fn toggle_agent_debug_window_shortcut_flips_the_current_state() {
 fn debug_window_settings_are_applied_verbatim() {
     let mut orch = harness();
     orch.agent
-        .state_mut()
-        .debug_entries
-        .push(crate::agent::events::AgentDebugEntry {
+        .push_debug_entry(crate::agent::events::AgentDebugEntry {
             turn: 1,
             timestamp: chrono::Local::now(),
             kind: crate::agent::events::DebugEntryKind::Incoming,
@@ -1015,11 +1013,13 @@ fn run_skill_prompt_targets_a_file_when_one_is_given() {
         .selected_files
         .insert(PathBuf::from("stale.md"));
 
-    orch.apply_user_command(UserCommand::RunSkillPrompt {
-        content: "skill body".to_string(),
-        target_dir: Some(dir.clone()),
-        target_file: Some(file.clone()),
-    });
+    orch.apply_user_command(UserCommand::RunSkillPrompt(Box::new(
+        crate::bus::events::user_command::RunSkillPromptCommand {
+            content: "skill body".to_string(),
+            target_dir: Some(dir.clone()),
+            target_file: Some(file.clone()),
+        },
+    )));
 
     assert_eq!(orch.selection.selected_file, Some(file.clone()));
     let only_file: std::collections::HashSet<PathBuf> = [file].into_iter().collect();
@@ -1037,11 +1037,13 @@ fn run_skill_prompt_falls_back_to_the_target_directory() {
         .selected_files
         .insert(PathBuf::from("stale.md"));
 
-    orch.apply_user_command(UserCommand::RunSkillPrompt {
-        content: "skill body".to_string(),
-        target_dir: Some(dir.clone()),
-        target_file: None,
-    });
+    orch.apply_user_command(UserCommand::RunSkillPrompt(Box::new(
+        crate::bus::events::user_command::RunSkillPromptCommand {
+            content: "skill body".to_string(),
+            target_dir: Some(dir.clone()),
+            target_file: None,
+        },
+    )));
 
     assert_eq!(orch.selection.selected_dir, Some(dir));
     assert!(orch.selection.selected_files.is_empty());
@@ -1056,11 +1058,13 @@ fn run_skill_prompt_without_targets_keeps_the_selection() {
     orch.selection.selected_file = Some(kept.clone());
     orch.selection.selected_files.insert(kept.clone());
 
-    orch.apply_user_command(UserCommand::RunSkillPrompt {
-        content: "skill body".to_string(),
-        target_dir: None,
-        target_file: None,
-    });
+    orch.apply_user_command(UserCommand::RunSkillPrompt(Box::new(
+        crate::bus::events::user_command::RunSkillPromptCommand {
+            content: "skill body".to_string(),
+            target_dir: None,
+            target_file: None,
+        },
+    )));
 
     assert_eq!(orch.selection.selected_file, Some(kept));
     assert!(orch.agent.current_session_id().is_some());

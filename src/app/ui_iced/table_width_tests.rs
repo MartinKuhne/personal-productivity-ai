@@ -499,11 +499,10 @@ fn test_fira_sans_is_pinned_by_name_because_the_engine_also_holds_system_fonts()
         fira.as_deref().is_some_and(|n| n.starts_with("Fira")),
         "the by-name request must land on iced's own Fira Sans face, got {fira:?}"
     );
-    assert!(
-        db.faces().count() > 1,
-        "the host font collection is expected to be loaded alongside Fira Sans; \
-         if that ever stops being true the by-name pin is still correct but this \
-         test should be revisited"
+    assert_eq!(
+        db.faces().count(),
+        1,
+        "isolated fontdb must load only bundled Fira Sans without scanning OS fonts"
     );
 }
 
@@ -1719,4 +1718,163 @@ fn test_solver_available_width_boundaries_around_the_outer_bands() {
         1.0,
         "one pixel past the bands must reach the solver as one pixel"
     );
+}
+
+#[test]
+fn test_fira_sans_shaper_loads_only_bundled_fira_sans_face() {
+    let shaper = FiraSansShaper::with_generation_capacity(4);
+    assert_eq!(
+        shaper.font_system.db().len(),
+        1,
+        "isolated fontdb must load only FIRA_SANS_REGULAR without scanning OS fonts"
+    );
+}
+
+#[test]
+fn test_fira_sans_shaper_two_generation_cache_preserves_and_promotes_hot_entries() {
+    let mut shaper = FiraSansShaper::with_generation_capacity(2);
+    let size_bits = 14.0_f32.to_bits();
+
+    shaper.insert(size_bits, "alpha", 10.0);
+    shaper.insert(size_bits, "beta", 20.0);
+    assert_eq!(shaper.cached_entries, 2);
+    assert!(shaper.previous_cache.is_empty());
+
+    // Inserting a 3rd entry rotates generation 1 into `previous_cache`.
+    shaper.insert(size_bits, "gamma", 30.0);
+    assert_eq!(shaper.cached_entries, 1);
+    assert_eq!(shaper.previous_cache[&size_bits].len(), 2);
+
+    // Hot entry "alpha" survives in `previous_cache` and is promoted on lookup.
+    assert_eq!(shaper.lookup(size_bits, "alpha"), Some(10.0));
+    assert_eq!(shaper.current_cache[&size_bits].get("alpha"), Some(&10.0));
+    assert_eq!(shaper.cached_entries, 2);
+
+    // Next insertion rotates again; "beta" (unreferenced) is evicted while
+    // promoted "alpha" and "gamma" survive in `previous_cache`.
+    shaper.insert(size_bits, "delta", 40.0);
+    assert_eq!(shaper.lookup(size_bits, "beta"), None);
+    assert_eq!(shaper.lookup(size_bits, "alpha"), Some(10.0));
+    assert_eq!(shaper.lookup(size_bits, "gamma"), Some(30.0));
+}
+
+#[test]
+fn test_measure_fira_sans_batch_and_batched_solver_match_per_token() {
+    let requests = [
+        ("Hello World", Font::DEFAULT, 14.0),
+        ("iiii", Font::DEFAULT, 14.0),
+        ("MMMM", Font::DEFAULT, 14.0),
+        ("let x = 1;", Font::MONOSPACE, 13.0),
+        ("", Font::DEFAULT, 14.0),
+        ("invalid", Font::DEFAULT, 0.0),
+    ];
+    let batched = measure_fira_sans_batch(&requests);
+    for (got, &(text, font, size)) in batched.iter().zip(requests.iter()) {
+        let expected = fira_sans_width(text, font, size);
+        assert_eq!(
+            *got, expected,
+            "batch width mismatch for ({text:?}, {font:?}, {size})"
+        );
+    }
+
+    let table = vec![
+        vec![cell("Header One"), cell("Header Two")],
+        vec![cell("iiii iiii"), cell("MMMM MMMM long prose cell")],
+    ];
+    let single = solve_table_layout(
+        &table,
+        320.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding {
+            top: 2.0,
+            bottom: 2.0,
+            left: 5.0,
+            right: 5.0,
+        },
+        &IcedTextMeasurer::new(&fira_sans_width, TextMetrics::FASTMD),
+    );
+    let batch = solve_table_layout(
+        &table,
+        320.0,
+        DeficitStrategy::HybridMinPenaltyWaterFill,
+        TablePadding {
+            top: 2.0,
+            bottom: 2.0,
+            left: 5.0,
+            right: 5.0,
+        },
+        &IcedTextMeasurer::fira_sans(TextMetrics::FASTMD),
+    );
+    assert_eq!(batch, single);
+}
+
+#[test]
+fn test_fira_sans_shaper_evicts_past_8192_entries() {
+    let mut shaper = FiraSansShaper::new();
+    let size_bits = 14.0_f32.to_bits();
+    for i in 0..(FIRA_SANS_WIDTH_CACHE_CAPACITY + 64) {
+        shaper.insert(size_bits, &format!("k{i}"), i as f32);
+    }
+    assert!(shaper.cached_entries <= FIRA_SANS_WIDTH_CACHE_GENERATION_CAPACITY);
+    // Earliest entry from generation 0 has been rotated out completely.
+    assert_eq!(shaper.lookup(size_bits, "k0"), None);
+    // Most recent entry remains live.
+    let last = format!("k{}", FIRA_SANS_WIDTH_CACHE_CAPACITY + 63);
+    assert_eq!(
+        shaper.lookup(size_bits, &last),
+        Some((FIRA_SANS_WIDTH_CACHE_CAPACITY + 63) as f32)
+    );
+}
+
+#[test]
+fn test_measure_fira_sans_batch_empty_and_degenerate_sizes() {
+    assert!(measure_fira_sans_batch(&[]).is_empty());
+    let widths = measure_fira_sans_batch(&[
+        ("hello", Font::DEFAULT, 0.0),
+        ("hello", Font::DEFAULT, -5.0),
+        ("hello", Font::DEFAULT, f32::NAN),
+        ("hello", Font::DEFAULT, f32::INFINITY),
+        ("日本語 🎉", Font::DEFAULT, 14.0),
+        ("日本語 🎉", Font::DEFAULT, 20.0),
+    ]);
+    assert_eq!(widths[0], 0.0);
+    assert_eq!(widths[1], 0.0);
+    assert_eq!(widths[2], 0.0);
+    assert_eq!(widths[3], 0.0);
+    assert!(widths[4].is_finite() && widths[4] > 0.0);
+    assert!(widths[5] > widths[4]);
+}
+
+#[test]
+fn test_measure_cell_mixed_variants_and_table_padding_helpers() {
+    let measurer = fake_measurer();
+    let mixed = vec![
+        InlineElem::Text("日本語 ".to_string(), TextStyle::default()),
+        InlineElem::Text(
+            "fn".to_string(),
+            TextStyle {
+                code: true,
+                ..Default::default()
+            },
+        ),
+        InlineElem::SoftBreak,
+        InlineElem::Link("https://x.test".to_string(), "docs".to_string()),
+        InlineElem::Html("<b>!</b>".to_string()),
+        InlineElem::Image("a.png".to_string()),
+    ];
+    let (max, min, tokens) = measurer.measure_cell(&mixed);
+    assert!(max >= min && min > 0.0);
+    assert!(tokens.token_widths.len() >= 3);
+
+    let p = TablePadding::default();
+    assert_eq!(p, TablePadding::ZERO);
+    let dirty = TablePadding {
+        top: -2.0,
+        bottom: 3.0,
+        left: 4.0,
+        right: -1.0,
+    };
+    let clean = dirty.sanitised();
+    assert_eq!(clean.horizontal(), 4.0);
+    assert_eq!(clean.vertical(), 3.0);
 }

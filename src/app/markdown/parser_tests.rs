@@ -1318,3 +1318,199 @@ fn parse_yaml_to_pairs_empty_mapping_is_some() {
     let pairs = parse_yaml_to_pairs(&yaml).expect("an empty mapping is still a mapping");
     assert!(pairs.is_empty(), "no pairs for an empty mapping");
 }
+
+#[test]
+fn delimiter_heavy_paragraph_coalesces_into_single_text_element() {
+    let md = (0..400)
+        .map(|i| format!("~{i}"))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    let events = parse_markdown_to_events(&md);
+    let inline_events: Vec<&Vec<InlineElem>> = events
+        .iter()
+        .filter_map(|e| match e {
+            RenderEvent::FlushInline { elems, .. } => Some(elems),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inline_events.len(), 1);
+    assert_eq!(inline_events[0].len(), 1);
+    assert_eq!(
+        inline_events[0][0],
+        InlineElem::Text(md, TextStyle::default())
+    );
+}
+
+#[test]
+fn buffered_flush_preserves_bare_urls_and_wikilinks_across_delimiter_splits() {
+    let md = "see https://example.com/~alice/page and [[My~Note_One]] then *em* and **strong**";
+    let events = parse_markdown_to_events(md);
+    let elems = events
+        .iter()
+        .find_map(|e| match e {
+            RenderEvent::FlushInline { elems, .. } => Some(elems),
+            _ => None,
+        })
+        .expect("flush inline event");
+
+    assert!(
+        elems.iter().any(|e| matches!(
+            e,
+            InlineElem::Link(url, text)
+                if url == "https://example.com/~alice/page"
+                    && text == "https://example.com/~alice/page"
+        )),
+        "expected bare URL with tilde to remain intact, got {elems:?}"
+    );
+    assert!(
+        elems.iter().any(|e| matches!(
+            e,
+            InlineElem::Link(url, text)
+                if url.contains("My~Note_One") && text == "My~Note_One"
+        )),
+        "expected wikilink with tilde and underscore to remain intact, got {elems:?}"
+    );
+    assert!(
+        elems
+            .iter()
+            .any(|e| matches!(e, InlineElem::Text(t, s) if t == "em" && s.italic && !s.bold)),
+        "expected italic run preserved, got {elems:?}"
+    );
+    assert!(
+        elems
+            .iter()
+            .any(|e| matches!(e, InlineElem::Text(t, s) if t == "strong" && s.bold && !s.italic)),
+        "expected bold run preserved, got {elems:?}"
+    );
+}
+
+#[test]
+fn buffered_flush_keeps_text_ordering_around_inline_code_and_blocks() {
+    let md = "# H ~1 `c` _2\n\npre `mid` [[Wiki~Page]]\n\n```rust\nlet x = 1;\n```\n\n| A | B |\n| - | - |\n| ~1 | ~2 |\n";
+    let events = parse_markdown_to_events(md);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            RenderEvent::Heading { level: 1, elems }
+                if elems.len() == 3
+                    && matches!(&elems[0], InlineElem::Text(t, s) if t == "H ~1 " && !s.code)
+                    && matches!(&elems[1], InlineElem::Text(t, s) if t == "c" && s.code)
+                    && matches!(&elems[2], InlineElem::Text(t, s) if t == " _2" && !s.code)
+        )),
+        "unexpected events: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::CodeBlock { language: Some(lang), content }
+            if lang == "rust" && content == "let x = 1;\n"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::Table(rows)
+            if rows.len() == 2 && cell_text(&rows[1][0]) == "~1" && cell_text(&rows[1][1]) == "~2"
+    )));
+}
+
+#[test]
+fn empty_and_whitespace_only_markdown_emit_no_content_events() {
+    assert!(parse_markdown_to_events("").is_empty());
+    assert!(parse_markdown_to_events("   \n\t\r\n  ").is_empty());
+}
+
+#[test]
+fn delimiter_heavy_mixed_symbols_coalesce_without_losing_characters() {
+    let md = "a*b _c ~d ^e =f `g` *h_ ~i^ =j";
+    let events = parse_markdown_to_events(md);
+    let elems = events
+        .iter()
+        .find_map(|e| match e {
+            RenderEvent::FlushInline { elems, .. } => Some(elems),
+            _ => None,
+        })
+        .expect("flush inline event");
+    let joined: String = elems
+        .iter()
+        .map(|e| match e {
+            InlineElem::Text(t, _) => t.as_str(),
+            _ => "",
+        })
+        .collect();
+    // `_c ... h_` forms valid CommonMark emphasis, so the two `_` delimiters
+    // are consumed into italic styling while every other delimiter stays literal.
+    assert_eq!(joined, "a*b c ~d ^e =f g *h ~i^ =j");
+    assert!(elems.iter().any(|e| matches!(
+        e,
+        InlineElem::Text(t, s) if t == "g" && s.code && s.italic
+    )));
+}
+
+#[test]
+fn crlf_tabs_unicode_and_emoji_parse_cleanly() {
+    let md = "# 日本語 🎉\r\n\r\n\tline\tone\r\nline two café 🚀\r\n";
+    let events = parse_markdown_to_events(md);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::Heading { level: 1, elems }
+            if cell_text(elems).contains("日本語") && cell_text(elems).contains("🎉")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::FlushInline { elems, .. }
+            if cell_text(elems).contains("café") && cell_text(elems).contains("🚀")
+    )));
+}
+
+#[test]
+fn unclosed_fenced_code_block_emits_code_event_without_panic() {
+    let md = "```rust\nfn main() {\n    println!(\"hi\");\n";
+    let events = parse_markdown_to_events(md);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        RenderEvent::CodeBlock { language: Some(lang), content }
+            if lang == "rust" && content.contains("fn main()")
+    )));
+}
+
+#[test]
+fn huge_table_parses_all_rows_and_columns() {
+    let mut md = String::from("| C0 | C1 | C2 | C3 | C4 | C5 | C6 | C7 |\n");
+    md.push_str("|---|---|---|---|---|---|---|---|\n");
+    for r in 0..100 {
+        md.push_str(&format!(
+            "| r{r}c0 | r{r}c1 | r{r}c2 | r{r}c3 | r{r}c4 | r{r}c5 | r{r}c6 | r{r}c7 |\n"
+        ));
+    }
+    let events = parse_markdown_to_events(&md);
+    let rows = events
+        .iter()
+        .find_map(|e| match e {
+            RenderEvent::Table(rows) => Some(rows),
+            _ => None,
+        })
+        .expect("expected Table event");
+    assert_eq!(rows.len(), 101, "1 header + 100 data rows");
+    assert!(rows.iter().all(|row| row.len() == 8));
+}
+
+#[test]
+fn url_and_wikilink_with_query_and_delimiters_stay_intact() {
+    let md = "link https://example.com/a_b~c?x=1&y=2 and [[Folder/My~Note_2|Read_Me~Now]]!";
+    let events = parse_markdown_to_events(md);
+    let elems = events
+        .iter()
+        .find_map(|e| match e {
+            RenderEvent::FlushInline { elems, .. } => Some(elems),
+            _ => None,
+        })
+        .expect("flush inline event");
+    assert!(elems.iter().any(|e| matches!(
+        e,
+        InlineElem::Link(url, _) if url == "https://example.com/a_b~c?x=1&y=2"
+    )));
+    assert!(elems.iter().any(|e| matches!(
+        e,
+        InlineElem::Link(url, text)
+            if url == "wikilink:Folder/My~Note_2" && text == "Read_Me~Now"
+    )));
+}

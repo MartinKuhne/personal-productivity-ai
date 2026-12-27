@@ -12,20 +12,20 @@ fn model(language: Option<&str>, content: &str) -> CodeBlockModel {
 fn test_model_keeps_language_and_content_verbatim() {
     let m = model(Some("rust"), "fn main() {}\n");
     assert_eq!(m.language.as_deref(), Some("rust"));
-    assert_eq!(m.content, "fn main() {}\n");
+    assert_eq!(m.content.as_ref(), "fn main() {}\n");
 }
 
 #[test]
 fn test_model_without_a_language_has_none() {
     let m = model(None, "plain");
     assert_eq!(m.language, None);
-    assert_eq!(m.content, "plain");
+    assert_eq!(m.content.as_ref(), "plain");
 }
 
 #[test]
 fn test_empty_fence_still_produces_a_model() {
     let m = model(Some("txt"), "");
-    assert_eq!(m.content, "");
+    assert_eq!(m.content.as_ref(), "");
     assert!(has_language_caption(&m));
 }
 
@@ -45,7 +45,11 @@ fn test_copy_message_content_matches_the_model_content() {
     let m = model(Some("sh"), "echo hello\n");
     match &m.copy_message {
         Message::Render(RenderMessage::CopyCodeRequested { content }) => {
-            assert_eq!(content, &m.content, "the clipboard payload is the block");
+            assert_eq!(
+                content.as_str(),
+                m.content.as_ref(),
+                "the clipboard payload is the block"
+            );
         }
         other => panic!("expected the render channel, got {other:?}"),
     }
@@ -105,4 +109,26 @@ fn test_copy_icon_string_is_the_shared_phosphor_constant() {
     // The button label must come from `strings`, not a literal.
     assert!(!strings::ICON_COPY.is_empty());
     assert_eq!(strings::CODE_COPY_BUTTON_TOOLTIP, "Copy code");
+}
+
+#[test]
+fn test_code_block_borrowed_empty_unicode_and_highlighted() {
+    let empty = model(None, "");
+    let _ = code_block_borrowed(&empty);
+
+    let mut unicode = model(Some("rust"), "let café = \"日本語 🎉\";\n");
+    let _ = code_block_borrowed(&unicode);
+
+    unicode.highlight_spans = Some(vec![crate::ui_iced::render::SpanModel {
+        text: "let café".to_string(),
+        size: CODE_TEXT_SIZE,
+        color: Palette::fastmd_dark().text,
+        font: Font::MONOSPACE,
+        highlight: None,
+        search_highlight: false,
+        underline: false,
+        strikethrough: false,
+        link: None,
+    }]);
+    let _ = code_block_borrowed(&unicode);
 }

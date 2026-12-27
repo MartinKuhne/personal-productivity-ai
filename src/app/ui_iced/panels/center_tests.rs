@@ -336,19 +336,23 @@ fn tab_context_menu_note_skill_rows_map_to_deferred_skill_runs() {
     assert_eq!(items.len(), 9, "seven fixed rows plus one per skill");
     assert_eq!(
         message_for(&items, "FormatMarkdown"),
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: PathBuf::from("C:\\sys\\Skills\\Note\\FormatMarkdown.md"),
-            target_dir: None,
-            target_file: Some(PathBuf::from("lib/note.md")),
-        })
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: PathBuf::from("C:\\sys\\Skills\\Note\\FormatMarkdown.md"),
+                target_dir: None,
+                target_file: Some(PathBuf::from("lib/note.md")),
+            },
+        )))
     );
     assert_eq!(
         message_for(&items, "summarize"),
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: PathBuf::from("C:\\sys\\Skills\\Note\\summarize.md"),
-            target_dir: None,
-            target_file: Some(PathBuf::from("lib/note.md")),
-        })
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: PathBuf::from("C:\\sys\\Skills\\Note\\summarize.md"),
+                target_dir: None,
+                target_file: Some(PathBuf::from("lib/note.md")),
+            },
+        )))
     );
 }
 
@@ -524,11 +528,13 @@ fn from_app_reads_note_skills_from_the_system_library_read_only() {
         .expect("FormatMarkdown row (UI-033)");
     assert_eq!(
         format_row.message,
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: note_dir.join("FormatMarkdown.md"),
-            target_dir: None,
-            target_file: Some(PathBuf::from("docs/note.md")),
-        })
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: note_dir.join("FormatMarkdown.md"),
+                target_dir: None,
+                target_file: Some(PathBuf::from("docs/note.md")),
+            },
+        )))
     );
 }
 
@@ -1168,4 +1174,38 @@ fn the_panel_command_constructors_produce_the_intents_the_reducer_executes() {
         apply_tab_close_others_click(0),
         "close-all is not close-others on some index"
     );
+}
+
+#[test]
+fn center_panel_rendered_virtual_preserves_scrollable_id() {
+    let vm = viewer_vm(1);
+    let body: iced::Element<'_, Message> = iced::widget::text("virtual body").into();
+    let mut ui = laid_out(
+        VIEWER_VIEWPORT,
+        center_panel_rendered_virtual(&vm, Some(body), |_| Message::Command(UserCommand::FindNext)),
+    );
+    assert!(
+        scrollable_bounds(&mut ui, DOCUMENT_VIEWER_SCROLLABLE_ID).is_some(),
+        "virtual center panel must preserve DOCUMENT_VIEWER_SCROLLABLE_ID"
+    );
+    assert!(
+        text_bounds(&mut ui, "virtual body").is_some(),
+        "virtual center panel must render supplied document element"
+    );
+}
+
+#[test]
+fn center_panel_rendered_borrowed_renders_borrowed_element() {
+    let vm = viewer_vm(1);
+    let label = String::from("borrowed document content");
+    let body: iced::Element<'_, Message> = iced::widget::text(label.as_str()).into();
+    let mut ui = laid_out(
+        VIEWER_VIEWPORT,
+        center_panel_rendered_borrowed(&vm, Some(body)),
+    );
+    assert!(
+        scrollable_bounds(&mut ui, DOCUMENT_VIEWER_SCROLLABLE_ID).is_some(),
+        "borrowed center panel must preserve DOCUMENT_VIEWER_SCROLLABLE_ID"
+    );
+    assert!(text_bounds(&mut ui, label.as_str()).is_some());
 }

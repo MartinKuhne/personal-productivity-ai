@@ -175,15 +175,21 @@
 mod tests;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ui_iced::app::TooltipId;
+use crate::ui_iced::logs::ScrollSnapshot;
 use crate::ui_iced::message::{LayoutMessage, Message};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::{Tree, Widget};
 use iced::widget::{Column, Row, Space, Stack, container, mouse_area, scrollable, text};
-use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Rectangle, Size};
 
 use hoarfrost::composite::tree_row;
+use hoarfrost::composite::virtual_list::{DEFAULT_OVERSCAN_ROWS, RowRung, VirtualMetrics};
 use hoarfrost::state::{BaseState, VisualState};
 use hoarfrost::token::contrast;
 use hoarfrost::token::shape;
@@ -872,6 +878,79 @@ pub fn panel_width(remembered: Option<f32>, viewport_width: f32) -> f32 {
     )
 }
 
+/// Fallback viewport height when no scroll event has reported the real tree
+/// viewport bounds yet. Large enough that Tier-2 tests see rows immediately
+/// while still bounding massive workspaces.
+const DEFAULT_TREE_VIEWPORT_HEIGHT: f32 = 800.0;
+
+/// Fallback viewport height when no scroll event has reported the real search
+/// result viewport bounds yet.
+const DEFAULT_SEARCH_VIEWPORT_HEIGHT: f32 = 800.0;
+
+/// Computes the realized row range plus top and bottom spacer heights for the
+/// virtualized directory tree via [`VirtualMetrics`] (`RowRung::Compact` = 24px).
+///
+/// Purity: pure function of `total_rows` and `scroll`.
+#[must_use]
+pub fn tree_virtual_window(
+    total_rows: usize,
+    scroll: Option<ScrollSnapshot>,
+) -> (Range<usize>, f32, f32) {
+    if total_rows == 0 {
+        return (0..0, 0.0, 0.0);
+    }
+    let offset_y = scroll.map_or(0.0, |s| s.offset_y.max(0.0));
+    let viewport_height = scroll
+        .filter(|s| s.viewport_height.is_finite() && s.viewport_height > 0.0)
+        .map_or(DEFAULT_TREE_VIEWPORT_HEIGHT, |s| s.viewport_height);
+    let metrics = VirtualMetrics::new(total_rows, RowRung::Compact, viewport_height);
+    let range = metrics.realized_range(offset_y);
+    let top_spacer = (range.start as f32 * RowRung::Compact.height()).max(0.0);
+    let bottom_spacer =
+        (total_rows.saturating_sub(range.end) as f32 * RowRung::Compact.height()).max(0.0);
+    (range, top_spacer, bottom_spacer)
+}
+
+/// Computes the realized card range plus top and bottom spacer heights for the
+/// virtualized search-results list via [`VirtualMetrics`].
+///
+/// Purity: pure function of `total_rows` and `scroll`.
+#[must_use]
+pub fn search_virtual_window(
+    total_rows: usize,
+    scroll: Option<ScrollSnapshot>,
+) -> (Range<usize>, f32, f32) {
+    if total_rows == 0 {
+        return (0..0, 0.0, 0.0);
+    }
+    let row_stride = SEARCH_ROW_HEIGHT + RESULT_LINE_SPACING;
+    let offset_y = scroll.map_or(0.0, |s| s.offset_y.max(0.0));
+    let viewport_height = scroll
+        .filter(|s| s.viewport_height.is_finite() && s.viewport_height > 0.0)
+        .map_or(DEFAULT_SEARCH_VIEWPORT_HEIGHT, |s| s.viewport_height);
+    let metrics = VirtualMetrics::with_row_height(
+        total_rows,
+        row_stride,
+        viewport_height,
+        DEFAULT_OVERSCAN_ROWS,
+    );
+    let range = metrics.realized_range(offset_y);
+    let top_spacer = (range.start as f32 * row_stride).max(0.0);
+    let bottom_spacer = (total_rows.saturating_sub(range.end) as f32 * row_stride).max(0.0);
+    (range, top_spacer, bottom_spacer)
+}
+
+/// Whether a row renders as selected using an O(1) `HashSet` lookup.
+#[inline]
+fn is_row_selected_fast(
+    row: &FlatRow,
+    selected_file: Option<&Path>,
+    selected_file_set: &HashSet<PathBuf>,
+) -> bool {
+    !row.is_dir
+        && (selected_file_set.contains(&row.path) || selected_file == Some(row.path.as_path()))
+}
+
 /// Whether a row renders as selected.
 ///
 /// **Directory rows are never highlighted**; a file row is selected when it
@@ -1467,6 +1546,9 @@ pub struct LeftPanelViewModel {
     /// The multi-selected files, sorted so emitted commands are
     /// deterministic.
     pub selected_files: Vec<PathBuf>,
+    /// Pre-built hash set mirroring [`Self::selected_files`] for O(1) row
+    /// selection lookups during tree rendering.
+    pub selected_file_set: Arc<HashSet<PathBuf>>,
     /// The visible file rows that are PDF-backed.
     ///
     /// **This drives the [`pdf_badge_chip`] only.** It used to say these
@@ -1475,7 +1557,12 @@ pub struct LeftPanelViewModel {
     /// label" clause and was removed in INT-15. Nothing here may be read
     /// as a colour: the label colour resolver
     /// ([`row_label_colour`]) does not take this set at all.
-    pub pdf_backed: HashSet<PathBuf>,
+    pub pdf_backed: Arc<HashSet<PathBuf>>,
+    /// Optional latest tree-scrollable viewport snapshot for virtualization.
+    pub tree_scroll: Option<ScrollSnapshot>,
+    /// Optional latest search-results scrollable viewport snapshot for
+    /// virtualization.
+    pub search_scroll: Option<ScrollSnapshot>,
     /// Skills offered on directory rows (VFS-122).
     pub folder_skills: Vec<SkillFile>,
     /// Skills offered on file rows (VFS-121).
@@ -1550,14 +1637,30 @@ impl LeftPanelViewModel {
     ) -> Self {
         let rows = tree_rows(app);
 
-        let pdf_backed = rows
-            .iter()
-            .filter(|row| !row.is_dir && app.pdf_backing_tracker().is_pdf_backed(&row.path))
-            .map(|row| row.path.clone())
-            .collect();
+        let pdf_backed = Arc::new(
+            rows.iter()
+                .filter(|row| !row.is_dir && app.pdf_backing_tracker().is_pdf_backed(&row.path))
+                .map(|row| row.path.clone())
+                .collect(),
+        );
 
-        let mut selected_files: Vec<PathBuf> =
-            app.selection().selected_files().iter().cloned().collect();
+        Self::from_app_with_skills_and_pdf_backed(app, folder_skills, note_skills, pdf_backed)
+    }
+
+    /// [`Self::from_app_with_skills`] accepting a pre-snapshotted
+    /// `Arc<HashSet<PathBuf>>` of PDF-backed paths so callers avoid rebuilding
+    /// the set on every `update()`.
+    #[must_use]
+    pub fn from_app_with_skills_and_pdf_backed(
+        app: &FastMdApp,
+        folder_skills: Vec<SkillFile>,
+        note_skills: Vec<SkillFile>,
+        pdf_backed: Arc<HashSet<PathBuf>>,
+    ) -> Self {
+        let rows = tree_rows(app);
+
+        let selected_file_set = Arc::new(app.selection().selected_files().clone());
+        let mut selected_files: Vec<PathBuf> = selected_file_set.iter().cloned().collect();
         selected_files.sort();
 
         Self {
@@ -1567,7 +1670,10 @@ impl LeftPanelViewModel {
             results: app.search().results_arc(),
             selected_file: app.selection().selected_file().cloned(),
             selected_files,
+            selected_file_set,
             pdf_backed,
+            tree_scroll: None,
+            search_scroll: None,
             folder_skills,
             note_skills,
             typst_available: fastmd_pdf::is_typst_available(),
@@ -1592,11 +1698,7 @@ impl LeftPanelViewModel {
     /// context menu for the multi-select one.
     #[must_use]
     pub fn is_multi_selected(&self, path: &Path) -> bool {
-        self.selected_files.len() > 1
-            && self
-                .selected_files
-                .iter()
-                .any(|file| file.as_path() == path)
+        self.selected_file_set.len() > 1 && self.selected_file_set.contains(path)
     }
 
     /// The §4.9.1 context target the row whose menu is open represents.
@@ -1782,6 +1884,17 @@ fn search_field_emit(emission: TextInputEmission) -> Option<Message> {
 /// The tree branch of the panel body: the virtual row list, or the
 /// empty-workspace placeholder.
 fn tree_body<'a>(view_model: &'a LeftPanelViewModel) -> Element<'a, Message> {
+    tree_body_virtual(view_model, view_model.tree_scroll)
+}
+
+/// Renders the virtualized directory tree inside [`FILE_TREE_SCROLLABLE_ID`],
+/// materializing only visible rows plus overscan padded with top/bottom
+/// `Space` spacers.
+#[must_use]
+pub fn tree_body_virtual<'a>(
+    view_model: &'a LeftPanelViewModel,
+    scroll: Option<ScrollSnapshot>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
 
     if view_model.rows.is_empty() {
@@ -1795,12 +1908,18 @@ fn tree_body<'a>(view_model: &'a LeftPanelViewModel) -> Element<'a, Message> {
         .into();
     }
 
-    let rows = view_model
-        .rows
-        .iter()
-        .fold(Column::<Message>::new().spacing(0.0), |rows, row| {
-            rows.push(tree_row(row, view_model))
-        });
+    let (range, top_spacer, bottom_spacer) = tree_virtual_window(view_model.rows.len(), scroll);
+
+    let mut rows = Column::<Message>::new().spacing(0.0);
+    if top_spacer > 0.0 {
+        rows = rows.push(Space::new().height(Length::Fixed(top_spacer)));
+    }
+    for row in &view_model.rows[range] {
+        rows = rows.push(tree_row(row, view_model));
+    }
+    if bottom_spacer > 0.0 {
+        rows = rows.push(Space::new().height(Length::Fixed(bottom_spacer)));
+    }
 
     scrollable(rows)
         .id(FILE_TREE_SCROLLABLE_ID)
@@ -1818,84 +1937,76 @@ fn tree_body<'a>(view_model: &'a LeftPanelViewModel) -> Element<'a, Message> {
 /// floor from [`ROW_MIN_HEIGHT`] (`tree_row::ROW_HEIGHT_COMPACT`). The
 /// band comes from [`tree_row::resolve_style`].
 fn tree_row<'a>(row: &'a FlatRow, view_model: &'a LeftPanelViewModel) -> Element<'a, Message> {
-    let selected = is_row_selected(
+    let selected = is_row_selected_fast(
         row,
         view_model.selected_file.as_deref(),
-        &view_model.selected_files,
+        &view_model.selected_file_set,
     );
     let pdf_backed = view_model.pdf_backed.contains(&row.path);
     let hovered = row_is_hovered(row, view_model.hovered_row.as_deref());
+
+    // Compute `row_paint` and `indent_geometry` ONCE per visible row.
     let paint = row_paint(selected, hovered);
-    let row_box = row_box(row.depth, view_model.row_width, selected, hovered);
+    let indent = tree_row::indent_geometry(row.depth, view_model.row_width);
+    let row_padding = Padding {
+        top: ROW_PADDING_Y,
+        right: ROW_PADDING_X,
+        bottom: ROW_PADDING_Y,
+        left: ROW_PADDING_X + indent.width,
+    };
+    let label_color =
+        tree_row::locked_over(Palette::fastmd_dark().text, paint.band, &Palette::pro());
 
     let label: Element<'a, Message> = if row.is_dir {
         iced::widget::text::Rich::<(), Message>::with_spans(directory_label_spans(row))
             .size(ROW_TEXT_SIZE)
             .line_height(tree_row::LABEL_RUNG.iced_line_height())
-            .color(row_label_colour(selected, hovered))
+            .color(label_color)
             .into()
     } else {
         text(row_label(row))
             .size(ROW_TEXT_SIZE)
             .line_height(tree_row::LABEL_RUNG.iced_line_height())
-            .color(row_label_colour(selected, hovered))
+            .color(label_color)
             .into()
     };
 
-    // The `[PDF]` chip rides **after** the label, never before it. The
-    // label's left edge is the line every row in the tree aligns to; a
-    // leading chip would push it by the chip's width on PDF-backed rows
-    // alone and the column would jog. Trailing, the label starts exactly
-    // where it always did and the chip occupies its own declared slot.
-    //
-    // The chip fills [`PDF_BADGE_SLOT`] edge to edge, so the width the row
-    // charges for and the width that actually paints are the same number
-    // by construction. Its fill is `status.danger.fill` and its foreground
-    // is `text.strong` in **every** posture — the foreground is
-    // deliberately *not* routed through the selection lock, because
-    // `§3B.6:883` forbids the distinction riding on badge text colour.
-    // See [`pdf_badge_chip`] for the measured shortfall against the
-    // selected band that this rendering is nonetheless required to carry.
-    let content: Element<'a, Message> =
-        if pdf_backed && pdf_badge_fits(row.depth, view_model.row_width) {
-            let chip = pdf_badge_chip();
-            let mark = container(
-                text(strings::TREE_PDF_BADGE)
-                    .size(PDF_BADGE_RUNG.size)
-                    .line_height(PDF_BADGE_RUNG.iced_line_height())
-                    .align_x(Alignment::Center)
-                    .color(chip.foreground),
-            )
-            .width(Length::Fixed(PDF_BADGE_SLOT))
-            .height(Length::Fixed(chip.height))
-            .align_x(Alignment::Center)
+    // The `[PDF]` chip rides **after** the label, never before it.
+    let badge_fits = pdf_backed
+        && (tree_row::indent_allowance(view_model.row_width) - indent.width >= PDF_BADGE_CHARGE);
+    let content: Element<'a, Message> = if badge_fits {
+        let chip = pdf_badge_chip();
+        let mark = container(
+            text(strings::TREE_PDF_BADGE)
+                .size(PDF_BADGE_RUNG.size)
+                .line_height(PDF_BADGE_RUNG.iced_line_height())
+                .align_x(Alignment::Center)
+                .color(chip.foreground),
+        )
+        .width(Length::Fixed(PDF_BADGE_SLOT))
+        .height(Length::Fixed(chip.height))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(chip.fill)),
+            border: Border {
+                width: 0.0,
+                radius: chip.radius.into(),
+                ..Default::default()
+            },
+            ..container::Style::default()
+        })
+        .into();
+
+        Row::with_children(vec![label, mark])
+            .spacing(PDF_BADGE_GAP)
             .align_y(Alignment::Center)
-            // iced 0.14 has no `border_radius` builder on a container; the
-            // radius lives on the style's `Border`, and `draw_background`
-            // hands that whole `Border` to the fill quad
-            // (`iced_widget-0.14.2/src/container.rs:446`), so the fill is
-            // rounded even at a zero border width.
-            .style(move |_| container::Style {
-                background: Some(Background::Color(chip.fill)),
-                border: Border {
-                    width: 0.0,
-                    radius: chip.radius.into(),
-                    ..Default::default()
-                },
-                ..container::Style::default()
-            })
-            .into();
+            .into()
+    } else {
+        label
+    };
 
-            Row::with_children(vec![label, mark])
-                .spacing(PDF_BADGE_GAP)
-                .align_y(Alignment::Center)
-                .into()
-        } else {
-            label
-        };
-
-    let min_content_height =
-        (row_box.height - row_box.padding.top - row_box.padding.bottom).max(0.0);
+    let min_content_height = (ROW_MIN_HEIGHT - row_padding.top - row_padding.bottom).max(0.0);
     let bounded_content = Row::with_children(vec![
         container(content).width(Length::Fill).into(),
         Space::new()
@@ -1909,20 +2020,12 @@ fn tree_row<'a>(row: &'a FlatRow, view_model: &'a LeftPanelViewModel) -> Element
         .width(Length::Fill)
         .height(Length::Shrink)
         .align_y(Alignment::Center)
-        .padding(row_box.padding)
-        // The band is painted whenever the resolved style actually has
-        // one. A resting row's background is transparent and paints
-        // nothing, so the test is about not emitting a pointless quad,
-        // not about appearance.
+        .padding(row_padding)
         .style(move |_theme| container::Style {
             background: (paint.background.a > 0.0).then_some(Background::Color(paint.background)),
             ..container::Style::default()
         });
 
-    // The context-menu trigger *is* a `mouse_area`, so the same area
-    // carries the hover crossings. `on_enter` / `on_exit` fire only on
-    // the transition (see [`row_paint`]'s note), which is what keeps a
-    // per-frame tree rebuild from flooding the reducer.
     let trigger = crate::ui_iced::overlay::context_menu_trigger(
         row_surface,
         Message::Tree(TreeMessage::ContextMenuOpened {
@@ -1945,30 +2048,29 @@ fn tree_row<'a>(row: &'a FlatRow, view_model: &'a LeftPanelViewModel) -> Element
         None => trigger.into(),
     };
 
-    // The selection bar and the depth guides are painted **over** the row in
-    // a `Stack`; the row's own box is left exactly as [`row_box`] resolves it,
-    // so neither the bar nor a guide can shift the label or a neighbour. The
-    // stripes are siblings of the row's `mouse_area`, not children of it, and
-    // iced dispatches events without occlusion culling — a stripe carries no
-    // handler, so hover, click, double-click and the right-click menu all still
-    // land on the area underneath, and INT-10's path-keyed hover is untouched.
-    //
-    // A resting, unindented row has nothing to paint and returns the base
-    // directly rather than carrying an empty `Stack`.
-    let overlay = row_overlay(row.depth, view_model.row_width, selected, hovered);
+    // Paint the selection bar and ALL depth guides in a single lightweight
+    // `RowStripes` widget instead of `Stack` + `2 * depth` wrapper containers.
+    let overlay = RowOverlay {
+        selection_bar: selected.then_some(RowStripe {
+            x: 0.0,
+            width: tree_row::SELECTION_BAR_WIDTH,
+            color: paint.selection_bar,
+        }),
+        guides: indent
+            .guides
+            .into_iter()
+            .map(|x| RowStripe {
+                x,
+                width: tree_row::GUIDE_WIDTH,
+                color: paint.guide,
+            })
+            .collect(),
+    };
     if overlay.is_empty() {
         return base;
     }
 
-    let mut layers = vec![base];
-    if let Some(bar) = overlay.selection_bar {
-        layers.push(stripe_element(bar, Length::Fill));
-    }
-    for guide in &overlay.guides {
-        layers.push(stripe_element(*guide, Length::Fill));
-    }
-
-    Stack::with_children(layers)
+    Stack::with_children(vec![base, Element::new(RowStripes { overlay })])
         .width(Length::Fill)
         .height(Length::Shrink)
         .into()
@@ -2150,16 +2252,12 @@ impl RowOverlay {
 
     /// The widget cost of drawing this overlay over one row, in widgets.
     ///
-    /// One `Stack`, one widget for the selection bar (it needs no wrapper at
-    /// `x = 0`), and two per guide — the bar plus the transparent full-width
-    /// wrapper that offsets it. Exposed so the sidecar can assert the cost
-    /// rather than let it be discovered in a profile.
+    /// Constant O(1): `0` when empty (no `Stack`), or `2` (`1 Stack` + `1`
+    /// lightweight `RowStripes` painter widget covering the selection bar and
+    /// every depth guide in `Widget::draw`).
     #[must_use]
     pub fn widget_cost(&self) -> usize {
-        if self.is_empty() {
-            return 0;
-        }
-        1 + usize::from(self.selection_bar.is_some()) + self.guides.len() * 2
+        if self.is_empty() { 0 } else { 2 }
     }
 }
 
@@ -2199,39 +2297,65 @@ pub fn row_overlay(depth: usize, row_width: f32, selected: bool, hovered: bool) 
     }
 }
 
-/// Draw one [`RowStripe`] as a full-height, fixed-width bar at its offset.
-///
-/// The transparent full-width wrapper is not decoration: iced 0.14's `Stack`
-/// lays every child at its own top-left origin and exposes no per-child
-/// alignment (`iced_widget-0.14.2/src/stack.rs:193-205`), and `Container` has
-/// no `margin` to offset itself with, so a stripe at `x > 0` has to be pushed
-/// by padding inside something that spans the row. A stripe at `x = 0` — the
-/// selection bar — skips the wrapper, which is why the bar costs one widget and
-/// a guide costs two.
-fn stripe_element(stripe: RowStripe, height: Length) -> Element<'static, Message> {
-    let bar = container(Space::new())
-        .width(Length::Fixed(stripe.width))
-        .height(height)
-        .style(move |_theme| container::Style {
-            background: Some(Background::Color(stripe.color)),
-            ..container::Style::default()
-        });
+/// Lightweight event-transparent widget that paints a row's selection bar
+/// and all depth guide stripes directly as quads in a single `draw` pass.
+struct RowStripes {
+    overlay: RowOverlay,
+}
 
-    if stripe.x == 0.0 {
-        return bar.into();
+impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer> for RowStripes
+where
+    Renderer: iced::advanced::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
     }
 
-    container(bar)
-        .width(Length::Fill)
-        .height(height)
-        .padding(Padding {
-            top: 0.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: stripe.x,
-        })
-        .align_x(Alignment::Start)
-        .into()
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if !bounds.intersects(viewport) {
+            return;
+        }
+        let paint_stripe = |renderer: &mut Renderer, stripe: RowStripe| {
+            let quad_bounds = Rectangle::new(
+                iced::Point::new(bounds.x + stripe.x, bounds.y),
+                Size::new(stripe.width, bounds.height),
+            );
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: quad_bounds,
+                    border: Border::default(),
+                    shadow: iced::Shadow::default(),
+                    snap: true,
+                },
+                Background::Color(stripe.color),
+            );
+        };
+        if let Some(bar) = self.overlay.selection_bar {
+            paint_stripe(renderer, bar);
+        }
+        for guide in &self.overlay.guides {
+            paint_stripe(renderer, *guide);
+        }
+    }
 }
 
 /// The tree row's label colour, with the framework's **role-based**
@@ -2357,6 +2481,17 @@ pub fn search_field_style(
 
 /// The search-result branch of the panel body (UI-050).
 fn search_results<'a>(view_model: &'a LeftPanelViewModel) -> Element<'a, Message> {
+    search_results_virtual(view_model, view_model.search_scroll)
+}
+
+/// Renders the virtualized search results inside [`SEARCH_RESULTS_SCROLLABLE_ID`],
+/// materializing only visible result cards plus overscan padded with top/bottom
+/// `Space` spacers.
+#[must_use]
+pub fn search_results_virtual<'a>(
+    view_model: &'a LeftPanelViewModel,
+    scroll: Option<ScrollSnapshot>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
 
     if view_model.results.is_empty() {
@@ -2370,10 +2505,19 @@ fn search_results<'a>(view_model: &'a LeftPanelViewModel) -> Element<'a, Message
         .into();
     }
 
-    let cards = view_model.results.iter().fold(
-        Column::<Message>::new().spacing(RESULT_LINE_SPACING),
-        |cards, entry| cards.push(search_result_card(entry)),
-    );
+    let (range, top_spacer, bottom_spacer) =
+        search_virtual_window(view_model.results.len(), scroll);
+
+    let mut cards = Column::<Message>::new().spacing(RESULT_LINE_SPACING);
+    if top_spacer > 0.0 {
+        cards = cards.push(Space::new().height(Length::Fixed(top_spacer)));
+    }
+    for entry in &view_model.results[range] {
+        cards = cards.push(search_result_card(entry));
+    }
+    if bottom_spacer > 0.0 {
+        cards = cards.push(Space::new().height(Length::Fixed(bottom_spacer)));
+    }
 
     scrollable(cards)
         .id(SEARCH_RESULTS_SCROLLABLE_ID)

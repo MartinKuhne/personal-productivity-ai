@@ -126,6 +126,8 @@
 //!
 //! Unit tests live in the sibling `about_tests.rs` sidecar.
 
+use std::sync::{Arc, OnceLock};
+
 use iced::widget::{Column, Row, Space, mouse_area, scrollable, text};
 use iced::{Alignment, Element, Length, Size};
 
@@ -501,28 +503,46 @@ pub struct AboutViewModel {
     pub build_date: &'static str,
     /// The MIT license body, re-flowed into flowing paragraphs so the
     /// label wraps at the card width instead of the file's hard wrap.
-    pub license_text: String,
+    /// Shared behind `Arc<str>` so repeated snapshots are O(1).
+    pub license_text: Arc<str>,
+}
+
+/// Memoized production [`AboutViewModel`] snapshot computed once per process.
+fn cached_build_model() -> &'static AboutViewModel {
+    static MODEL: OnceLock<AboutViewModel> = OnceLock::new();
+    MODEL.get_or_init(|| AboutViewModel {
+        app_name: strings::ABOUT_APP_NAME,
+        version: APP_VERSION,
+        description: strings::ABOUT_DESCRIPTION,
+        copyright: strings::ABOUT_COPYRIGHT,
+        branch: env!("BUILD_BRANCH"),
+        commit_hash: env!("BUILD_COMMIT_HASH"),
+        commit_short_hash: env!("BUILD_COMMIT_SHORT_HASH"),
+        build_date: env!("BUILD_DATE"),
+        license_text: Arc::from(license_display_text()),
+    })
 }
 
 impl AboutViewModel {
+    /// Returns a borrowed reference to the process-cached production snapshot.
+    ///
+    /// Purity: pure — every field is a compile-time constant memoized once.
+    #[must_use]
+    pub fn shared_from_build() -> &'static Self {
+        cached_build_model()
+    }
+
     /// Takes the production snapshot from the compile-time identity,
-    /// `build.rs` metadata and the reused license reflow.
+    /// `build.rs` metadata and the memoized license reflow.
+    ///
+    /// Repeated calls are O(1): the reflowed license text is computed once in
+    /// a `OnceLock` and shared via `Arc<str>`.
     ///
     /// Purity: pure — every field is a compile-time constant or a pure
     /// function of one. No I/O at render time ([RUST-020]).
     #[must_use]
     pub fn from_build() -> Self {
-        Self {
-            app_name: strings::ABOUT_APP_NAME,
-            version: APP_VERSION,
-            description: strings::ABOUT_DESCRIPTION,
-            copyright: strings::ABOUT_COPYRIGHT,
-            branch: env!("BUILD_BRANCH"),
-            commit_hash: env!("BUILD_COMMIT_HASH"),
-            commit_short_hash: env!("BUILD_COMMIT_SHORT_HASH"),
-            build_date: env!("BUILD_DATE"),
-            license_text: license_display_text(),
-        }
+        cached_build_model().clone()
     }
 
     /// Whether `build.rs` could not read git and fell back to
@@ -853,7 +873,7 @@ fn license_section(view_model: &AboutViewModel) -> Element<'_, Message> {
 
     let body = scrollable(
         rung(
-            &view_model.license_text,
+            &*view_model.license_text,
             typography::BODY,
             Palette::fastmd_dark().text,
         )

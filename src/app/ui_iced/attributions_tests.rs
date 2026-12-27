@@ -651,3 +651,13 @@ fn repository_press_carries_an_owned_copy_of_the_url() {
         "owned url: the copy outlives the string it was made from"
     );
 }
+
+#[test]
+fn from_catalog_shares_memoized_arc_across_calls() {
+    let first = AttributionsViewModel::from_catalog();
+    let second = AttributionsViewModel::from_catalog();
+    assert!(
+        Arc::ptr_eq(&first.entries, &second.entries),
+        "repeated AttributionsViewModel::from_catalog() calls must share memoized Arc slice"
+    );
+}

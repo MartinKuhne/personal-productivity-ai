@@ -128,11 +128,23 @@ fn main() -> iced::Result {
         && discord_config.bot_token.is_some()
     {
         let app_config = config.clone();
-        tokio::spawn(async move {
-            if let Err(e) = run_discord_bot(&app_config).await {
-                tracing::error!(name = "discord.bot.error", error = %e, "Discord bot error");
-            }
-        });
+        std::thread::Builder::new()
+            .name("fastmd-discord-bot".to_string())
+            .spawn(move || match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime.block_on(async move {
+                    if let Err(e) = run_discord_bot(&app_config).await {
+                        tracing::error!(name = "discord.bot.error", error = %e, "Discord bot error");
+                    }
+                }),
+                Err(e) => {
+                    tracing::error!(
+                        name = "discord.runtime.error",
+                        error = %e,
+                        "Failed to start Tokio runtime for Discord bot"
+                    );
+                }
+            })
+            .ok();
     }
 
     // CLI workspace injection is applied inside `boot`; the

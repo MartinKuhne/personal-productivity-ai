@@ -431,7 +431,7 @@ fn from_logs_carries_entries_and_flags() {
     assert_eq!(view_model.entries.len(), 2);
     assert_eq!(view_model.total_entries, 2);
     assert_eq!(view_model.entries[0].category, LogCategory::Indexer);
-    assert_eq!(view_model.entries[1].message, "File modified");
+    assert_eq!(&*view_model.entries[1].message, "File modified");
     assert_eq!(view_model.category_filter, None);
     assert_eq!(view_model.search_text, "");
     assert!(!view_model.is_empty());
@@ -509,7 +509,7 @@ fn from_app_clones_entries_once_the_viewer_opens() {
         1,
         "opening must populate the entries"
     );
-    assert_eq!(view_model.entries[0].message, "File modified");
+    assert_eq!(&*view_model.entries[0].message, "File modified");
 }
 
 #[test]
@@ -547,7 +547,7 @@ fn from_logs_applies_the_buffers_own_filters() {
     let view_model = BackgroundLogsViewModel::from_logs(&logs);
 
     assert_eq!(view_model.entries.len(), 1);
-    assert_eq!(view_model.entries[0].message, "Index 2");
+    assert_eq!(&*view_model.entries[0].message, "Index 2");
     assert_eq!(view_model.total_entries, 3);
     assert_eq!(view_model.filtered_out(), 2);
 }
@@ -891,7 +891,7 @@ fn to_geometry_maps_the_fields_in_the_frameworks_order() {
 
 use crate::bus::events::user_command::UserCommand;
 use crate::ui_iced::message::{MovableCard, MovableMessage};
-use crate::ui_iced::movable_shell::{CLOSE_BUTTON_FOCUS_ID, content_viewport_id};
+use crate::ui_iced::movable_shell::{close_button_focus_id, content_viewport_id};
 use hoarfrost::focus::FocusState;
 use hoarfrost::surface::input_dialog::BUTTON_MIN_WIDTH;
 use hoarfrost::surface::movable::{MovableGeometry, MovableHost, MovableSpec, NoopGeometryStorage};
@@ -1030,7 +1030,7 @@ fn movable_logs_card_is_built_by_the_shell_that_paints_an_opaque_card() {
 /// Defect #10 — "it has no 'x' to close it".
 ///
 /// The shell's title bar carries the `Close ×` control under
-/// [`CLOSE_BUTTON_FOCUS_ID`]; pressing it must raise
+/// [`close_button_focus_id`]; pressing it must raise
 /// `MovableMessage::CloseRequested { card: Logs }`, which the reducer turns
 /// into the same `UserCommand` the menu entry uses.
 #[test]
@@ -1039,7 +1039,7 @@ fn movable_logs_card_title_bar_close_raises_close_requested() {
     let view_model = populated_view_model();
     let mut ui = sim(background_logs_movable_card(&host, &view_model));
 
-    let bounds = focusable_bounds(&mut ui, CLOSE_BUTTON_FOCUS_ID)
+    let bounds = focusable_bounds(&mut ui, close_button_focus_id(MovableCard::Logs))
         .expect("defect #10: the Logs card must carry the shell's title-bar `Close ×` control");
     click_at(&mut ui, bounds.center());
 
@@ -1205,4 +1205,136 @@ fn the_extracted_builders_reproduce_the_legacy_view_shape() {
     let empty = BackgroundLogsViewModel::from_logs(&buffer_with(&[]));
     let _controls = logs_controls(&empty);
     let _viewport = logs_viewport(&empty);
+}
+
+#[test]
+fn logs_cache_skips_mutex_when_closed_and_reuses_arc_when_unchanged() {
+    use std::sync::{Arc, Mutex};
+
+    let mut mgr = BackgroundLogs::new();
+    mgr.set_visible(false);
+    mgr.push_log(stamped(LogCategory::Indexer, "Alpha", 1));
+    let shared = Arc::new(Mutex::new(mgr));
+
+    let mut cache = super::BackgroundLogsCache::default();
+    let closed1 = cache.resolve(&shared, None);
+    assert!(!closed1.visible);
+    assert!(closed1.entries.is_empty());
+
+    // Prove closed fast-path never acquires the mutex by holding it on this thread.
+    {
+        let _guard = shared.lock().expect("hold lock");
+        let closed2 = cache.resolve(&shared, None);
+        assert!(!closed2.visible);
+        assert_eq!(closed2.total_entries, 1);
+    }
+
+    // Open and resolve: populates cache and returns Arc rows.
+    shared.lock().expect("open").set_visible(true);
+    let open1 = cache.resolve(&shared, None);
+    assert!(open1.visible);
+    assert_eq!(open1.entries.len(), 1);
+
+    // Unchanged open buffer hits lock-free revision fast-path and reuses exact Arc.
+    {
+        let _guard = shared.lock().expect("hold lock");
+        let open2 = cache.resolve(&shared, None);
+        assert!(open2.visible);
+        assert!(Arc::ptr_eq(&open1.entries, &open2.entries));
+    }
+
+    // Pushing a new log bumps revision and refreshes the cached slice.
+    shared
+        .lock()
+        .expect("push")
+        .push_log(stamped(LogCategory::Watcher, "Beta", 2));
+    let open3 = cache.resolve(&shared, None);
+    assert_eq!(open3.entries.len(), 2);
+    assert!(!Arc::ptr_eq(&open1.entries, &open3.entries));
+}
+
+#[test]
+fn log_virtual_window_slices_10k_rows_to_viewport_and_overscan() {
+    let (range_initial, top_initial, bottom_initial) = super::log_virtual_window(10_000, None);
+    assert_eq!(range_initial.start, 0);
+    assert!(
+        range_initial.len() < 80,
+        "must not materialize all 10k rows"
+    );
+    assert_eq!(top_initial, 0.0);
+    assert!(bottom_initial > 0.0);
+
+    let mid = ScrollSnapshot {
+        offset_y: 50_000.0,
+        viewport_height: 320.0,
+        content_height: 220_000.0,
+    };
+    let (range_mid, top_mid, bottom_mid) = super::log_virtual_window(10_000, Some(mid));
+    assert!(range_mid.start > 0);
+    assert!(range_mid.end < 10_000);
+    assert!(range_mid.len() < 60);
+    assert!(top_mid > 0.0);
+    assert!(bottom_mid > 0.0);
+}
+
+#[test]
+fn log_virtual_window_boundaries_empty_one_end_and_zero_viewport() {
+    let (r0, t0, b0) = super::log_virtual_window(0, None);
+    assert_eq!(r0, 0..0);
+    assert_eq!((t0, b0), (0.0, 0.0));
+
+    let (r1, t1, b1) = super::log_virtual_window(
+        1,
+        Some(ScrollSnapshot {
+            offset_y: 0.0,
+            viewport_height: 0.0,
+            content_height: 24.0,
+        }),
+    );
+    assert_eq!(r1, 0..1);
+    assert_eq!((t1, b1), (0.0, 0.0));
+
+    let (r_end, t_end, b_end) = super::log_virtual_window(
+        10_000,
+        Some(ScrollSnapshot {
+            offset_y: 1e9,
+            viewport_height: 300.0,
+            content_height: 220_000.0,
+        }),
+    );
+    assert!(r_end.start <= r_end.end && r_end.end <= 10_000);
+    assert!(t_end >= 0.0);
+    assert_eq!(b_end, 0.0);
+}
+
+#[test]
+fn all_seven_log_categories_filter_and_unicode_search() {
+    let categories = [
+        LogCategory::Indexer,
+        LogCategory::Watcher,
+        LogCategory::PdfConverter,
+        LogCategory::ImageVision,
+        LogCategory::LlmTools,
+        LogCategory::Print,
+        LogCategory::Batch,
+    ];
+    let entries: Vec<BackgroundLogEntry> = categories
+        .iter()
+        .enumerate()
+        .map(|(i, &cat)| stamped(cat, &format!("café item {i}"), i as u32 + 1))
+        .collect();
+    let mut mgr = buffer_with(&entries);
+    mgr.show_background_logs = true;
+
+    for (i, &cat) in categories.iter().enumerate() {
+        mgr.filter_category = Some(cat);
+        mgr.search_text = format!("CAFÉ ITEM {i}");
+        let vm = BackgroundLogsViewModel::from_logs(&mgr);
+        assert_eq!(vm.entries.len(), 1, "expected 1 hit for {cat:?}");
+        assert_eq!(vm.entries[0].category, cat);
+    }
+
+    mgr.filter_category = None;
+    mgr.search_text = "nonexistent_needle".to_string();
+    assert!(BackgroundLogsViewModel::from_logs(&mgr).entries.is_empty());
 }

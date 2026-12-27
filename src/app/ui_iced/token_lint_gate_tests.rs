@@ -62,7 +62,14 @@ use crate::ui_iced::token_lint_gate::{
 /// 163 after adding `ui/options.rs` and `ui_iced/options_dialog.rs`.
 /// 165 after adding `ui/ask_questions.rs` and `ui_iced/ask_questions_dialog.rs`.
 /// 166 after adding `config/templates.rs`.
-const PIN_APP_FILES_SCANNED: usize = 166;
+/// 167 after adding `ui_iced/timer.rs` (non-blocking min-heap timer; no
+/// colours or visual scalars).
+/// 168 after adding `ui_iced/pointer_area.rs` (zero-message pointer tracking
+/// and press-coordinate widgets; no colours or visual scalars).
+/// 179 after splitting `ui_iced/app.rs` into `ui_iced/app/` (6 files) and
+/// `ui_iced/update.rs` into `ui_iced/update/` (7 files) — net +11 files, zero
+/// new colours or visual scalars.
+const PIN_APP_FILES_SCANNED: usize = 179;
 /// Files treated as the app's colour-definition layer.
 const PIN_APP_RULE_A_FILES: usize = 1;
 /// Files under the app's visual scope, i.e. everything in `ui_iced/`.
@@ -84,7 +91,13 @@ const PIN_APP_RULE_A_FILES: usize = 1;
 /// violations.
 /// 50 after `ui_iced/ask_questions_dialog.rs` landed in the visual scope with
 /// no violations.
-const PIN_APP_RULE_B_FILES: usize = 50;
+/// 51 after `ui_iced/timer.rs` landed in the visual scope with no violations.
+/// 52 after `ui_iced/pointer_area.rs` landed in the visual scope with no
+/// violations.
+/// 63 after splitting `ui_iced/app.rs` into `ui_iced/app/` (6 files) and
+/// `ui_iced/update.rs` into `ui_iced/update/` (7 files) — net +11 files, zero
+/// violations.
+const PIN_APP_RULE_B_FILES: usize = 63;
 /// Colour constructors found inside `ui/theme.rs`.
 ///
 /// The anti-vacuity half of Rule A: without this, "zero colour literals
@@ -607,7 +620,7 @@ fn geometry_lookup_is_exact_on_both_file_and_name() {
     assert!(
         token_lint::lookup_geometry(
             scope.surface_geometry,
-            "ui_iced/app.rs",
+            "ui_iced/app/boot.rs",
             "WINDOW_WIDTH_POINTS"
         )
         .is_some(),
@@ -616,7 +629,7 @@ fn geometry_lookup_is_exact_on_both_file_and_name() {
     assert!(
         token_lint::lookup_geometry(
             scope.surface_geometry,
-            "ui_iced/app.rs",
+            "ui_iced/app/boot.rs",
             "WINDOW_HEIGHT_POINTS"
         )
         .is_some(),
@@ -636,7 +649,7 @@ fn geometry_lookup_is_exact_on_both_file_and_name() {
     assert!(
         token_lint::lookup_geometry(
             scope.surface_geometry,
-            "ui_iced/app.rs",
+            "ui_iced/app/boot.rs",
             "WINDOW_DEPTH_POINTS"
         )
         .is_none(),

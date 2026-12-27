@@ -1353,3 +1353,38 @@ fn test_center_pane_width_handles_non_positive_and_non_finite_viewports() {
         "a zero height must still report the horizontal split width"
     );
 }
+
+#[test]
+fn test_middle_band_invokes_each_pane_builder_once() {
+    use std::cell::Cell;
+
+    let (panes, _band) = middle_band_state();
+    let left_calls = Cell::new(0usize);
+    let center_calls = Cell::new(0usize);
+    let right_calls = Cell::new(0usize);
+
+    let _band = middle_band(
+        &panes,
+        || {
+            left_calls.set(left_calls.get() + 1);
+            labelled(LEFT_BODY_ID, "L")
+        },
+        || {
+            center_calls.set(center_calls.get() + 1);
+            labelled(CENTER_BODY_ID, "C")
+        },
+        || {
+            right_calls.set(right_calls.get() + 1);
+            labelled(RIGHT_BODY_ID, "R")
+        },
+        |_| {
+            Message::Layout(LayoutMessage::CursorMoved {
+                point: iced::Point::ORIGIN,
+            })
+        },
+    );
+
+    assert_eq!(left_calls.get(), 1, "left builder must run once");
+    assert_eq!(center_calls.get(), 1, "center builder must run once");
+    assert_eq!(right_calls.get(), 1, "right builder must run once");
+}

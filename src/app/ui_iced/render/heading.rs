@@ -11,7 +11,7 @@ use super::inline::{SpanModel, spans_from_inline};
 use crate::markdown::{InlineElem, heading_plain_text};
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::Message;
-use crate::ui_iced::render::inline::rich_text_element;
+use crate::ui_iced::render::inline::{rich_text_element, rich_text_element_borrowed};
 use hoarfrost::token::space;
 use hoarfrost::token::typography;
 use iced::Element;
@@ -98,6 +98,15 @@ pub fn heading_spans(elems: &[InlineElem], level: u32, palette: Palette) -> Vec<
 #[must_use]
 pub fn heading_block(spans: &[SpanModel], source_file: Option<&Path>) -> Element<'static, Message> {
     rich_text_element(spans, source_file)
+}
+
+/// Renders a heading block borrowing span text directly from `spans`.
+#[must_use]
+pub fn heading_block_borrowed<'a>(
+    spans: &'a [SpanModel],
+    source_file: Option<&Path>,
+) -> Element<'a, Message> {
+    rich_text_element_borrowed(spans, source_file)
 }
 
 #[cfg(test)]

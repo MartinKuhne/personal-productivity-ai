@@ -35,7 +35,7 @@ fn fresh_state() -> AppState {
 /// Opens the background-process log window the way its `UserCommand` does.
 fn show_logs(state: &mut AppState) {
     if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-        manager.show_background_logs = true;
+        manager.set_visible(true);
     }
 }
 
@@ -1077,21 +1077,22 @@ fn test_the_batch_layer_mounts_the_framed_card() {
 #[test]
 fn test_overlay_host_preserves_base_tree_across_context_menu_open_and_close() {
     use iced::advanced::widget::Tree;
-    use iced::advanced::widget::tree::Tag;
 
     let mut state = fresh_state();
     state.overlay.context_menu = None;
+    state.overlay.editor = Some(EditorViewModel::open("/notes/a.md", "body"));
+    state.rebuild_view_models();
 
     let closed = view(&state);
     let mut tree = Tree::new(closed.as_widget());
     drop(closed);
     let base_tag = tree.children[0].tag;
-    assert_ne!(
-        base_tag,
-        Tag::stateless(),
-        "base_bands root child must be the stateful MouseArea"
+    let editor_tag = tree.children[1].tag;
+    let base_slot_count = tree.children.len();
+    assert_eq!(
+        base_slot_count, 11,
+        "overlay_host must mount base_bands + 10 fixed positional overlay slots"
     );
-    assert_eq!(tree.children.len(), 1);
 
     open_context_menu(&mut state, iced::Point::new(10.0, 20.0));
     let opened = view(&state);
@@ -1101,9 +1102,13 @@ fn test_overlay_host_preserves_base_tree_across_context_menu_open_and_close() {
         tree.children[0].tag, base_tag,
         "opening the context menu must keep base_bands at root child 0 so Tree::diff preserves cached text paragraphs and scroll state"
     );
+    assert_eq!(
+        tree.children[1].tag, editor_tag,
+        "opening the context menu must not shift or wipe open persistent overlay slots"
+    );
     assert!(
-        tree.children.len() > 1,
-        "menu blocker and card must be mounted as sibling layers above base_bands"
+        tree.children.len() > base_slot_count,
+        "menu blocker and card must be appended as tail sibling layers"
     );
 
     state.overlay.context_menu = None;
@@ -1114,7 +1119,11 @@ fn test_overlay_host_preserves_base_tree_across_context_menu_open_and_close() {
         tree.children[0].tag, base_tag,
         "closing the context menu must keep base_bands at root child 0"
     );
-    assert_eq!(tree.children.len(), 1);
+    assert_eq!(
+        tree.children[1].tag, editor_tag,
+        "closing the context menu must preserve open persistent overlay slots"
+    );
+    assert_eq!(tree.children.len(), base_slot_count);
 }
 
 #[test]
@@ -1122,7 +1131,6 @@ fn test_overlay_host_preserves_base_tree_across_hamburger_open_and_close() {
     use crate::ui_iced::message::MenuMessage;
     use crate::ui_iced::update::update;
     use iced::advanced::widget::Tree;
-    use iced::advanced::widget::tree::Tag;
 
     let mut state = fresh_state();
 
@@ -1130,12 +1138,11 @@ fn test_overlay_host_preserves_base_tree_across_hamburger_open_and_close() {
     let mut tree = Tree::new(closed.as_widget());
     drop(closed);
     let base_tag = tree.children[0].tag;
-    assert_ne!(
-        base_tag,
-        Tag::stateless(),
-        "base_bands root child must be the stateful MouseArea"
+    let base_slot_count = tree.children.len();
+    assert_eq!(
+        base_slot_count, 11,
+        "overlay_host must mount base_bands + 10 fixed positional overlay slots"
     );
-    assert_eq!(tree.children.len(), 1);
 
     let _ = update(&mut state, Message::Menu(MenuMessage::Opened));
     assert!(
@@ -1150,8 +1157,8 @@ fn test_overlay_host_preserves_base_tree_across_hamburger_open_and_close() {
         "opening the hamburger menu must keep base_bands at root child 0 so Tree::diff preserves cached text paragraphs and scroll state"
     );
     assert!(
-        tree.children.len() > 1,
-        "hamburger blocker and card must be mounted as sibling layers above base_bands"
+        tree.children.len() > base_slot_count,
+        "hamburger blocker and card must be appended as tail sibling layers"
     );
 
     let _ = update(&mut state, Message::Menu(MenuMessage::Closed));
@@ -1163,5 +1170,130 @@ fn test_overlay_host_preserves_base_tree_across_hamburger_open_and_close() {
         tree.children[0].tag, base_tag,
         "closing the hamburger menu must keep base_bands at root child 0"
     );
-    assert_eq!(tree.children.len(), 1);
+    assert_eq!(tree.children.len(), base_slot_count);
+}
+
+#[test]
+fn test_base_bands_cursor_tracker_updates_slot_without_emitting_messages() {
+    let state = fresh_state();
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        state.viewport,
+        base_bands(&state),
+    );
+    let pos = iced::Point::new(123.0, 456.0);
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position: pos,
+    })]);
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        messages.is_empty(),
+        "idle cursor motion over base_bands must emit zero messages, got {messages:?}"
+    );
+    assert_eq!(
+        state.overlay.cursor_slot.get(),
+        Some(pos),
+        "CursorTracker must record the latest root-space position in CursorSlot"
+    );
+}
+
+#[test]
+fn test_band1_click_to_raise_promotes_logs_above_agent_debug_in_draw_order() {
+    use crate::ui_iced::message::{MovableCard, MovableMessage};
+    use crate::ui_iced::update::update;
+    use hoarfrost::surface::movable::MovableGeometry;
+
+    let mut state = fresh_state();
+    // Open both Band-1 movable cards so Logs is initially below AgentDebug.
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::ToggleBackgroundLogs(true)),
+    );
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::ToggleDebugWindow(true)),
+    );
+    assert!(state.models.logs.visible);
+    assert!(state.models.debug.visible);
+
+    // Offset the two cards so Logs has an exposed clickable region (matching
+    // real user interaction where click-to-raise hits an uncovered part of Logs).
+    let viewport = iced::Rectangle::new(iced::Point::ORIGIN, state.viewport);
+    if let Some(logs_host) = state.overlay.logs_movable.as_mut() {
+        let mut storage = crate::ui_iced::persisted::UiStateGeometryStorage::new(
+            &mut state.app.persisted_ui_state,
+            state.storage.as_ref(),
+        );
+        logs_host.set_geometry(
+            MovableGeometry::new(iced::Point::new(40.0, 40.0), iced::Size::new(500.0, 320.0)),
+            &mut state.overlay.surfaces,
+            &mut storage,
+        );
+    }
+    if let Some(debug_host) = state.overlay.debug_movable.as_mut() {
+        let mut storage = crate::ui_iced::persisted::UiStateGeometryStorage::new(
+            &mut state.app.persisted_ui_state,
+            state.storage.as_ref(),
+        );
+        debug_host.set_geometry(
+            MovableGeometry::new(
+                iced::Point::new(260.0, 180.0),
+                iced::Size::new(500.0, 320.0),
+            ),
+            &mut state.overlay.surfaces,
+            &mut storage,
+        );
+    }
+    let _ = viewport;
+    state.overlay.sync_surfaces();
+    let click_pt = iced::Point::new(60.0, 120.0);
+    state.overlay.cursor = Some(click_pt);
+    state.overlay.cursor_slot.set(Some(click_pt));
+
+    // Ensure AgentDebug starts on top of Logs before clicking Logs.
+    state
+        .overlay
+        .surfaces
+        .promote(&hoarfrost::surface::zorder::SurfaceId::new(
+            crate::ui_iced::app::SURFACE_ID_AGENT_DEBUG,
+        ));
+    assert_eq!(
+        band1_order(&state.overlay),
+        [OverlayLayer::Logs, OverlayLayer::AgentDebug]
+    );
+    assert_eq!(
+        state
+            .overlay
+            .surfaces
+            .route_pointer(click_pt)
+            .target()
+            .surface_id()
+            .map(|id| id.as_str()),
+        Some(crate::ui_iced::app::SURFACE_ID_LOGS),
+        "test setup must click an exposed pixel of Logs (logs={:?}, debug={:?})",
+        state.overlay.logs_movable.as_ref().map(|h| h.card()),
+        state.overlay.debug_movable.as_ref().map(|h| h.card()),
+    );
+
+    // Click inside the exposed Logs card body to promote Logs above AgentDebug.
+    let _ = update(
+        &mut state,
+        Message::Movable(MovableMessage::BodyPressed {
+            card: MovableCard::Logs,
+        }),
+    );
+
+    let layers = state.mounted_layers();
+    let logs_pos = layers
+        .iter()
+        .position(|l| *l == OverlayLayer::Logs)
+        .expect("Logs layer must be mounted");
+    let debug_pos = layers
+        .iter()
+        .position(|l| *l == OverlayLayer::AgentDebug)
+        .expect("AgentDebug layer must be mounted");
+    assert!(
+        logs_pos > debug_pos,
+        "clicking Logs must promote Logs above AgentDebug in draw order (got {layers:?})"
+    );
 }

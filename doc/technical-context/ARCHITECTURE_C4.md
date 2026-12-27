@@ -48,9 +48,10 @@ The `fastmd` crate produces a single desktop application. The UI runs on the
 | Elm runtime + widgets | `iced` 0.14 / `iced_widget` 0.14.2 | `boot`/`update`/`view`/`subscription` loop, widget kit, theme/palette plumbing |
 
 The application's own async work (buses, background workers, the agent driver)
-runs on `tokio`; iced's futures executor is the default `thread-pool`, so the
-two never share a runtime — they meet only at the `ui_iced::subscription`
-bridge (see the Messaging diagram below).
+runs on `tokio`. `iced` currently uses its default `thread-pool` executor
+rather than enabling the `tokio` feature, so the two currently do not share a
+runtime and meet at the `ui_iced::subscription` bridge (see the Messaging
+diagram below).
 
 ```mermaid
 C4Container
@@ -92,9 +93,9 @@ and observes events from `fastmd-agent`.
 
 `hoarfrost` is **not** a third workspace crate. It is an external library
 dependency published to crates.io from <https://github.com/MartinKuhne/hoarfrost>
-and required by version in the root `Cargo.toml` (`0.14.0`, published
-2026-11-01), so cargo builds it as a dependency of `fastmd` and never as a
-member of this workspace. See *External Container — `hoarfrost`* further down.
+and required by version in the root `Cargo.toml` (`0.14.2`), so cargo builds it
+as a dependency of `fastmd` and never as a member of this workspace. See
+*External Container — `hoarfrost`* further down.
 
 `hoarfrost` is consumed by the application in two distinct ways, and the
 distinction is the one thing a reader should carry away from this section.
@@ -129,7 +130,7 @@ modules under `src/app/ui_iced/` — not from an intention list.
 | `attributions.rs` | `widget::hyperlink` (the credits list is a **region of the About card**, not a card of its own: it takes its frame from `about::modal_frame()` and its height from the host) |
 | `panels/left.rs` | `composite::tree_row` — row geometry, selection band and the role-based label fill-lock **only** (see *Known integration gaps*) |
 | `panels/center.rs` | `composite::tab_strip` — `TabStrip`, `TabStripModel`, `TabItem` for the document tab strip (recessed `surface.sunken` track, `surface.overlay` active tab fill, `2px` top accent bar, `[TAB_MIN_WIDTH, TAB_MAX_WIDTH]` width clamping, `24×24px` close targets, full-path tooltips, and horizontal scrolling) |
-| `app.rs`, `update.rs`, `message.rs` | `surface::zorder` band model + `SurfaceRegistry`, `focus::FocusState`, `bridge::focus_task`, `geometry::clamp::ResizeHandle` |
+| `app/{mod,boot,state,overlay_state,view_models,skill_cache}.rs`, `update/{mod,frame_tail,command_router,inbound,menu,overlay,panels}.rs`, `message.rs` | `surface::zorder` band model + `SurfaceRegistry`, `focus::FocusState`, `bridge::focus_task`, `geometry::clamp::ResizeHandle` |
 | every converted surface | `token::{space, size, shape, typography, color, contrast}`, `state::{BaseState, VisualState}` |
 
 The controlled text-input event boundary distinguishes an explicit
@@ -165,30 +166,42 @@ When the `vector-search` feature is enabled, `app/background/vector_search.rs` o
 (builds the state, returns the batched boot `Task` chain), `update` (the
 reducer), `view` (pure widget construction) and `subscription` (the inbound
 bus bridge) — wired together by `ui_iced::app::launch`. The loop's state is
-`AppState` (`ui_iced/app.rs`), a **thin wrapper** around the framework-free
+`AppState` (`ui_iced/app/state.rs`), a **thin wrapper** around the framework-free
 `FastMdApp` domain object plus the iced-specific runtime bits: the pane-grid
 state, the live bus receivers, the injected UI-state storage, the OS scale
-baseline and the last known viewport size.
+baseline, the last known viewport size, `DirtyModels` selective-rebuild flags,
+and the derived caches (`DocumentRenderCache`, `SkillListingCache`,
+`AgentTranscriptCache`, `BackgroundLogsCache`, `FindMatchCache`,
+`TagFilteredTreeCache`).
 
 The window is a **two-band / three-pane** layout: the top toolbar band and the
 middle band. The middle band is an `iced::widget::pane_grid` split
-`left | (center | right)` — Left (file tree), Center (tabbed Markdown document
-viewer), and Right (always-visible Agent dialog). The Table of Contents pane
-(`ui_iced/panels/right.rs` + `ui_iced/view.rs::toc_body`) remains in the
-codebase (and `LayoutMessage::TocAutoFit` remains testable), but is
-intentionally not mounted in the live view and document loads no longer resize
-the right pane. Pane-grid resize drags reduce 1:1 onto the pure `PanelLayout`
-widths, clamped by the UI-016 min/max constants. Every floating surface
-(context menu, inline editor, small dialogs, log viewer, agent debug window,
-tools dialog, About, batch dialog) is mounted by a single **overlay host** above
-the bands in a fixed z-order, with a scrim layer that swallows input below the
-top card.
+`left | (center | right)` — Left (virtualized file tree & search), Center
+(tabbed Markdown document viewer with prefix-sum viewport virtualization), and
+Right (always-visible Agent dialog with incremental `markdown::Content::push_str`
+streaming). The Table of Contents pane (`ui_iced/panels/right.rs` +
+`ui_iced/view.rs::toc_body`) remains in the codebase (and
+`LayoutMessage::TocAutoFit` remains testable), but is intentionally not mounted
+in the live view and document loads no longer resize the right pane. Pane-grid
+resize drags reduce 1:1 onto the pure `PanelLayout` widths, clamped by the
+UI-016 min/max constants. Every floating surface (context menu, inline editor,
+small dialogs, log viewer, agent debug window, find dialog, tools dialog,
+options dialog, About, batch dialog, ask-questions modal) is mounted by a
+single **overlay host** in fixed `Stack` slots, with Band-1 utility cards
+(`Logs` and `AgentDebug`) ordered dynamically by `band1_order` from
+`SurfaceRegistry` so click-to-raise promotes the active card visually, and a
+scrim layer that swallows input below blocking modals.
 
-The view holds no state. Each panel is a pure function over a
-view-model snapshot; all snapshots live in `AppState::models` and are rebuilt
-by `AppState::rebuild_view_models` at the end of every `update` call, because
-several iced widgets (notably `pick_list`) borrow their option vectors out of
-the snapshot and cannot own them inside `view`. All colours flow from
+The view holds no state. Each panel is a pure function over an immutable
+borrowed view-model snapshot; all snapshots live in `AppState::models` and are
+incrementally refreshed by `AppState::flush_dirty_models` (called at the end of
+`update` via `frame_tail::finish_frame`, with `rebuild_view_models` available
+as a full `DirtyModels::ALL` flush) because several iced widgets (notably
+`pick_list`) borrow their option vectors out of the snapshot and cannot own
+them inside `view`. Zero-message pointer tracking uses
+`CursorTracker` / `CursorSlot` (`ui_iced/pointer_area.rs`) and delayed UI wakes
+use the shared non-blocking min-heap timer thread (`ui_iced/timer.rs`) rather
+than sleeping on iced's `thread-pool`. All colours flow from
 `ui/theme.rs`, the single source of truth for the dark palette (`Palette`,
 whose token type is `iced::Color`) and the inverted inline-editor token set
 (`EditorColors`); `ui_iced/theme.rs` maps those semantic tokens onto the iced
@@ -219,28 +232,30 @@ B scoped to `ui_iced/`, i.e. every module in this diagram, and Rule A naming
 C4Component
   title FastMD — UI Layer (ui_iced)
 
-  Component(app, "app", "AppState (thin wrapper over FastMdApp) + ViewModels + OverlayState (hoarfrost SurfaceRegistry + FocusState, derived index only); boot/boot_with_persisted (build_state performs the synchronous DEC-009 ConfigArrived publish), window_settings, launch() builder chain")
-  Component(update, "update", "Top-level reducer: window close/save, pane resize, Message::Command publish-and-execute, Inbound bus reductions, finish_frame tail + view-model rebuild")
-  Component(view, "view", "Two-band / three-pane layout (top toolbar + middle pane_grid: left tree, center tabbed markdown, right agent dialog) under the overlay host; preserved toc_body stays unmounted")
-  Component(sub, "subscription", "Inbound Subscription<Message> lanes: ConfigArrived, FileChanged, DirectoryChanged, AgentEvent, BackgroundEvent, optional PendingQuestions (pure bus_event_to_message mapper, Lagged(n) surfaced) + the winit window lane (close_requests, resize_events)")
+  Component(app, "app/ ({mod,boot,state,overlay_state,view_models,skill_cache})", "AppState (thin wrapper over FastMdApp) + DirtyModels + caches + ViewModels + OverlayState (hoarfrost SurfaceRegistry + FocusState, derived index only, band1_order); boot/boot_with_persisted (synchronous DEC-009 ConfigArrived publish), window_settings, launch() builder chain")
+  Component(update, "update/ ({mod,frame_tail,command_router,inbound,menu,overlay,panels})", "Top-level reducer: DirtyModels tagging, window close/save, pane resize, command_router, inbound bus reductions, menu cascades, overlay/dialog reducers, frame_tail flush_dirty_models")
+  Component(view, "view", "Two-band / three-pane layout (top toolbar + middle pane_grid: left tree, center tabbed markdown, right agent dialog) under the overlay host with fixed Stack slots and Band-1 z-order; preserved toc_body stays unmounted")
+  Component(sub, "subscription", "Inbound Subscription<Message> lanes via SharedReceiver (Arc-identity Hash): ConfigArrived, FileChanged, DirectoryChanged, AgentEvent, BackgroundEvent (8192 cap), optional PendingQuestions (Lagged(n) surfaced) + window lane")
   Component(msg, "message", "Top-level Message enum: one variant per logical interaction channel (Window, Layout, Command, Tree, Tab, Editor, Agent, Search, Logs, Theme, Render, Dialog, About, Batch, Tools, Options, AskQuestions, AgentDebug, Inbound, Boot)")
   Component(layout, "layout", "Two-band / three-pane pane-grid geometry: Configuration tree, MiddleBandPanes id discovery, resize -> PanelLayout clamping")
-  Component(panels, "panels", "Pure pane view functions: top toolbar, left tree/search, center tabs/document, right ToC rules (unmounted in live view); paints through hoarfrost button_widget / text_input / combo_box + tokens")
-  Component(render, "render", "Markdown viewing path: RenderEvent -> RenderBlock descriptors -> iced widgets (heading, inline, code, table, yaml)")
-  Component(overlay, "overlay", "Context-menu + blocking-modal primitives: anchor clamping, scrim blocker, confirm/cancel pair; card sizing and frame now delegated to hoarfrost modal::ModalSizing / ModalFrame; modal resize grip + gesture lane shared with the movable shells")
-  Component(menuui, "hamburger / context_menu / menu_surface", "Menu rendering through hoarfrost surface::menu (MenuCascade + row view) with geometry from geometry::anchor; solved card rects kept on state so the paint and the z-order registry agree")
+  Component(panels, "panels", "Pure pane view functions: top toolbar, virtualized left tree/search, virtualized center tabs/document, right ToC rules (unmounted in live view); hoarfrost button_widget / text_input / combo_box + tokens")
+  Component(render, "render", "Markdown viewing path: 3-layer DocumentRenderCache + Arc<Document> revision reuse -> zero-copy borrowed iced widgets (heading, inline, code, table, yaml, sticky_scroll)")
+  Component(overlay, "overlay", "Context-menu + blocking-modal primitives: anchor clamping, scrim blocker, confirm/cancel pair; card sizing and frame delegated to hoarfrost modal::ModalSizing / ModalFrame; modal resize grip + gesture lane")
+  Component(menuui, "hamburger / context_menu / menu_surface / menu_aim", "Menu rendering through hoarfrost surface::menu (MenuCascade + row view), geometry::anchor placement, and AimCorridor submenu hover aiming corridor driven via timer.rs")
   Component(movui, "movable_shell", "Movable card chrome driven by hoarfrost movable::MovableHost: title bar, resize handles, filter/footer bands, follow-scroll")
   Component(editor, "editor", "Inline Markdown editor modal: text_editor host, DEC-007 undo/redo history stack, pre-save GFM validation, front-matter-preserving save")
-  Component(agentui, "agent", "Always-visible right-pane agent dialog (mod.rs, panel_state.rs, transcript.rs, prompt_input.rs): header/status, streaming transcript, thinking-delimiter gate, context line + full-width controlled prompt input + Send/Queue/Stop controls")
-  Component(windows, "logs / agent_debug / dialogs / about / batch_dialog / tools_dialog / options_dialog / ask_questions_dialog / search", "The floating-window view-models and pure rules behind each overlay card; logs and agent_debug ride MovableHost; ask_questions_dialog hosts the topmost OverlayLayer::AskQuestions modal and IcedQuestionGate. attributions.rs sits beside them but is not a window — it renders the credits region the About card hosts")
+  Component(agentui, "agent", "Always-visible right-pane agent dialog (mod.rs, panel_state.rs, transcript.rs, prompt_input.rs): header/status, incremental markdown::Content::push_str streaming transcript, thinking-delimiter gate, prompt input + Send/Queue/Stop")
+  Component(windows, "logs / agent_debug / dialogs / about / batch_dialog / tools_dialog / options_dialog / ask_questions_dialog / find_dialog / search", "Overlay cards and pure rules; logs and agent_debug are virtualized over MovableHost; find_dialog uses FindMatchCache (Ctrl+F gated while editor open); ask_questions_dialog bridges IcedQuestionGate. attributions.rs renders inside About")
   Component(persist, "persisted", "PersistedUiState save/restore through the injected UI-state storage handler")
-  Component(tablew, "table_width (iced adapter)", "Available width -> FTWA solver inputs -> pinned iced column widths; heuristic text measurer")
-  Component(gate, "token_lint_gate", "App-side token gate: hoarfrost's own scanner run over ui_iced under an app Scope (colour owner ui/theme.rs, visual scope ui_iced/, app geometry registry + enumerated allow-list)")
+  Component(tablew, "table_width (iced adapter)", "Available width -> FTWA solver inputs -> pinned iced column widths; isolated cosmic-text FiraSansShaper with heuristic fallback for non-Fira faces")
+  Component(gate, "token_lint_gate", "App-side token gate: hoarfrost's scanner run over ui_iced under an app Scope (colour owner ui/theme.rs, visual scope ui_iced/, app geometry registry + enumerated allow-list)")
   Component(theme, "theme", "Palette token -> iced palette-role mapping; Theme::custom('FastMD Dark'); scrim colour (UI-002/GUD-003)")
-  Component(fonts, "fonts", "iced::font::load bootstrap for the embedded icon font + platform symbol fallback")
+  Component(fonts, "fonts", "Synchronous font_system().write() registration (latched once in build_state) for embedded Phosphor + platform symbol fallback; font_boot_task replays outcome")
+  Component(timer, "timer", "Shared non-blocking min-heap timer thread parked on Condvar::wait_timeout for tooltip and menu-aim delays")
+  Component(ptr, "pointer_area", "Zero-message CursorTracker / CursorSlot (Arc<AtomicU64>) and PointerPressArea press-coordinate widgets")
   Component(osshell, "os_shell", "Framework-free platform wrappers: open-in-system-editor, reveal-in-file-explorer, open-URL")
   Component(logo, "logo", "The single place the shared logo mark element is constructed")
-  Component(helpers, "test_helpers (cfg(test))", "Framework-free fixtures: test_app / test_app_state over in-memory storage")
+  Component(helpers, "test_helpers / glyph_resolution (cfg(test))", "Framework-free fixtures (test_app / test_app_state over in-memory storage) and glyph face-resolution probe")
 
   Rel(app, update, "boot -> update")
   Rel(app, view, "boot -> view")
@@ -285,12 +300,15 @@ and drains per frame.
 > **Agent↔UI Seam (feature 003, complete)**: `agent/events.rs` defines the
 > structured seam types — `AgentPrompt` (UI→agent mpsc input, carries
 > `session_id: Uuid` + `cancel_flag: Arc<AtomicBool>`), `AgentEvent`
-> (agent→UI `Bus<AgentEvent>` broadcast output, 11 session-tagged variants),
-> `AgentStatus` (typed status), `ToolSideEffect` (file-creation side effect),
-> `DelegateToolCall` (structured web-delegate trace). The old
+> (agent→UI `Bus<AgentEvent>` broadcast output, deduplicated session-tagged
+> variants), `AgentStatus` (typed status), `ToolSideEffect` (file-creation side
+> effect), `DelegateToolCall` (structured web-delegate trace). The old
 > `BackgroundEvent::Agent(LegacyAgentEvent)` variant and the
 > `tx_gui: Sender<BackgroundEvent>` path have been removed. UI formatting
-> lives in `ui/render/agent_render.rs`; the agent has zero `ui::render` imports.
+> lives in `src/app/ui/agent/agent_render.rs`; the agent has zero `ui::render`
+> imports. `AgentSessionManager`'s `debug_entries` buffer is a bounded
+> `VecDeque` capped at `MAX_DEBUG_ENTRIES = 500` (FIFO eviction tracking
+> `debug_evicted`).
 
 ```mermaid
 C4Component
@@ -426,12 +444,12 @@ C4Component
   Component(dirbus, "Bus<DirectoryChanged>", "Directory additions and deletions")
   Component(bev, "BackgroundEvent", "Background results delivered to the UI through the async bridge")
   Component(tags, "TagManager", "Subscribes to FileChanged; four workers attempt YAML front-matter extraction")
-  Component(watcher, "FileWatcher", "notify 6.0; recursive; auto-watch new dirs")
+  Component(watcher, "FileWatcher", "notify 8; recursive; auto-watch new dirs")
   Component(pdf, "PdfConverterWorker", "PdfConversionJob queue; pdf_converter_command")
   Component(vision, "ImageVisionWorker", "process_image: base64 data URL -> vision use_case model via unified LLMClient (OpenAiChatCompletions or ChatGptOAuth)")
   Component(router, "BusRouter", "PDF manager subscribes before scan; routes eligible PDFs; image routing is feature-gated")
-  Component(bgmgr, "BackgroundProcessManager", "VecDeque ring buffer MAX_LOG_ENTRIES=10_000; filter/search/auto_scroll/show_background_logs; log persistence to logs/background-process.log; SharedProcessManager = Arc<Mutex<...>>")
-  Component(bgmodels, "models", "BackgroundLogEntry, LogCategory{Indexer,Watcher,PDF Converter,Image Vision,LLM Tools}")
+  Component(bgmgr, "BackgroundLogs", "VecDeque ring buffer MAX_LOG_ENTRIES=10_000; filter/search/auto_scroll/show_background_logs; log persistence to logs/background-process.log; SharedBackgroundLogs = Arc<Mutex<...>>")
+  Component(bgmodels, "models", "BackgroundLogEntry, LogCategory{Indexer,Watcher,PDF Converter,Image Vision,LLM Tools,Print,Batch} (7 variants)")
 
   Rel(task, indexer, "drives")
   Rel(task, tags, "spawns")
@@ -518,11 +536,11 @@ C4Component
 2. **`TagManager` (`background/tag_manager.rs`)**:
    - Subscribes to `Bus<FileChanged>` before the initial scan, ignores deletions, and queues every Added/Changed path for four background YAML-front-matter readers ([REQ-422]).
    - Workers return `FsEvent::FileParsed` / `FsEvent::FileModified` via `BackgroundEvent`; the UI reducer applies tag state, while `AppOrchestrator::is_workspace_file` keeps hidden formats such as PDFs out of the visible workspace ([REQ-451], [FMD-069]).
-3. **UI Inbound Bridge (`ui_iced/subscription.rs` + `ui_iced/update.rs`)**:
-    - The bus→`Subscription` bridge owns one stream per bus (`Bus<ConfigArrived>`, `Bus<FileChanged>`, `Bus<DirectoryChanged>`, `Bus<AgentEvent>`) and one for `Task.rx_futures` (`futures::channel::mpsc<BackgroundEvent>`). A dedicated thread forwards `BackgroundEvent` values from the task's Tokio broadcast receiver into that futures channel for iced's executor. Each stream maps its payload to `Message::Inbound(InboundMessage::…)` through the pure `bus_event_to_message` mapper. They are merged with `Subscription::batch` alongside the winit **window lane** (`iced::window::close_requests` / `resize_events`, mapped by the pure `close_request_to_message` / `resize_event_to_message` helpers onto `Message::Window`). With `exit_on_close_request: false` the close lane is the only path to the DEC-006 save-and-close reduction and the resize lane keeps `AppState::viewport` in step with real resizes.
+3. **UI Inbound Bridge (`ui_iced/subscription.rs` + `ui_iced/update/inbound.rs`)**:
+    - The bus→`Subscription` bridge owns one `SharedReceiver<T>` stream (hashed by `Arc` address so clones share identity) per bus (`Bus<ConfigArrived>`, `Bus<FileChanged>`, `Bus<DirectoryChanged>`, `Bus<AgentEvent>`) and one directly over `Task.rx_background` (`tokio::sync::broadcast::Receiver<BackgroundEvent>`, capacity `BACKGROUND_EVENT_CAPACITY = 8192`). Each stream maps its payload to `Message::Inbound(InboundMessage::…)` through the pure `bus_event_to_message` mapper. They are merged with `Subscription::batch` alongside the winit **window lane** (`iced::window::close_requests` / `resize_events`, mapped by the pure `close_request_to_message` / `resize_event_to_message` helpers onto `Message::Window`). With `exit_on_close_request: false` the close lane is the only path to the DEC-006 save-and-close reduction and the resize lane keeps `AppState::viewport` in step with real resizes.
    - A `Lagged(n)` error on any bus is not a disconnect: the stream logs the count and forwards `InboundMessage::EventsDropped { source, count }` so the reducer can surface the loss and re-synchronise on the next valid event ([FMD-067], [FMD-072]).
-   - `reduce_inbound` in `ui_iced/update.rs` applies `FileChanged` and `DirectoryChanged` messages to the orchestrator's `Workspace` projection, then runs `process_file_events` to drain any legacy/catch-up readers; it also calls `drain_agent_event_bus` for `Agent`, `handle_fs_event` / `handle_process_event` / `handle_mcp_auth_event` / `handle_llm_auth_event` for `Background`, and the config projection for `ConfigArrived`. The subscription bridge is the live inbound path in the iced build ([FMD-065]).
-   - UI widget state lives in `AgentPanelState` (`ui/agent/panel_state.rs`) plus the reducer-held `OverlayState` / `ViewModels` (`ui_iced/app.rs`): `show_results`, `show_debug_window`, `debug_search_text`, `debug_auto_scroll`, `command_input`, `scroll_to_id`, `active_session_id`.
+   - `reduce_inbound` in `ui_iced/update/inbound.rs` applies `FileChanged` and `DirectoryChanged` messages to the orchestrator's `Workspace` projection (single inbound path — no duplicate bus readers), applies deduplicated `AgentEvent` batches directly through `apply_agent_event(s)`, routes `Background` through `handle_fs_event` / `handle_process_event` / `handle_mcp_auth_event` / `handle_llm_auth_event`, and applies the config projection for `ConfigArrived`. The subscription bridge is the live inbound path in the iced build ([FMD-065]).
+   - UI widget state lives in `AgentPanelState` (`ui/agent/panel_state.rs`) plus the reducer-held `OverlayState` / `ViewModels` (`ui_iced/app/`): `show_results`, `show_debug_window`, `debug_search_text`, `debug_auto_scroll`, `command_input`, `scroll_to_id`, `active_session_id`.
 
 ### Messaging Actors & Recipients Summary
 
@@ -530,7 +548,7 @@ C4Component
 |---|---|---|---|---|
 | `Bus<FileChanged>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `FileChanged` | `FileWatcher`, `Indexer`, filesystem commands, agent/tool file operations | `Workspace` / `AppOrchestrator`, PDF-backing tracker, `TagManager`, `BusRouter`, vector search |
 | `Bus<DirectoryChanged>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `DirectoryChanged` | `FileWatcher`, `Indexer`, directory commands | `Workspace` / `AppOrchestrator` |
-| `BackgroundEvent` | `tokio::sync::broadcast` (1024 cap) | `BackgroundEvent` (`Fs`, `Process`, `McpAuth`, `LlmAuth`) | `TagManager` workers, Indexer, `PdfConverterWorker`, `ImageVisionWorker`, MCP Auth Flow, LLM OAuth Flow | `FastMdApp` (UI thread loop via async bridge) |
+| `BackgroundEvent` | `tokio::sync::broadcast` (8192 cap, `SharedReceiver`) | `BackgroundEvent` (`Fs`, `Process`, `McpAuth`, `LlmAuth`) | `TagManager` workers, Indexer, `PdfConverterWorker`, `ImageVisionWorker`, MCP Auth Flow, LLM OAuth Flow | `FastMdApp` (UI thread loop via `subscription::SharedReceiver`) |
 | `Bus<ConfigArrived>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `ConfigArrived` | `ui_iced::app::build_state` (synchronous, DEC-009) | background `Task` thread, MCP config subscriber, subscription bridge → UI reducer |
 | `Bus<AgentEvent>` | `tokio::sync::broadcast` (8192 cap) via `Bus<T>` | `AgentEvent` (11 variants) | Agent driver thread (`run_agent`) | `FastMdApp` (UI frame drain → `AgentTranscript` + `AgentSessionManager`) |
 | `AgentPrompt` | `std::sync::mpsc::channel` | `AgentPrompt { session_id, text, cancel_flag, ... }` | `AgentSessionManager::submit_prompt` (UI → agent) | Agent driver thread (`recv()` loop) |
@@ -579,11 +597,12 @@ root `Cargo.toml` as
 hoarfrost = { version = "0.14.2", features = [ "badge", "button", "combo-box", … ] }
 ```
 
-Versions track iced's, so `0.14.0` is the same framework the in-tree crate called
-`0.2.0`; it was published 2026-11-01. Bumping the framework means editing that
-requirement (`cargo update -p hoarfrost` moves within it), and `cargo nextest run
---workspace` here does not run the framework's tests, because they are not part
-of this workspace; the framework's own CI is the only place its suite runs.
+Versions track iced's, so `0.14.2` sits beside `iced = "0.14.0"` (the same
+framework lineage the old in-tree crate called `0.2.0`). Bumping the framework
+means editing that requirement (`cargo update -p hoarfrost` moves within it),
+and `cargo nextest run --workspace` here does not run the framework's tests,
+because they are not part of this workspace; the framework's own CI is the only
+place its suite runs.
 
 Its sources are no longer directories in this repo, so they get no component
 diagram here: every diagram node in this document maps to a real directory or
@@ -748,10 +767,11 @@ the code:
    `crate::utils::path::is_safe_basename` separately rejects
    `Component::ParentDir`. A host trusting the framework validator alone
    would accept a traversal name.
-5. **The framework `Button` has no `.width()` builder** (width comes from
-   the content's `size_hint`; only `icon_only` is width-shaped), so a
-   full-width disclosure or action button cannot be expressed. The agent
-   panel's thinking-block header stays an iced `button` for that reason.
+5. **The thinking-block header uses `hoarfrost::widget::button_widget::Button`.**
+   Earlier versions stayed on stock iced `button` because `Button` lacked a
+   `.width()` builder; `ui_iced/agent/transcript.rs::thinking_block` now uses
+   `hoarfrost::widget::button_widget::Button` (`ButtonVariant` +
+   `HEIGHT_COMPACT` / `icon_only`).
 6. **The token gate proves provenance, not legality.** `token_lint`, and
    the app-side `ui_iced::token_lint_gate` that reuses it over all of
    `ui_iced/`, proves a constant *reads a token* — not that the value is
@@ -830,8 +850,8 @@ checks legality for the converted surfaces only.
 - **Inline `#[cfg(test)]` sidecar modules:** `agent/agent_impl_tests.rs`,
   `tools/jmap/tests.rs`, `bus/core.rs`, `bus/events/file.rs`, `bus/events/typed.rs`, `bus/config.rs`, `bus/router/bus_router.rs`.
 - **UI tests — four tiers** (see `doc/distill/iced.md`):
-  1. **Pure model** — the per-module `src/app/ui_iced/*_tests.rs` sidecars
-     (39 files): view-model snapshots, message mappers, geometry solvers,
+  1. **Pure model** — the per-module `src/app/ui_iced/**/_tests.rs` sidecars
+     (55 files): view-model snapshots, message mappers, geometry solvers,
      reducers. No widget tree, no runtime.
   2. **Headless interaction** — `src/app/ui_iced/interaction_tests.rs`,
      driving the real `view` + real `update` through `iced_test::Simulator`

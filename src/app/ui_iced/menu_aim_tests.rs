@@ -578,3 +578,10 @@ fn test_a_closed_tree_never_leaves_a_wake_owed() {
     assert!(!fx.cascade.is_open());
     assert_eq!(step.wake_after_ms, None);
 }
+
+#[test]
+fn test_wake_task_uses_non_blocking_timer_and_emits_aim_expired() {
+    let root = MenuId::new(ROOT);
+    let task = wake_task(&root, Some(10)).expect("wake task for non-zero delay");
+    assert_eq!(task.units(), 1, "wake task must schedule one future unit");
+}

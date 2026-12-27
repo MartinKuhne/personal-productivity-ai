@@ -178,3 +178,18 @@ fn test_fastmd_dark_theme_is_registered_custom_theme() {
     assert_eq!(theme.palette().primary, Palette::fastmd_dark().accent);
     assert_eq!(theme.palette().primary, ProPalette::dark().accent_fill);
 }
+
+#[test]
+fn test_fastmd_dark_theme_is_cached_across_calls() {
+    let first = fastmd_dark_theme();
+    let second = fastmd_dark_theme();
+    match (first, second) {
+        (iced::Theme::Custom(a), iced::Theme::Custom(b)) => {
+            assert!(
+                std::sync::Arc::ptr_eq(&a, &b),
+                "fastmd_dark_theme() must reuse the cached LazyLock instance"
+            );
+        }
+        _ => panic!("expected Theme::Custom instances"),
+    }
+}

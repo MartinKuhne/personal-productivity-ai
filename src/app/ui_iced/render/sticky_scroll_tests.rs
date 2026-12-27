@@ -113,3 +113,152 @@ fn test_clamped_offset_sanitises_non_finite_and_negative_inputs() {
     assert_eq!(clamped_offset(600.0, 400.0, 800.0), 400.0);
     assert_eq!(clamped_offset(100.0, 800.0, 400.0), 0.0);
 }
+
+struct CountingChild {
+    updates: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl Widget<(), iced::Theme, iced::Renderer> for CountingChild {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(800.0), Length::Fixed(200.0))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        _limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(Size::new(800.0, 200.0))
+    }
+
+    fn update(
+        &mut self,
+        _tree: &mut Tree,
+        _event: &Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        _shell: &mut Shell<'_, ()>,
+        _viewport: &Rectangle,
+    ) {
+        self.updates.set(self.updates.get() + 1);
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        _renderer: &mut iced::Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+    }
+}
+
+#[test]
+fn test_sticky_scroll_operate_reports_configured_id() {
+    let palette = Palette::fastmd_dark();
+    let updates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let element: Element<'_, ()> =
+        StickyHorizontalScroll::new(Element::new(CountingChild { updates }), palette)
+            .id("table_scroll_42")
+            .into();
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(400.0, 300.0),
+        element,
+    );
+
+    let target = iced::widget::Id::new("table_scroll_42");
+    let found = ui.find(move |candidate: iced_test::selector::Candidate<'_>| {
+        if let iced_test::selector::Candidate::Scrollable { id: Some(seen), .. } = candidate
+            && *seen == target
+        {
+            Some(())
+        } else {
+            None
+        }
+    });
+    assert!(
+        found.is_ok(),
+        "StickyHorizontalScroll::id must be reported to operation.scrollable"
+    );
+}
+
+#[test]
+fn test_sticky_scroll_skips_child_update_when_offscreen_and_not_dragging() {
+    let palette = Palette::fastmd_dark();
+    let event = Event::Mouse(mouse::Event::CursorMoved {
+        position: Point::new(10.0, 10.0),
+    });
+
+    // Offscreen case: placed below a 1000px spacer inside a 400x300 scrollable viewport.
+    let offscreen_updates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let offscreen_host: Element<'_, ()> = iced::widget::scrollable(
+        iced::widget::column![
+            iced::widget::Space::new().height(1000.0),
+            StickyHorizontalScroll::new(
+                Element::new(CountingChild {
+                    updates: std::rc::Rc::clone(&offscreen_updates),
+                }),
+                palette,
+            ),
+        ]
+        .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into();
+    let mut offscreen_ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(400.0, 300.0),
+        offscreen_host,
+    );
+    let _ = offscreen_ui.simulate([event.clone()]);
+    assert_eq!(
+        offscreen_updates.get(),
+        0,
+        "offscreen sticky scroll must skip child update when not dragging"
+    );
+
+    // Visible case: mounted directly inside the viewport.
+    let visible_updates = std::rc::Rc::new(std::cell::Cell::new(0));
+    let visible_host: Element<'_, ()> = StickyHorizontalScroll::new(
+        Element::new(CountingChild {
+            updates: std::rc::Rc::clone(&visible_updates),
+        }),
+        palette,
+    )
+    .into();
+    let mut visible_ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(400.0, 300.0),
+        visible_host,
+    );
+    let _ = visible_ui.simulate([event]);
+    assert!(
+        visible_updates.get() >= 1,
+        "visible sticky scroll must forward events to child update"
+    );
+}
+
+#[test]
+fn test_scrollbar_geometry_zero_viewport_or_bounds_and_non_overflowing_drag() {
+    let empty_bounds = Rectangle::new(Point::ORIGIN, Size::new(0.0, 0.0));
+    let normal_vp = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+    assert!(scrollbar_geometry(empty_bounds, 800.0, 0.0, normal_vp).is_none());
+
+    let normal_bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+    let zero_vp = Rectangle::new(Point::ORIGIN, Size::new(0.0, 0.0));
+    assert!(scrollbar_geometry(normal_bounds, 800.0, 0.0, zero_vp).is_none());
+
+    // When content fits within track width, drag offset always clamps to 0.
+    assert_eq!(
+        offset_for_thumb_drag(120.0, 0.0, normal_bounds, 100.0, 300.0),
+        0.0
+    );
+}

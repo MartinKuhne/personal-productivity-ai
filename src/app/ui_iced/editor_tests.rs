@@ -1344,3 +1344,124 @@ fn debug_dump_reports_the_buffer_length_and_the_opened_path() {
         "a dump that cannot say which file is open cannot be acted on, got {dump}"
     );
 }
+
+#[test]
+fn delta_history_keeps_large_document_memory_compact_and_round_trips() {
+    let base = "a".repeat(100_000);
+    let mut history = EditorHistory::new();
+    history.push(base.clone());
+
+    let mut expected_states = vec![base.clone()];
+    let mut doc = base;
+    for i in 0..MIN_UNDO_STEPS {
+        let ch = char::from(b'b' + (i % 20) as u8);
+        doc.push(ch);
+        history.push(doc.clone());
+        expected_states.push(doc.clone());
+    }
+
+    assert_eq!(history.len(), UNDO_CAPACITY);
+    let bytes = history.retained_string_bytes();
+    assert!(
+        bytes < doc.len() * 2,
+        "100 single-char edits on a 100 KB doc must stay compact (got {bytes} bytes)"
+    );
+
+    // Undo all 100 steps and verify exact text at every state.
+    for idx in (0..expected_states.len() - 1).rev() {
+        assert_eq!(history.undo(), Some(expected_states[idx].as_str()));
+    }
+    assert_eq!(history.undo(), None);
+
+    // Redo all 100 steps and verify exact text at every state.
+    for expected in &expected_states[1..] {
+        assert_eq!(history.redo(), Some(expected.as_str()));
+    }
+    assert_eq!(history.redo(), None);
+}
+
+#[test]
+fn delta_history_handles_multibyte_utf8_boundaries() {
+    let states = [
+        "café 日本語 🚀 end",
+        "cafè 日本語 🚀 end",
+        "cafè 東京 🚀 end",
+        "cafè 東京 ✨ end",
+    ];
+    let mut history = EditorHistory::new();
+    for state in states {
+        history.push(state);
+    }
+
+    for state in states.iter().rev().skip(1) {
+        assert_eq!(history.undo(), Some(*state));
+    }
+    for state in states.iter().skip(1) {
+        assert_eq!(history.redo(), Some(*state));
+    }
+}
+
+#[test]
+fn editor_dirty_flag_tracks_edits_undo_redo_and_revert_accurately() {
+    let mut vm = open_vm("hello");
+    assert!(!vm.is_dirty());
+
+    vm.apply_action(Action::Move(Motion::DocumentEnd));
+    assert!(!vm.is_dirty());
+
+    vm.apply_action(Action::Edit(Edit::Insert('!')));
+    assert!(vm.is_dirty());
+
+    // Backspacing back to the original body clears dirty without extra snapshot assumptions.
+    vm.apply_action(Action::Edit(Edit::Backspace));
+    assert!(!vm.is_dirty());
+
+    // Undo/redo also keep dirty accurate.
+    assert!(vm.undo());
+    assert!(vm.is_dirty());
+    assert!(vm.undo());
+    assert!(!vm.is_dirty());
+    assert!(vm.redo());
+    assert!(vm.is_dirty());
+    assert!(vm.redo());
+    assert!(!vm.is_dirty());
+}
+
+#[test]
+fn delta_history_handles_start_mid_end_edits_and_branching_redo_clear() {
+    let mut history = EditorHistory::with_capacity(5);
+    history.push("middle");
+    history.push("START middle");
+    history.push("START mid-edit middle");
+    history.push("START mid-edit middle END");
+
+    assert_eq!(history.undo(), Some("START mid-edit middle"));
+    assert_eq!(history.undo(), Some("START middle"));
+    assert!(history.can_redo());
+
+    // Branching edit clears redo tail while preserving earlier undo states.
+    history.push("START branched");
+    assert!(!history.can_redo());
+    assert_eq!(history.undo(), Some("START middle"));
+    assert_eq!(history.undo(), Some("middle"));
+    assert_eq!(history.undo(), None);
+}
+
+#[test]
+fn open_with_document_handles_valid_missing_and_malformed_front_matter() {
+    let valid = DocumentContent::parse("---\ntitle: Good\ntags: [a]\n---\n# Body\n");
+    let vm_valid = EditorViewModel::open_with_document("/tmp/valid.md", valid);
+    assert!(vm_valid.front_matter().is_some());
+    assert!(vm_valid.text().contains("# Body"));
+    assert!(!vm_valid.is_dirty());
+
+    let missing = DocumentContent::parse("# No Front Matter\n");
+    let vm_missing = EditorViewModel::open_with_document("/tmp/missing.md", missing);
+    assert!(vm_missing.front_matter().is_none());
+    assert_eq!(vm_missing.text(), "# No Front Matter\n");
+
+    let malformed = DocumentContent::parse("---\ntitle: [unclosed\n---\n# After\n");
+    let vm_malformed = EditorViewModel::open_with_document("/tmp/bad.md", malformed);
+    assert!(!vm_malformed.is_dirty());
+    assert!(vm_malformed.text().contains("# After"));
+}

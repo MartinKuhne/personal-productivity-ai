@@ -159,6 +159,60 @@ pub fn yaml_block(rows: &[YamlRowModel]) -> Element<'static, Message> {
         .into()
 }
 
+/// Renders the front-matter block borrowing key and value text directly from
+/// `rows`.
+#[must_use]
+pub fn yaml_block_borrowed<'a>(rows: &'a [YamlRowModel]) -> Element<'a, Message> {
+    let palette = Palette::fastmd_dark();
+
+    let body = rows.iter().fold(
+        Column::<Message>::new().spacing(YAML_ROW_SPACING),
+        |body, row_model| body.push(yaml_row_borrowed(row_model)),
+    );
+
+    container(body)
+        .width(Length::Fill)
+        .style(move |_theme| container::Style {
+            background: Some(Background::Color(palette.table_surface)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Renders one front-matter row borrowing `key` and `value` directly from
+/// `model`.
+#[must_use]
+pub fn yaml_row_borrowed<'a>(model: &'a YamlRowModel) -> Element<'a, Message> {
+    let palette = Palette::fastmd_dark();
+
+    let key = text(model.key.as_str())
+        .size(YAML_ROW_SIZE)
+        .line_height(typography::BODY.iced_line_height())
+        .color(palette.accent_text_soft)
+        .width(Length::Fixed(model.key_width.max(0.0)));
+
+    let value = text(model.value.as_str())
+        .size(YAML_ROW_SIZE)
+        .line_height(typography::BODY.iced_line_height())
+        .color(palette.text_value)
+        .width(Length::Fixed(model.value_width.max(0.0)))
+        .wrapping(iced::widget::text::Wrapping::Word);
+
+    let cells = iced::widget::Row::with_children(vec![key.into(), value.into()])
+        .spacing(YAML_COLUMN_GAP)
+        .align_y(Alignment::Start);
+
+    let striped = model.striped;
+
+    container(cells)
+        .width(Length::Fill)
+        .style(move |_theme| container::Style {
+            background: striped.then_some(Background::Color(palette.surface_variant)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
 /// Renders one front-matter row: strong key cell, wrapping value cell.
 #[must_use]
 pub fn yaml_row(model: &YamlRowModel) -> Element<'static, Message> {

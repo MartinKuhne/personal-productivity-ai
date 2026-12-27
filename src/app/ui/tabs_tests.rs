@@ -309,3 +309,108 @@ fn test_toc_arc_reuses_arc_until_toc_changes() {
     assert!(!Arc::ptr_eq(&first, &third));
     assert_eq!(third.len(), 2);
 }
+
+#[test]
+fn test_set_current_document_syncs_fields_and_monotonic_revision() {
+    let mut manager = Tabs::new();
+    assert!(manager.current_document().is_none());
+    assert_eq!(manager.current_doc_revision(), None);
+
+    let doc1 = Arc::new(Document::new(
+        "---\ntitle: Hello\n---\n# One\n\nBody".to_string(),
+    ));
+    manager.set_current_document(Arc::clone(&doc1));
+    let rev1 = manager
+        .current_doc_revision()
+        .expect("revision should be set");
+    assert_eq!(manager.current_markdown, doc1.body());
+    assert!(manager.current_yaml.is_some());
+    assert!(Arc::ptr_eq(manager.current_document().unwrap(), &doc1));
+
+    // Re-installing the exact same Arc is a no-op and preserves revision.
+    manager.set_current_document(Arc::clone(&doc1));
+    assert_eq!(manager.current_doc_revision(), Some(rev1));
+
+    // Installing a distinct Document bumps revision even if both started at Document::revision == 1.
+    let doc2 = Arc::new(Document::new("# Two\n\nOther".to_string()));
+    manager.set_current_document(Arc::clone(&doc2));
+    let rev2 = manager
+        .current_doc_revision()
+        .expect("revision should remain set");
+    assert!(rev2 > rev1, "revision must increase across document loads");
+    assert_eq!(manager.current_markdown, doc2.body());
+    assert!(manager.current_yaml.is_none());
+
+    // set_current_markdown keeps revision monotonically advancing.
+    manager.set_current_markdown("# Three".to_string());
+    let rev3 = manager.current_doc_revision().expect("revision set");
+    assert!(rev3 > rev2);
+    assert!(manager.current_document().is_some());
+
+    // No-op set_current_markdown preserves revision.
+    manager.set_current_markdown("# Three".to_string());
+    assert_eq!(manager.current_doc_revision(), Some(rev3));
+
+    // clear_content clears document & bumps doc_revision() so caches never serve stale content.
+    manager.clear_content();
+    assert!(manager.current_document().is_none());
+    assert_eq!(manager.current_doc_revision(), None);
+    assert!(manager.doc_revision() > rev3);
+}
+
+#[test]
+fn test_heading_ids_reuses_document_events_and_detects_direct_mutation() {
+    let mut manager = Tabs::new();
+    let doc = Arc::new(Document::new("# Alpha\n\n# Alpha\n\n# Beta".to_string()));
+    manager.set_current_document(doc);
+    let rev_before = manager.doc_revision();
+
+    let ids = manager.heading_ids_arc();
+    assert_eq!(ids.as_slice(), ["Alpha", "Alpha#1", "Beta"]);
+
+    // Direct mutation invalidates current_document() so stale events are never returned.
+    manager.current_markdown = "# Changed".to_string();
+    assert!(manager.current_document().is_none());
+
+    manager.sync_document_if_stale();
+    assert!(manager.doc_revision() > rev_before);
+
+    let updated_ids = manager.heading_ids_arc();
+    assert_eq!(updated_ids.as_slice(), ["Changed"]);
+}
+
+#[test]
+fn test_doc_revision_strictly_monotonic_across_open_switch_reload_close_and_empty() {
+    let mut manager = Tabs::new();
+    let r0 = manager.doc_revision();
+    let p1 = PathBuf::from("one.md");
+    let p2 = PathBuf::from("two.md");
+
+    manager.open_tab(p1.clone());
+    let doc1 = Arc::new(Document::new("# One".to_string()));
+    manager.set_current_document(Arc::clone(&doc1));
+    let r1 = manager.doc_revision();
+    assert!(r1 > r0);
+
+    // Switch to second tab
+    manager.open_tab(p2.clone());
+    let doc2 = Arc::new(Document::new("# Two".to_string()));
+    manager.set_current_document(Arc::clone(&doc2));
+    let r2 = manager.doc_revision();
+    assert!(r2 > r1);
+    assert!(!Arc::ptr_eq(manager.current_document().unwrap(), &doc1));
+
+    // Reload same content creates a distinct Arc and still advances revision
+    let doc2_reload = Arc::new(Document::new("# Two".to_string()));
+    manager.set_current_document(Arc::clone(&doc2_reload));
+    let r3 = manager.doc_revision();
+    assert!(r3 > r2);
+
+    // Close all and clear -> empty state with higher revision
+    manager.close_all();
+    manager.clear_content();
+    let r4 = manager.doc_revision();
+    assert!(r4 > r3);
+    assert!(manager.tabs.is_empty());
+    assert!(manager.current_document().is_none());
+}

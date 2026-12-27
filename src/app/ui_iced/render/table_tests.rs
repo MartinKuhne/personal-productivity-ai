@@ -311,10 +311,52 @@ fn test_table_widget_builds_for_the_scroll_fallback() {
 }
 
 #[test]
+fn test_table_widget_borrowed_assigns_stable_scroll_id_and_builds() {
+    let model = solve(&grid(4, 4), 20.0);
+    assert!(model.needs_horizontal_scroll);
+    assert_eq!(
+        table_scroll_id(3),
+        iced::widget::Id::from("md_table_hscroll_3")
+    );
+
+    let element = table_widget_borrowed(&model, 3);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(300.0, 200.0),
+        element,
+    );
+    assert!(
+        ui.find(
+            |candidate: iced_test::selector::Candidate<'_>| match candidate {
+                iced_test::selector::Candidate::Scrollable {
+                    id: Some(found), ..
+                } if *found == table_scroll_id(3) => Some(()),
+                _ => None,
+            }
+        )
+        .is_ok(),
+        "borrowed overflowing table must expose stable StickyHorizontalScroll id"
+    );
+}
+
+#[test]
 fn test_table_widget_builds_for_an_empty_model() {
     let model = solve(&[], 500.0);
     let element = table_widget(&model);
     let _ = element;
+}
+
+#[test]
+fn test_table_widget_borrowed_empty_and_unicode_cells() {
+    let empty = solve(&[], 500.0);
+    let _elem_empty = table_widget_borrowed(&empty, 0);
+
+    let unicode = vec![
+        vec![cell("日本語"), cell("🎉 Status")],
+        vec![cell("café naïve"), cell("100%")],
+    ];
+    let model = solve(&unicode, 400.0);
+    let _elem_unicode = table_widget_borrowed(&model, 1);
 }
 
 #[test]

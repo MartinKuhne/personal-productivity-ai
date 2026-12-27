@@ -7,6 +7,7 @@ use crate::events::{
     AgentDebugEntry, AgentEventObserver, AgentObserverFactory, AgentPrompt, TokenUsageInfo,
 };
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{
     Arc,
@@ -22,6 +23,9 @@ pub const AGENT_LAUNCHING_STATUS: &str = "Initializing agent...";
 /// Status text when the driver channel is closed and the prompt cannot run.
 pub const AGENT_LAUNCH_FAILED_STATUS: &str = "Agent launch failed.";
 
+/// Maximum number of debug entries retained in [`AgentState::debug_entries`].
+pub const MAX_DEBUG_ENTRIES: usize = 500;
+
 /// Agent state exposed to UI components.
 #[derive(Debug, Clone)]
 pub struct AgentState {
@@ -35,9 +39,14 @@ pub struct AgentState {
     /// Queue of prompts submitted while the agent is running.
     /// These will be processed sequentially after the current prompt finishes.
     pub pending_prompts: Vec<String>,
-    /// Accumulated debug entries from all agent sessions. Never cleared;
-    /// session-boundary rows delimit sessions.
-    pub debug_entries: Vec<AgentDebugEntry>,
+    /// Accumulated debug entries from all agent sessions, bounded FIFO by
+    /// [`MAX_DEBUG_ENTRIES`]. Session-boundary rows delimit sessions.
+    pub debug_entries: VecDeque<AgentDebugEntry>,
+    /// Monotonic revision bumped on every debug entry push or clear.
+    pub debug_revision: u64,
+    /// Number of oldest entries evicted since the last clear so row IDs stay
+    /// stable when [`Self::debug_entries`] wraps at [`MAX_DEBUG_ENTRIES`].
+    pub debug_evicted: u64,
 }
 
 /// Manages the lifecycle and state of a single LLM agent session.
@@ -216,10 +225,28 @@ impl AgentSession {
         self.state.token_usage = Some(info);
     }
 
-    /// Push a debug entry to the accumulated list. Called by the
+    /// Push a debug entry to the bounded ring buffer. Called by the
     /// orchestrator's `drain_agent_event_bus` when a `DebugEntry` event arrives.
     pub fn push_debug_entry(&mut self, entry: AgentDebugEntry) {
-        self.state.debug_entries.push(entry);
+        if self.state.debug_entries.len() >= MAX_DEBUG_ENTRIES {
+            self.state.debug_entries.pop_front();
+            self.state.debug_evicted = self.state.debug_evicted.wrapping_add(1);
+        }
+        self.state.debug_entries.push_back(entry);
+        self.state.debug_revision = self.state.debug_revision.wrapping_add(1);
+    }
+
+    /// Clear all accumulated debug entries, reset the eviction offset, and
+    /// bump [`AgentState::debug_revision`].
+    pub fn clear_debug_entries(&mut self) {
+        self.state.debug_entries.clear();
+        self.state.debug_evicted = 0;
+        self.state.debug_revision = self.state.debug_revision.wrapping_add(1);
+    }
+
+    /// Current monotonic revision of [`AgentState::debug_entries`].
+    pub fn debug_revision(&self) -> u64 {
+        self.state.debug_revision
     }
 
     /// Clear the response and history (for new session).
@@ -423,7 +450,9 @@ impl AgentSessionBuilder {
                 token_usage: None,
                 total_usage: TokenUsageInfo::default(),
                 pending_prompts: Vec::new(),
-                debug_entries: Vec::new(),
+                debug_entries: VecDeque::new(),
+                debug_revision: 0,
+                debug_evicted: 0,
             },
             cancel_flag: None,
             agent_config_provider,

@@ -63,6 +63,39 @@ fn test_push_log_adds_entry() {
     let mut mgr = BackgroundLogs::new();
     mgr.push_log(make_entry("test"));
     assert_eq!(mgr.get_logs().len(), 1);
+    assert_eq!(mgr.get_meta().len(), 1);
+    assert_eq!(mgr.revision(), 1);
+}
+
+#[test]
+fn test_revision_and_preformatted_meta_stay_in_sync() {
+    let mut mgr = BackgroundLogs::new();
+    assert_eq!(mgr.revision(), 0);
+    assert!(!mgr.visible_handle().load(Ordering::Acquire));
+
+    mgr.set_visible(true);
+    assert!(mgr.show_background_logs);
+    assert!(mgr.visible_handle().load(Ordering::Acquire));
+    assert_eq!(mgr.revision(), 1);
+
+    mgr.push_log(make_entry("Hello WORLD"));
+    assert_eq!(mgr.revision(), 2);
+    let meta = mgr.get_meta().front().expect("meta present");
+    assert_eq!(meta.message_lower, "hello world");
+    assert_eq!(&*meta.category_tag, "[Indexer]");
+    assert!(!meta.timestamp_text.is_empty());
+
+    mgr.set_search_text("world".to_string());
+    assert_eq!(mgr.revision(), 3);
+    mgr.set_filter_category(Some(LogCategory::Watcher));
+    assert_eq!(mgr.revision(), 4);
+    mgr.set_auto_scroll(false);
+    assert_eq!(mgr.revision(), 5);
+
+    mgr.clear_logs();
+    assert!(mgr.get_logs().is_empty());
+    assert!(mgr.get_meta().is_empty());
+    assert_eq!(mgr.revision(), 6);
 }
 
 #[test]
@@ -1050,5 +1083,32 @@ fn test_save_logs_truncates_a_previous_export() {
         written.lines().count(),
         1,
         "exactly one line per buffered entry, got: {written}"
+    );
+}
+
+#[test]
+fn test_ring_wrap_past_capacity_keeps_rev_len_meta_and_visible_invariant() {
+    let mut mgr = BackgroundLogs::new();
+    let vis = mgr.visible_handle();
+    assert!(!vis.load(Ordering::Acquire));
+    mgr.set_visible(true);
+    assert!(vis.load(Ordering::Acquire));
+
+    let total = MAX_LOG_ENTRIES + 50;
+    let rev_before = mgr.revision();
+    for i in 0..total {
+        mgr.push_log(BackgroundLogEntry::new(
+            LogCategory::Watcher,
+            format!("MSG-{i}"),
+        ));
+    }
+    assert_eq!(mgr.get_logs().len(), MAX_LOG_ENTRIES);
+    assert_eq!(mgr.get_meta().len(), MAX_LOG_ENTRIES);
+    assert_eq!(mgr.revision(), rev_before + total as u64);
+    assert_eq!(mgr.get_logs().front().unwrap().message, "MSG-50");
+    assert_eq!(mgr.get_meta().front().unwrap().message_lower, "msg-50");
+    assert_eq!(
+        mgr.get_logs().back().unwrap().message,
+        format!("MSG-{}", total - 1)
     );
 }

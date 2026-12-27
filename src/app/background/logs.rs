@@ -7,7 +7,35 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+/// Timestamp format shared between ingestion pre-formatting and UI rendering.
+pub const LOG_TIMESTAMP_FORMAT: &str = "%H:%M:%S%.3f";
+
+/// Pre-formatted display and search metadata computed once when a log entry
+/// is pushed into [`BackgroundLogs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEntryMeta {
+    /// Timestamp formatted with [`LOG_TIMESTAMP_FORMAT`].
+    pub timestamp_text: Arc<str>,
+    /// Pre-lowercased message text for zero-allocation substring filtering.
+    pub message_lower: String,
+    /// Pre-formatted bracketed category tag (e.g. `[Indexer]`).
+    pub category_tag: Arc<str>,
+}
+
+impl LogEntryMeta {
+    /// Computes pre-formatted metadata for `entry` once at ingestion time.
+    #[must_use]
+    pub fn from_entry(entry: &BackgroundLogEntry) -> Self {
+        Self {
+            timestamp_text: Arc::from(entry.timestamp.format(LOG_TIMESTAMP_FORMAT).to_string()),
+            message_lower: entry.message.to_lowercase(),
+            category_tag: Arc::from(format!("[{}]", entry.category)),
+        }
+    }
+}
 
 /// Maximum number of log entries to retain in memory.
 /// This prevents memory exhaustion from runaway background processes.
@@ -274,6 +302,10 @@ pub fn init_logging(
 /// In-memory ring buffer of background log entries with UI filtering and search state.
 pub struct BackgroundLogs {
     logs: VecDeque<BackgroundLogEntry>,
+    meta: VecDeque<LogEntryMeta>,
+    revision: Arc<AtomicU64>,
+    len_flag: Arc<AtomicUsize>,
+    visible_flag: Arc<AtomicBool>,
     /// Active category filter, if any.
     pub filter_category: Option<LogCategory>,
     /// Search substring filter.
@@ -288,6 +320,10 @@ impl Default for BackgroundLogs {
     fn default() -> Self {
         Self {
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+            meta: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+            revision: Arc::new(AtomicU64::new(0)),
+            len_flag: Arc::new(AtomicUsize::new(0)),
+            visible_flag: Arc::new(AtomicBool::new(false)),
             filter_category: None,
             search_text: String::new(),
             auto_scroll: true,
@@ -302,12 +338,68 @@ impl BackgroundLogs {
         Self::default()
     }
 
-    /// Appends a new log entry, evicting the oldest entry if `MAX_LOG_ENTRIES` is exceeded.
+    /// Current monotonic revision counter (bumped on push, clear, or filter updates).
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Clone of the lock-free atomic revision counter.
+    #[must_use]
+    pub fn revision_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.revision)
+    }
+
+    /// Clone of the lock-free atomic buffer length counter.
+    #[must_use]
+    pub fn len_handle(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.len_flag)
+    }
+
+    /// Clone of the lock-free atomic visibility flag.
+    #[must_use]
+    pub fn visible_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.visible_flag)
+    }
+
+    /// Sets window visibility on both [`Self::show_background_logs`] and the
+    /// lock-free atomic visibility flag.
+    pub fn set_visible(&mut self, show: bool) {
+        self.show_background_logs = show;
+        self.visible_flag.store(show, Ordering::Release);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Updates [`Self::filter_category`] and bumps the revision counter.
+    pub fn set_filter_category(&mut self, category: Option<LogCategory>) {
+        self.filter_category = category;
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Updates [`Self::search_text`] and bumps the revision counter.
+    pub fn set_search_text(&mut self, search_text: String) {
+        self.search_text = search_text;
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Updates [`Self::auto_scroll`] and bumps the revision counter.
+    pub fn set_auto_scroll(&mut self, auto_scroll: bool) {
+        self.auto_scroll = auto_scroll;
+        self.revision.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Appends a new log entry, evicting the oldest entry if `MAX_LOG_ENTRIES` is exceeded,
+    /// pre-formatting display/search metadata once at ingestion.
     pub fn push_log(&mut self, entry: BackgroundLogEntry) {
         if self.logs.len() >= MAX_LOG_ENTRIES {
             self.logs.pop_front();
+            self.meta.pop_front();
         }
+        let meta = LogEntryMeta::from_entry(&entry);
         self.logs.push_back(entry);
+        self.meta.push_back(meta);
+        self.len_flag.store(self.logs.len(), Ordering::Release);
+        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Returns a reference to the internal ring buffer of log entries.
@@ -315,9 +407,22 @@ impl BackgroundLogs {
         &self.logs
     }
 
+    /// Returns a reference to pre-formatted metadata parallel to [`Self::get_logs`].
+    pub fn get_meta(&self) -> &VecDeque<LogEntryMeta> {
+        &self.meta
+    }
+
+    /// Iterates `(entry, preformatted_meta)` pairs in ring-buffer order.
+    pub fn iter_with_meta(&self) -> impl Iterator<Item = (&BackgroundLogEntry, &LogEntryMeta)> {
+        self.logs.iter().zip(self.meta.iter())
+    }
+
     /// Clears all log entries from the buffer.
     pub fn clear_logs(&mut self) {
         self.logs.clear();
+        self.meta.clear();
+        self.len_flag.store(0, Ordering::Release);
+        self.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Saves the current log buffer to disk synchronously.

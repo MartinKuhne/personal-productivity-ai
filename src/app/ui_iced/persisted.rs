@@ -58,6 +58,13 @@ pub trait UiStateStorage: Send + Sync {
     /// been persisted yet; `Some(Err(_))` when the payload could not be
     /// read (callers treat both as "restore the default").
     fn load_ui_state(&self) -> Option<Result<String, String>>;
+
+    /// Returns `true` when this handler performs purely in-memory storage and
+    /// never blocks on disk I/O (allows deterministic synchronous fallback in
+    /// tests while file-backed handlers offload via `Task::perform`).
+    fn is_in_memory(&self) -> bool {
+        false
+    }
 }
 
 /// A [`UiStateStorage`] implementation that discards writes.
@@ -105,6 +112,10 @@ impl UiStateStorage for InMemoryUiStateStorage {
 
     fn load_ui_state(&self) -> Option<Result<String, String>> {
         self.saved.lock().unwrap().clone().map(Ok::<String, String>)
+    }
+
+    fn is_in_memory(&self) -> bool {
+        true
     }
 }
 

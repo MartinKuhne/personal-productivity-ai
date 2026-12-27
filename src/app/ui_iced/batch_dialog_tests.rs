@@ -537,10 +537,12 @@ fn start_message_carries_the_selected_prompt_body_and_config_on_the_command_chan
     let expected_config = model.build_batch_config().expect("valid");
     assert_eq!(
         start_message(&model),
-        Some(Message::Command(UserCommand::StartBatch {
-            config: expected_config,
-            prompt_text: "selected Beta prompt body".to_string(),
-        }))
+        Some(Message::Command(UserCommand::StartBatch(Box::new(
+            crate::bus::events::user_command::StartBatchCommand {
+                config: expected_config,
+                prompt_text: "selected Beta prompt body".to_string(),
+            },
+        ))))
     );
 }
 
@@ -1438,4 +1440,12 @@ fn the_card_keeps_the_modal_rhythm_every_other_dialog_uses() {
         "the title band, one divider and the footer band are separated by {chrome}px, expected \
          {expected}px (two space.sm gaps either side of a hairline rule)",
     );
+}
+
+#[test]
+fn cached_empty_returns_stable_static_reference() {
+    assert!(std::ptr::eq(
+        BatchDialogViewModel::cached_empty(),
+        BatchDialogViewModel::cached_empty()
+    ));
 }

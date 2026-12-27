@@ -234,7 +234,7 @@ fn vm_show_thinking_tracks_thinking_field() {
 fn vm_is_empty_tracks_turns_and_thinking() {
     let mut vm = base_vm();
     assert!(vm.is_empty());
-    vm.turns.push(TranscriptTurn::User { text: "q".into() });
+    std::sync::Arc::make_mut(&mut vm.turns).push(TranscriptTurn::User { text: "q".into() });
     assert!(!vm.is_empty());
 }
 
@@ -243,7 +243,7 @@ fn vm_waiting_for_response_delegates_to_helper() {
     let mut vm = base_vm();
     vm.running = true;
     assert!(vm.waiting_for_response());
-    vm.turns.push(TranscriptTurn::assistant("answer"));
+    std::sync::Arc::make_mut(&mut vm.turns).push(TranscriptTurn::assistant("answer"));
     assert!(!vm.waiting_for_response());
 }
 
@@ -316,26 +316,60 @@ fn from_app_snapshots_command_input_into_the_prompt_model() {
 fn transcript_cache_reuses_parsed_turns_until_content_changes() {
     let mut cache = AgentTranscriptCache::default();
     assert_eq!(cache.rebuild_count(), 0);
+    assert_eq!(cache.incremental_update_count(), 0);
 
     // First empty parse populates the cache once and then hits.
-    assert!(cache.get_or_parse("").is_empty());
+    let empty1 = cache.get_or_parse("");
+    assert!(empty1.is_empty());
     assert_eq!(cache.rebuild_count(), 1);
-    assert!(cache.get_or_parse("").is_empty());
+    let empty2 = cache.get_or_parse("");
+    assert!(empty2.is_empty());
+    assert!(std::sync::Arc::ptr_eq(&empty1, &empty2));
     assert_eq!(cache.rebuild_count(), 1);
 
-    // Changing content triggers exactly one re-parse.
+    // Transitioning from empty to initial content performs a full build.
     let turns = cache.get_or_parse("**User:** hi\n\nhello **world**");
     assert_eq!(turns.len(), 2);
     assert_eq!(cache.rebuild_count(), 2);
+    assert_eq!(cache.incremental_update_count(), 0);
 
-    // Repeated identical content is a cache hit.
-    let turns = cache.get_or_parse("**User:** hi\n\nhello **world**");
-    assert_eq!(turns.len(), 2);
-    assert_eq!(cache.rebuild_count(), 2);
+    // Repeated identical content is a cache hit returning the same Arc.
+    let turns2 = cache.get_or_parse("**User:** hi\n\nhello **world**");
+    assert!(std::sync::Arc::ptr_eq(&turns, &turns2));
+    assert_eq!(cache.incremental_update_count(), 0);
 
-    // Returning to empty triggers a re-parse and clears cached turns.
+    // Returning to empty triggers a full rebuild and clears cached turns.
     assert!(cache.get_or_parse("").is_empty());
     assert_eq!(cache.rebuild_count(), 3);
+}
+
+#[test]
+fn transcript_cache_streams_tail_incrementally_and_rebuilds_on_rewrite() {
+    let mut cache = AgentTranscriptCache::default();
+
+    let first = cache.get_or_parse("**User:** list tasks\n\n- [ ] one");
+    assert_eq!(first.len(), 2);
+    assert_eq!(cache.rebuild_count(), 1);
+    assert_eq!(cache.incremental_update_count(), 0);
+
+    // Streaming token deltas reuse finalized turn and advance only the active tail.
+    let streamed = cache.get_or_parse("**User:** list tasks\n\n- [ ] one\n- [ ] two");
+    assert_eq!(streamed.len(), 2);
+    assert_eq!(cache.rebuild_count(), 1);
+    assert_eq!(cache.incremental_update_count(), 1);
+    assert_eq!(streamed[0].text(), "list tasks");
+    assert_eq!(streamed[1].text(), "- [ ] one\n- [ ] two");
+
+    // In-place rewrite (ApplyTaskToggles) falls back to full rebuild.
+    let toggled = cache.get_or_parse("**User:** list tasks\n\n- [x] one\n- [ ] two");
+    assert_eq!(toggled.len(), 2);
+    assert_eq!(cache.rebuild_count(), 2);
+    assert_eq!(toggled[1].text(), "- [x] one\n- [ ] two");
+
+    // Revision-aware hit returns the exact Arc without re-comparing content.
+    let r1 = cache.get_or_parse_with_revision(7, "**User:** list tasks\n\n- [x] one\n- [ ] two");
+    let r2 = cache.get_or_parse_with_revision(7, "**User:** list tasks\n\n- [x] one\n- [ ] two");
+    assert!(std::sync::Arc::ptr_eq(&r1, &r2));
 }
 
 #[test]
@@ -343,12 +377,46 @@ fn from_app_with_turns_uses_supplied_turns() {
     let mut app = crate::ui::FastMdApp::empty_state(crate::config::AppConfig::default());
     app.orchestrator.agent_transcript.content = "ignored raw content".to_string();
 
-    let supplied = vec![TranscriptTurn::User {
+    let supplied = crate::ui_iced::agent::panel_state::share_turns(vec![TranscriptTurn::User {
         text: "supplied".to_string(),
-    }];
+    }]);
     let vm = AgentPanelViewModel::from_app_with_turns(&app, supplied);
 
     assert_eq!(vm.turns.len(), 1);
     assert!(vm.turns[0].is_user());
     assert_eq!(vm.turns[0].text(), "supplied");
+}
+
+#[test]
+fn transcript_cache_handles_partial_fences_links_utf8_empty_and_truncation() {
+    let mut cache = AgentTranscriptCache::default();
+
+    // Partial fence arriving across chunks.
+    let s1 = "Here is code:\n```ru";
+    let t1 = cache.get_or_parse(s1);
+    assert_eq!(t1.len(), 1);
+    let s2 = "Here is code:\n```rust\nlet x = \"café\";\n";
+    let t2 = cache.get_or_parse(s2);
+    assert_eq!(t2.len(), 1);
+    let s3 = "Here is code:\n```rust\nlet x = \"café\";\n```\nSee [doc";
+    let t3 = cache.get_or_parse(s3);
+    assert_eq!(t3.len(), 1);
+    let s4 =
+        "Here is code:\n```rust\nlet x = \"café\";\n```\nSee [docs](https://example.com) 日本語";
+    let t4 = cache.get_or_parse(s4);
+    assert_eq!(t4.len(), 1);
+    assert_eq!(t4[0].text(), s4);
+    assert!(cache.incremental_update_count() >= 3);
+
+    // Repeating identical chunk is a cache hit.
+    let t4_again = cache.get_or_parse(s4);
+    assert!(std::sync::Arc::ptr_eq(&t4, &t4_again));
+
+    // Truncation (shorter string) triggers safe full rebuild without panic.
+    let before_rebuilds = cache.rebuild_count();
+    let shorter = "Short";
+    let t5 = cache.get_or_parse(shorter);
+    assert_eq!(t5.len(), 1);
+    assert_eq!(t5[0].text(), shorter);
+    assert_eq!(cache.rebuild_count(), before_rebuilds + 1);
 }

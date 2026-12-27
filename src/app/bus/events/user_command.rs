@@ -26,6 +26,28 @@ use crate::agent::tools::registry::ToolGroupId;
 use crate::bus::core::Bus;
 use crate::markdown::table_width::DeficitStrategy;
 
+/// Payload for [`UserCommand::RunSkillPrompt`], boxed to keep `UserCommand`
+/// and `Message` compact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunSkillPromptCommand {
+    /// Prompt body read from the skill or markdown file.
+    pub content: String,
+    /// Target directory when running against a folder.
+    pub target_dir: Option<PathBuf>,
+    /// Target file when running against a note.
+    pub target_file: Option<PathBuf>,
+}
+
+/// Payload for [`UserCommand::StartBatch`], boxed to keep `UserCommand` and
+/// `Message` compact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartBatchCommand {
+    /// Batch targets and execution parameters.
+    pub config: BatchConfig,
+    /// Prompt body captured when the user committed the selection.
+    pub prompt_text: String,
+}
+
 /// One unit of user intent captured at the UI boundary and dispatched
 /// centrally by the orchestrator.
 ///
@@ -120,11 +142,9 @@ pub enum UserCommand {
     /// Create a document under the given parent.
     CreateDocument { parent: PathBuf },
     /// Run a skill prompt against a target directory and/or file.
-    RunSkillPrompt {
-        content: String,
-        target_dir: Option<PathBuf>,
-        target_file: Option<PathBuf>,
-    },
+    ///
+    /// Boxed to keep `UserCommand` and `Message` compact.
+    RunSkillPrompt(Box<RunSkillPromptCommand>),
     /// Merge multiple selected files into one agent prompt.
     MergePrompt(Vec<PathBuf>),
 
@@ -138,12 +158,9 @@ pub enum UserCommand {
     /// Confirm a rename operation.
     ConfirmRename { path: PathBuf, new_name: String },
     /// Start a batch run from its selected configuration and prompt snapshot.
-    StartBatch {
-        /// Batch targets and execution parameters.
-        config: BatchConfig,
-        /// Prompt body captured when the user committed the selection.
-        prompt_text: String,
-    },
+    ///
+    /// Boxed to keep `UserCommand` and `Message` compact.
+    StartBatch(Box<StartBatchCommand>),
     /// Cancel a batch processing run.
     CancelBatch,
     /// Save edited application options from the options dialog.

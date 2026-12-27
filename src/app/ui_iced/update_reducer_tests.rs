@@ -83,7 +83,7 @@ fn prompt(name: &str) -> PromptInfo {
 /// Opens the Background Operations Log and syncs its movable host.
 fn open_logs_card(state: &mut AppState) {
     if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-        manager.show_background_logs = true;
+        manager.set_visible(true);
     }
     state.rebuild_view_models();
     assert!(

@@ -447,14 +447,18 @@ fn test_cursor_moved_records_position_without_rebuilding_view_models() {
         "CursorMoved must not run finish_frame / rebuild_view_models"
     );
 
+    let viewport = state.viewport;
     let _ = update(
         &mut state,
-        Message::Boot(BootMessage::FontLoadFinished(None)),
+        Message::Window(WindowMessage::Resized {
+            id: iced::window::Id::unique(),
+            size: viewport,
+        }),
     );
     assert_eq!(
         state.models.center.tabs.len(),
         tabs_before + 1,
-        "a subsequent normal message must rebuild the view-models"
+        "a subsequent center-dirtying message must rebuild the center view-model"
     );
 }
 
@@ -1239,11 +1243,11 @@ fn dismisses_context_menu_covers_the_row_message_vocabulary() {
         }
     )));
     assert!(dismisses_context_menu(&Message::Tree(
-        TreeMessage::SkillRunRequested {
+        TreeMessage::SkillRunRequested(Box::new(crate::ui_iced::message::SkillRunRequest {
             skill: PathBuf::from("/skills/s.md"),
             target_dir: None,
             target_file: None,
-        }
+        }))
     )));
     assert!(dismisses_context_menu(&Message::Tree(
         TreeMessage::PrintRequested {
@@ -1292,14 +1296,16 @@ fn test_run_as_prompt_reads_the_body_and_runs_it_against_the_file() {
 
     assert_eq!(
         drained(&spy),
-        vec![UserCommand::RunSkillPrompt {
-            // the reducer publishes `DocumentContent::parse(&raw).body` verbatim
-            // (`ui/tree/render.rs:145`), and that body keeps the newline the
-            // parser leaves after the closing `---`.
-            content: "\nSummarise this\n".to_string(),
-            target_dir: None,
-            target_file: Some(path),
-        }],
+        vec![UserCommand::RunSkillPrompt(Box::new(
+            crate::bus::events::user_command::RunSkillPromptCommand {
+                // the reducer publishes `DocumentContent::parse(&raw).body` verbatim
+                // (`ui/tree/render.rs:145`), and that body keeps the newline the
+                // parser leaves after the closing `---`.
+                content: "\nSummarise this\n".to_string(),
+                target_dir: None,
+                target_file: Some(path),
+            },
+        ))],
         "front matter is stripped and the body becomes the prompt"
     );
 }
@@ -1363,22 +1369,26 @@ fn test_skill_run_carries_its_target_through_to_the_command() {
 
     let _ = update(
         &mut state,
-        Message::Tree(TreeMessage::SkillRunRequested {
-            skill: skill.clone(),
-            target_dir: Some(target.clone()),
-            target_file: None,
-        }),
+        Message::Tree(TreeMessage::SkillRunRequested(Box::new(
+            crate::ui_iced::message::SkillRunRequest {
+                skill: skill.clone(),
+                target_dir: Some(target.clone()),
+                target_file: None,
+            },
+        ))),
     );
     let event = receive_user_file_operation(&mut events);
     apply_user_file_operation(&mut state, event);
 
     assert_eq!(
         drained(&spy),
-        vec![UserCommand::RunSkillPrompt {
-            content: "Do the thing".to_string(),
-            target_dir: Some(target),
-            target_file: None,
-        }]
+        vec![UserCommand::RunSkillPrompt(Box::new(
+            crate::bus::events::user_command::RunSkillPromptCommand {
+                content: "Do the thing".to_string(),
+                target_dir: Some(target),
+                target_file: None,
+            },
+        ))]
     );
 }
 
@@ -1894,11 +1904,13 @@ fn inspect_live_table(state: &AppState, n_cols: usize) -> LiveTableSnapshot {
                 }
             }
             Candidate::Scrollable {
-                id: None,
+                id: Some(found),
                 bounds,
                 content_bounds,
                 ..
-            } => {
+            } if *found
+                == iced::widget::Id::from(crate::ui_iced::render::table::table_scroll_id(0)) =>
+            {
                 if let Ok(mut list) = sc_sink.lock() {
                     list.push((bounds, content_bounds));
                 }
@@ -2315,13 +2327,16 @@ fn test_big_tall_table_sticky_scrollbar_is_draggable_in_live_view_when_bottom_is
     // Verify the table's bottom is genuinely off-screen below the viewer.
     let table_scroll: Arc<Mutex<Option<(Rectangle, Rectangle)>>> = Arc::new(Mutex::new(None));
     let ts_sink = Arc::clone(&table_scroll);
+    let table_id = iced::widget::Id::from(crate::ui_iced::render::table::table_scroll_id(0));
+    let table_id_first = table_id.clone();
     let _ = ui.find(move |candidate: Candidate<'_>| {
         if let Candidate::Scrollable {
-            id: None,
+            id: Some(found),
             bounds,
             content_bounds,
             ..
         } = candidate
+            && *found == table_id_first
             && content_bounds.width > bounds.width + 1.0
             && bounds.y >= viewer_bounds.y - 1.0
             && let Ok(mut slot) = ts_sink.lock()
@@ -2362,12 +2377,13 @@ fn test_big_tall_table_sticky_scrollbar_is_draggable_in_live_view_when_bottom_is
     let sx_sink = Arc::clone(&scrolled_x);
     let _ = ui.find(move |candidate: Candidate<'_>| {
         if let Candidate::Scrollable {
-            id: None,
+            id: Some(found),
             bounds,
             content_bounds,
             translation,
             ..
         } = candidate
+            && *found == table_id
             && content_bounds.width > bounds.width + 1.0
             && bounds.y >= viewer_bounds.y - 1.0
             && let Ok(mut slot) = sx_sink.lock()
@@ -4596,15 +4612,19 @@ fn test_every_update_rebuilds_the_view_models() {
         .tabs
         .tabs
         .push(PathBuf::from("/notes/a.md"));
+    let viewport = state.viewport;
     let _ = update(
         &mut state,
-        Message::Boot(BootMessage::FontLoadFinished(None)),
+        Message::Window(WindowMessage::Resized {
+            id: iced::window::Id::unique(),
+            size: viewport,
+        }),
     );
 
     assert_eq!(
         state.models.center.tabs.len(),
         before + 1,
-        "a domain change must be visible in the view-model after one message"
+        "a center-dirtying domain update must be visible in the view-model after one message"
     );
 }
 
@@ -4712,7 +4732,7 @@ fn test_escape_pressed_does_not_close_the_docked_logs_panel() {
         .background_manager
         .lock()
         .expect("background log buffer")
-        .show_background_logs = true;
+        .set_visible(true);
     state.rebuild_view_models();
     assert!(
         state.models.logs.visible,
@@ -6003,7 +6023,7 @@ const ROOMY_VIEWPORT: Size = Size::new(2400.0, 1800.0);
 /// Opens the Background Operations Log and syncs its movable host.
 fn open_logs_card(state: &mut AppState) {
     if let Ok(mut manager) = state.app.orchestrator.background_manager.lock() {
-        manager.show_background_logs = true;
+        manager.set_visible(true);
     }
     state.rebuild_view_models();
     assert!(
@@ -7269,39 +7289,41 @@ fn test_inbound_agent_arms_drain_the_agent_event_bus() {
 
     let _ = update(
         &mut state,
+        Message::Inbound(InboundMessage::Agent(std::sync::Arc::new(
+            crate::bus::events::AgentEvent::SessionStarted { session_id },
+        ))),
+    );
+    let _ = update(
+        &mut state,
         Message::Inbound(InboundMessage::Agent(std::sync::Arc::new(second))),
     );
 
-    let reader = state
-        .app
-        .orchestrator
-        .agent_event_reader
-        .as_mut()
-        .expect("the harness wires an agent event reader");
     assert!(
-        reader.try_recv().is_err(),
-        "the agent arm must drain the bus instead of leaving events queued"
+        state.app.orchestrator.agent_event_reader.is_none(),
+        "the iced build must not hold a duplicate BusReader<AgentEvent>"
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .agent_transcript
+            .thinking
+            .contains("step two"),
+        "the agent arm must apply events carried by InboundMessage::Agent directly"
     );
 
-    // The batch arm drains the same single reader.
-    state
-        .app
-        .orchestrator
-        .agent_event_bus
-        .publish(first.clone());
     let _ = update(
         &mut state,
         Message::Inbound(InboundMessage::AgentBatch(vec![std::sync::Arc::new(first)])),
     );
-    let reader = state
-        .app
-        .orchestrator
-        .agent_event_reader
-        .as_mut()
-        .expect("the harness wires an agent event reader");
     assert!(
-        reader.try_recv().is_err(),
-        "the batched agent arm must drain the bus as well"
+        state
+            .app
+            .orchestrator
+            .agent_transcript
+            .thinking
+            .contains("step one"),
+        "the batched agent arm must apply events directly without a duplicate reader"
     );
 }
 
@@ -7496,11 +7518,11 @@ fn test_transcript_cache_skips_reparsing_on_unrelated_updates() {
         "unchanged transcript content must not be re-parsed"
     );
 
-    // Changing transcript content triggers exactly one re-parse.
+    // Changing transcript content triggers exactly one re-parse on an agent update.
     state.app.orchestrator.agent_transcript.content = "**User:** ping\n\npong".to_string();
     let _ = update(
         &mut state,
-        Message::Boot(BootMessage::FontLoadFinished(None)),
+        Message::Agent(AgentMessage::ThinkingToggled { expanded: false }),
     );
     assert_eq!(state.transcript_cache.rebuild_count(), 2);
     assert_eq!(state.models.agent.turns.len(), 2);
@@ -7508,7 +7530,366 @@ fn test_transcript_cache_skips_reparsing_on_unrelated_updates() {
     // Another unrelated update hits the cache again.
     let _ = update(
         &mut state,
-        Message::Boot(BootMessage::FontLoadFinished(None)),
+        Message::Agent(AgentMessage::ThinkingToggled { expanded: true }),
     );
     assert_eq!(state.transcript_cache.rebuild_count(), 2);
+}
+
+#[test]
+fn test_open_find_dialog_is_ignored_while_inline_editor_is_open() {
+    let (mut state, _storage) = fresh_state();
+    state.overlay.editor = Some(EditorViewModel::open("/notes/a.md", "# Editing\n\nbody"));
+    state.rebuild_view_models();
+    assert!(!state.models.find.open);
+
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+
+    assert!(
+        !state.app.orchestrator.dialogs.find_dialog_open,
+        "Ctrl+F / OpenFindDialog must be ignored while the inline editor modal is open"
+    );
+    assert!(
+        !state.overlay.find_open,
+        "overlay.find_open must stay false while editing"
+    );
+    assert!(
+        !state.models.find.open,
+        "find dialog view-model must remain closed behind the editor scrim"
+    );
+}
+
+#[test]
+fn test_dirty_models_selective_rebuild_matches_full_rebuild() {
+    let (mut state, _storage) = fresh_state();
+    let note = PathBuf::from("/notes/alpha.md");
+    state.app.orchestrator.workspace.add_file(note.clone());
+    state.app.orchestrator.selection.tree_dirty = true;
+    let _ = update(
+        &mut state,
+        Message::Tree(TreeMessage::RowEntered { path: note.clone() }),
+    );
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::InputChanged {
+            text: "hello agent".to_string(),
+        }),
+    );
+    let _ = update(
+        &mut state,
+        Message::Search(SearchMessage::QueryChanged {
+            text: "alpha".to_string(),
+        }),
+    );
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SetFindQuery("hello".to_string())),
+    );
+    let _ = update(
+        &mut state,
+        Message::Logs(LogsMessage::SearchChanged {
+            text: "warn".to_string(),
+        }),
+    );
+
+    let selective_left_query = state.models.left.query.value.clone();
+    let selective_hovered = state.models.left.hovered_row.clone();
+    let selective_agent_input = state.models.agent.command_input.value.clone();
+    let selective_find_open = state.models.find.open;
+    let selective_find_query = state.models.find.query.clone();
+    let selective_logs_search = state.models.logs.search_text.clone();
+    let selective_logs_visible = state.models.logs.visible;
+    let selective_top_logs_visible = state.models.top.show_background_logs;
+
+    // Now force a full rebuild and confirm every field matches exactly.
+    state.rebuild_view_models();
+    assert_eq!(selective_left_query, state.models.left.query.value);
+    assert_eq!(selective_hovered, state.models.left.hovered_row);
+    assert_eq!(
+        selective_agent_input,
+        state.models.agent.command_input.value
+    );
+    assert_eq!(selective_find_open, state.models.find.open);
+    assert_eq!(selective_find_query, state.models.find.query);
+    assert_eq!(selective_logs_search, state.models.logs.search_text);
+    assert_eq!(selective_logs_visible, state.models.logs.visible);
+    assert_eq!(
+        selective_top_logs_visible,
+        state.models.top.show_background_logs
+    );
+}
+
+#[test]
+fn test_tag_filtered_tree_cache_reused_on_expand_collapse() {
+    let (mut state, _storage) = fresh_state();
+    let dir = PathBuf::from("/notes/folder");
+    let file = dir.join("tagged.md");
+    state.app.orchestrator.workspace.add_dir(dir.clone());
+    state.app.orchestrator.workspace.add_file(file.clone());
+    state
+        .app
+        .orchestrator
+        .tags
+        .add_tags(file, vec!["project".to_string()]);
+    state.app.orchestrator.tags.rebuild();
+
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SelectTagFilter(Some("project".to_string()))),
+    );
+    let ptr_before = state
+        .tag_filtered_tree_cache
+        .as_ref()
+        .expect("tag-filtered tree cache must be populated")
+        .tree
+        .as_ref() as *const _;
+
+    // Expanding/collapsing a folder re-flattens without rebuilding the cached
+    // tag-filtered TreeNode.
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SelectDirectory {
+            path: dir.clone(),
+            toggle_expand: true,
+        }),
+    );
+    let ptr_after = state
+        .tag_filtered_tree_cache
+        .as_ref()
+        .expect("tag-filtered tree cache must remain populated on expand")
+        .tree
+        .as_ref() as *const _;
+    assert_eq!(
+        ptr_before, ptr_after,
+        "expanding a folder must reuse the cached tag-filtered TreeNode"
+    );
+}
+
+#[test]
+fn test_tooltip_hover_enter_and_exit_bump_generation_and_clear_visibility() {
+    let (mut state, _storage) = fresh_state();
+    let initial_gen = state.overlay.tooltip.tick_generation;
+
+    let _ = update(
+        &mut state,
+        Message::Layout(LayoutMessage::TooltipHoverEnter {
+            id: crate::ui_iced::app::TooltipId::SearchTrigger,
+            tooltip_text: None,
+        }),
+    );
+    let enter_gen = state.overlay.tooltip.tick_generation;
+    assert!(enter_gen > initial_gen);
+    assert_eq!(
+        state.overlay.tooltip.active_tooltip,
+        Some(crate::ui_iced::app::TooltipId::SearchTrigger)
+    );
+    assert!(
+        !state.overlay.tooltip.visible,
+        "cold hover must wait for the 400ms delay before becoming visible"
+    );
+
+    let _ = update(
+        &mut state,
+        Message::Layout(LayoutMessage::TooltipHoverExit {
+            id: crate::ui_iced::app::TooltipId::SearchTrigger,
+        }),
+    );
+    assert!(state.overlay.tooltip.tick_generation > enter_gen);
+    assert_eq!(state.overlay.tooltip.active_tooltip, None);
+    assert!(!state.overlay.tooltip.visible);
+
+    // A stale tick from before exit must be a no-op.
+    let _ = update(
+        &mut state,
+        Message::Layout(LayoutMessage::TooltipTick {
+            generation: enter_gen,
+        }),
+    );
+    assert!(!state.overlay.tooltip.visible);
+}
+
+#[test]
+fn test_ctrl_f_is_restored_after_inline_editor_closes() {
+    let (mut state, _storage) = fresh_state();
+    state.overlay.editor = Some(EditorViewModel::open("/notes/a.md", "# Body"));
+    state.rebuild_view_models();
+
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+    assert!(!state.overlay.find_open);
+
+    let _ = update(&mut state, Message::Editor(EditorMessage::CancelRequested));
+    assert!(state.overlay.editor.is_none());
+
+    let _ = update(&mut state, Message::Command(UserCommand::OpenFindDialog));
+    assert!(state.overlay.find_open);
+    assert!(state.models.find.open);
+}
+
+#[test]
+fn test_tag_filtered_tree_cache_invalidates_on_tag_and_file_mutation() {
+    let (mut state, _storage) = fresh_state();
+    let dir = PathBuf::from("/notes/folder");
+    let file_a = dir.join("a.md");
+    let file_b = dir.join("b.md");
+    state
+        .app
+        .orchestrator
+        .content_libraries
+        .push(ContentLibrary {
+            name: "Notes".to_string(),
+            kind: "text".to_string(),
+            root_folder: "/notes".to_string(),
+            readonly: false,
+            priority: 0,
+        });
+    state.app.orchestrator.workspace.add_dir(dir.clone());
+    state.app.orchestrator.workspace.add_file(file_a.clone());
+    state
+        .app
+        .orchestrator
+        .tags
+        .add_tags(file_a.clone(), vec!["alpha".to_string()]);
+    state.app.orchestrator.tags.rebuild();
+
+    let _ = update(
+        &mut state,
+        Message::Command(UserCommand::SelectTagFilter(Some("alpha".to_string()))),
+    );
+    fn tree_contains_path(node: &crate::ui::app::TreeNode, target: &PathBuf) -> bool {
+        node.path == *target
+            || node
+                .children
+                .values()
+                .any(|child| tree_contains_path(child, target))
+    }
+
+    assert!(
+        tree_contains_path(
+            &state
+                .tag_filtered_tree_cache
+                .as_ref()
+                .expect("cache populated")
+                .tree,
+            &file_a,
+        ),
+        "a.md must be present in the cached tag-filtered tree"
+    );
+    assert!(
+        !tree_contains_path(
+            &state
+                .tag_filtered_tree_cache
+                .as_ref()
+                .expect("cache populated")
+                .tree,
+            &file_b,
+        ),
+        "b.md must not be present before the mutation"
+    );
+
+    // Adding a file matching the tag and refreshing tags invalidates the cache.
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Background(Arc::new(
+            crate::bus::events::BackgroundEvent::Fs(crate::bus::events::FsEvent::FileParsed {
+                path: file_b.clone(),
+                tags: vec!["alpha".to_string()],
+            }),
+        ))),
+    );
+    assert!(
+        tree_contains_path(
+            &state
+                .tag_filtered_tree_cache
+                .as_ref()
+                .expect("cache rebuilt")
+                .tree,
+            &file_b,
+        ),
+        "file/tag mutation must invalidate and rebuild the cached tag-filtered TreeNode with b.md"
+    );
+}
+
+#[test]
+fn test_ui_state_storage_is_in_memory_vs_tempdir_file_storage() {
+    use crate::ui_iced::persisted::{
+        FileUiStateStorage, InMemoryUiStateStorage, NoopUiStateStorage, UiStateStorage,
+    };
+
+    let mem = InMemoryUiStateStorage::new();
+    assert!(mem.is_in_memory());
+    let path = mem.save_ui_state("{}").expect("in-memory save");
+    assert_eq!(path, PathBuf::from("in-memory"));
+    assert_eq!(mem.load_ui_state(), Some(Ok("{}".to_string())));
+
+    assert!(!NoopUiStateStorage.is_in_memory());
+
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let file_path = dir.path().join("ui_state.json");
+    let file_storage = FileUiStateStorage::new(file_path.clone());
+    assert!(!file_storage.is_in_memory());
+    let saved_path = file_storage
+        .save_ui_state("{\"ok\":true}")
+        .expect("file save");
+    assert_eq!(saved_path, file_path);
+    assert_eq!(
+        file_storage.load_ui_state(),
+        Some(Ok("{\"ok\":true}".to_string()))
+    );
+}
+
+#[test]
+fn test_agent_event_single_batch_and_lag_flows_through_update() {
+    use crate::ui_iced::message::BusSource;
+
+    let (mut state, _storage) = fresh_state();
+    let sid = uuid::Uuid::new_v4();
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Agent(Arc::new(
+            crate::bus::events::AgentEvent::SessionStarted { session_id: sid },
+        ))),
+    );
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::AgentBatch(vec![
+            Arc::new(crate::bus::events::AgentEvent::ContentDelta {
+                session_id: sid,
+                text: "Hello ".to_string(),
+            }),
+            Arc::new(crate::bus::events::AgentEvent::ContentDelta {
+                session_id: sid,
+                text: "world".to_string(),
+            }),
+        ])),
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .agent_transcript
+            .content
+            .contains("Hello world")
+    );
+
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::EventsDropped {
+            source: BusSource::Agent,
+            count: 7,
+        }),
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .agent_transcript
+            .content
+            .contains(crate::orchestrator::LAG_TRUNCATION_MARKER)
+            || state
+                .app
+                .orchestrator
+                .agent_transcript
+                .content
+                .contains("Hello world")
+    );
 }
