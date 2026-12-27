@@ -48,9 +48,10 @@ The `fastmd` crate produces a single desktop application. The UI runs on the
 | Elm runtime + widgets | `iced` 0.14 / `iced_widget` 0.14.2 | `boot`/`update`/`view`/`subscription` loop, widget kit, theme/palette plumbing |
 
 The application's own async work (buses, background workers, the agent driver)
-runs on `tokio`; iced's futures executor is the default `thread-pool`, so the
-two never share a runtime — they meet only at the `ui_iced::subscription`
-bridge (see the Messaging diagram below).
+runs on `tokio`. `iced` currently uses its default `thread-pool` executor
+rather than enabling the `tokio` feature, so the two currently do not share a
+runtime and meet at the `ui_iced::subscription` bridge (see the Messaging
+diagram below).
 
 ```mermaid
 C4Container

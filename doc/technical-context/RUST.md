@@ -120,7 +120,7 @@ Foo {
 ## FastMD Runtime & Crate Choices
 
 - **Global allocator:** `mimalloc` (`mimalloc::MiMalloc` installed as `#[global_allocator]` in `src/app/main.rs`).
-- **Async runtimes (intentionally separate):** `tokio` (`rt-multi-thread`, `macros`, `sync`, `process`) runs buses, background workers, and the agent driver; `iced` runs on its default `thread-pool` executor (the `iced/tokio` feature is deliberately disabled). The two meet at `src/app/ui_iced/subscription.rs` via `SharedReceiver<T>`.
+- **Async runtimes:** `tokio` (`rt-multi-thread`, `macros`, `sync`, `process`) runs buses, background workers, and the agent driver; `iced` currently uses its default `thread-pool` executor because the `iced/tokio` feature is not enabled (a carryover default from the iced migration, not an intentional split). The two meet at `src/app/ui_iced/subscription.rs` via `SharedReceiver<T>`; unifying on Tokio is tracked as follow-up work in `doc/planning/render-architecture-performance.md`.
 - **Non-blocking delayed UI tasks:** `src/app/ui_iced/timer.rs` replaces `std::thread::sleep` inside `Task::future` with a single lazily spawned OS thread parked on `Condvar::wait_timeout` over a min-heap of pending deadlines, preventing pool starvation.
 - **TLS / crypto provider:** `rustls` `0.23` using its default `aws-lc-rs` crypto provider (installed once in `src/app/main.rs`). `ring` `0.17` is a direct dependency solely for OAuth 2.1 PKCE SHA-256 and CSPRNG — rustls's `ring` provider is deliberately not enabled.
 - **File watching:** `notify` `8`.
