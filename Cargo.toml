@@ -147,7 +147,6 @@ hoarfrost = { version = "0.14.2", features = [
     "toggle",
     "tooltip",
     "tree-row",
-    "tree-view",
     "virtual-list",
     "zorder",
 ] }
@@ -200,11 +199,17 @@ path = "src/app/main.rs"
 name = "deploy"
 path = "src/app/bin/deploy.rs"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
 [[bench]]
 name = "table_width"
 path = "benches/table_width.rs"
 harness = false
 
 [[bench]]
-name = "commonmark_bisect"
-path = "benches/commonmark_bisect.rs"
+name = "render_pipeline"
+path = "benches/render_pipeline.rs"
+harness = false
