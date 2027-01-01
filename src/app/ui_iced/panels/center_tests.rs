@@ -1209,3 +1209,21 @@ fn center_panel_rendered_borrowed_renders_borrowed_element() {
     );
     assert!(text_bounds(&mut ui, label.as_str()).is_some());
 }
+
+#[test]
+fn center_panel_rendered_virtual_with_selection_preserves_scrollable_id() {
+    let vm = viewer_vm(1);
+    let store = SelectionStore::new();
+    let body: iced::Element<'_, Message> = iced::widget::text("selectable body").into();
+    let mut ui = laid_out(
+        VIEWER_VIEWPORT,
+        center_panel_rendered_virtual_with_selection(&vm, Some(body), Some(store), |_| {
+            Message::Command(UserCommand::FindNext)
+        }),
+    );
+    assert!(
+        scrollable_bounds(&mut ui, DOCUMENT_VIEWER_SCROLLABLE_ID).is_some(),
+        "selectable virtual center panel must preserve DOCUMENT_VIEWER_SCROLLABLE_ID"
+    );
+    assert!(text_bounds(&mut ui, "selectable body").is_some());
+}

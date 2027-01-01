@@ -66,6 +66,9 @@ use crate::markdown::table_width::{
 use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::{Message, RenderMessage};
+use crate::ui_iced::selectable_text::{
+    BlockSeparator, SelectionStore, SelectionSurfaceId, TextBlockId,
+};
 use crate::ui_iced::table_width::{
     COLUMN_SPACING, IcedTextMeasurer, TablePadding, TextMetrics, solver_available_width,
 };
@@ -227,11 +230,16 @@ pub struct RenderContext<'a> {
     /// Zero-based matching-block ordinal that is the active find target
     /// (`scroll_to_me = true` and active-match highlight colour).
     pub active_match_index: usize,
+    /// Shared read-only text selection store enabling marking and copy when `Some`.
+    ///
+    /// Excluded from [`DocumentRenderCache`] keys so live selection changes
+    /// never invalidate parsed or width-solved document layers.
+    pub selection: Option<SelectionStore>,
 }
 
 impl RenderContext<'static> {
-    /// A context with the FastMD palette, the heuristic measurer and no
-    /// search term.
+    /// A context with the FastMD palette, the heuristic measurer, no
+    /// search term, and text selection disabled.
     #[must_use]
     pub fn new(strategy: DeficitStrategy, source_file: Option<PathBuf>) -> Self {
         Self {
@@ -242,6 +250,7 @@ impl RenderContext<'static> {
             measurer: IcedTextMeasurer::heuristic(TextMetrics::FASTMD),
             search_term: None,
             active_match_index: 0,
+            selection: None,
         }
     }
 }
@@ -273,6 +282,13 @@ impl<'a> RenderContext<'a> {
     #[must_use]
     pub fn with_active_match(mut self, index: usize) -> Self {
         self.active_match_index = index;
+        self
+    }
+
+    /// Attaches a shared [`SelectionStore`] to enable read-only text marking and copy.
+    #[must_use]
+    pub fn with_selection(mut self, store: SelectionStore) -> Self {
+        self.selection = Some(store);
         self
     }
 }
@@ -425,6 +441,83 @@ pub fn task_toggle_message(
     })
 }
 
+/// Number of monotonic [`TextBlockId`] slots consumed by one [`RenderBlock`].
+#[must_use]
+pub fn block_id_count(block: &RenderBlock) -> usize {
+    match &block.kind {
+        BlockKind::Heading { .. } | BlockKind::Paragraph { .. } | BlockKind::Code(_) => 1,
+        BlockKind::Table(model) => model.rows.len() * model.column_count(),
+        BlockKind::Spacer(_) | BlockKind::Separator => 0,
+    }
+}
+
+/// Collects the complete document's ordered selectable blocks `(id, text, separator)`
+/// across front matter and body blocks so `Ctrl+A` and cross-scroll copy stay accurate
+/// even when the document viewer virtualizes off-screen blocks.
+#[must_use]
+pub fn collect_full_document_blocks(
+    front_matter_rows: &[yaml::YamlRowModel],
+    blocks: &[RenderBlock],
+) -> Vec<(TextBlockId, String, BlockSeparator)> {
+    let mut out = Vec::with_capacity(front_matter_rows.len() * 2 + blocks.len());
+    let mut next_id = 0usize;
+
+    for row in front_matter_rows {
+        out.push((TextBlockId(next_id), row.key.clone(), BlockSeparator::Tab));
+        next_id += 1;
+        out.push((
+            TextBlockId(next_id),
+            row.value.clone(),
+            BlockSeparator::Line,
+        ));
+        next_id += 1;
+    }
+
+    for block in blocks {
+        match &block.kind {
+            BlockKind::Heading { spans, .. } | BlockKind::Paragraph { spans, .. } => {
+                out.push((
+                    TextBlockId(next_id),
+                    inline::spans_plain_text(spans),
+                    BlockSeparator::Paragraph,
+                ));
+                next_id += 1;
+            }
+            BlockKind::Code(model) => {
+                out.push((
+                    TextBlockId(next_id),
+                    code::code_plain_text(model),
+                    BlockSeparator::Paragraph,
+                ));
+                next_id += 1;
+            }
+            BlockKind::Table(model) => {
+                let col_count = model.column_count();
+                if col_count == 0 {
+                    continue;
+                }
+                for row in &model.rows {
+                    for col_index in 0..col_count {
+                        let cell_text = row
+                            .get(col_index)
+                            .map(|cell| inline::spans_plain_text(&cell.spans))
+                            .unwrap_or_default();
+                        out.push((
+                            TextBlockId(next_id),
+                            cell_text,
+                            table::cell_separator(col_index, col_count),
+                        ));
+                        next_id += 1;
+                    }
+                }
+            }
+            BlockKind::Spacer(_) | BlockKind::Separator => {}
+        }
+    }
+
+    out
+}
+
 /// Renders a paragraph / list-item block.
 #[must_use]
 pub fn paragraph_block(
@@ -433,6 +526,19 @@ pub fn paragraph_block(
     marker: Option<&ListMarker>,
     task: Option<TaskCheckbox>,
     ctx: &RenderContext<'_>,
+) -> Element<'static, Message> {
+    paragraph_block_with_selection(spans, indent, marker, task, ctx, None)
+}
+
+/// Renders an owned paragraph / list-item block, enabling selection when `target` is `Some`.
+#[must_use]
+pub fn paragraph_block_with_selection(
+    spans: &[SpanModel],
+    indent: usize,
+    marker: Option<&ListMarker>,
+    task: Option<TaskCheckbox>,
+    ctx: &RenderContext<'_>,
+    target: Option<inline::SelectionTarget<'_>>,
 ) -> Element<'static, Message> {
     let mut row = iced::widget::Row::new()
         .align_y(Alignment::Center)
@@ -480,25 +586,53 @@ pub fn paragraph_block(
         row = row.push(box_widget.with_palette(Palette::pro()));
     }
 
-    row.push(inline::rich_text_block(spans, ctx.source_file.as_deref()))
-        .into()
+    row.push(inline::rich_text_element_with_selection(
+        spans,
+        ctx.source_file.as_deref(),
+        target,
+    ))
+    .into()
 }
 
 /// Renders one block into an iced element.
 #[must_use]
 pub fn render_block(block: &RenderBlock, ctx: &RenderContext<'_>) -> Element<'static, Message> {
+    render_block_with_selection(block, TextBlockId(0), ctx)
+}
+
+/// Renders one owned block using `base_id` as its starting [`TextBlockId`] when `ctx.selection` is `Some`.
+#[must_use]
+pub fn render_block_with_selection(
+    block: &RenderBlock,
+    base_id: TextBlockId,
+    ctx: &RenderContext<'_>,
+) -> Element<'static, Message> {
+    let target = ctx.selection.as_ref().map(|store| {
+        inline::SelectionTarget::new(
+            store,
+            SelectionSurfaceId::MarkdownViewer,
+            base_id,
+            BlockSeparator::Paragraph,
+        )
+    });
     match &block.kind {
         BlockKind::Heading { spans, .. } => {
-            heading::heading_block(spans, ctx.source_file.as_deref())
+            heading::heading_block_with_selection(spans, ctx.source_file.as_deref(), target)
         }
         BlockKind::Paragraph {
             spans,
             indent,
             marker,
             task,
-        } => paragraph_block(spans, *indent, marker.as_ref(), *task, ctx),
-        BlockKind::Code(model) => code::code_block(model),
-        BlockKind::Table(model) => table::table_widget(model),
+        } => paragraph_block_with_selection(spans, *indent, marker.as_ref(), *task, ctx, target),
+        BlockKind::Code(model) => code::code_block_with_selection(model, target),
+        BlockKind::Table(model) => {
+            let table_sel = ctx
+                .selection
+                .as_ref()
+                .map(|store| (store, SelectionSurfaceId::MarkdownViewer, base_id));
+            table::table_widget_with_selection(model, table_sel)
+        }
         BlockKind::Spacer(amount) => Space::new().height(*amount).into(),
         BlockKind::Separator => rule::horizontal(SEPARATOR_WIDTH).into(),
     }
@@ -516,7 +650,19 @@ pub fn render_markdown(
     ctx: &RenderContext<'_>,
 ) -> Element<'static, Message> {
     let blocks = blocks_from_events(events, available_width, ctx);
-    Column::with_children(blocks.iter().map(|block| render_block(block, ctx)))
+    if let Some(store) = ctx.selection.as_ref() {
+        store.set_full_document_blocks(
+            SelectionSurfaceId::MarkdownViewer,
+            collect_full_document_blocks(&[], &blocks),
+        );
+    }
+    let mut next_id = 0usize;
+    let body_items = blocks.iter().map(|block| {
+        let base_id = TextBlockId(next_id);
+        next_id += block_id_count(block);
+        render_block_with_selection(block, base_id, ctx)
+    });
+    Column::with_children(body_items)
         .spacing(BLOCK_SPACING)
         .width(Length::Fill)
         .into()
@@ -530,12 +676,28 @@ pub fn render_cached_document(
     blocks: &[RenderBlock],
     ctx: &RenderContext<'_>,
 ) -> Element<'static, Message> {
+    if let Some(store) = ctx.selection.as_ref() {
+        store.set_full_document_blocks(
+            SelectionSurfaceId::MarkdownViewer,
+            collect_full_document_blocks(front_matter_rows, blocks),
+        );
+    }
     let mut children: Vec<Element<'static, Message>> = Vec::with_capacity(2);
     if !front_matter_rows.is_empty() {
-        children.push(yaml::yaml_block(front_matter_rows));
+        let yaml_sel = ctx
+            .selection
+            .as_ref()
+            .map(|store| (store, SelectionSurfaceId::MarkdownViewer, TextBlockId(0)));
+        children.push(yaml::yaml_block_with_selection(front_matter_rows, yaml_sel));
     }
+    let mut next_id = front_matter_rows.len() * 2;
+    let body_items = blocks.iter().map(|block| {
+        let base_id = TextBlockId(next_id);
+        next_id += block_id_count(block);
+        render_block_with_selection(block, base_id, ctx)
+    });
     children.push(
-        Column::with_children(blocks.iter().map(|block| render_block(block, ctx)))
+        Column::with_children(body_items)
             .spacing(BLOCK_SPACING)
             .width(Length::Fill)
             .into(),
@@ -831,6 +993,19 @@ pub fn paragraph_block_borrowed<'a>(
     task: Option<TaskCheckbox>,
     ctx: &RenderContext<'_>,
 ) -> Element<'a, Message> {
+    paragraph_block_borrowed_with_selection(spans, indent, marker, task, ctx, None)
+}
+
+/// Renders a paragraph / list-item block borrowing from `spans`, enabling selection when `target` is `Some`.
+#[must_use]
+pub fn paragraph_block_borrowed_with_selection<'a>(
+    spans: &'a [SpanModel],
+    indent: usize,
+    marker: Option<&ListMarker>,
+    task: Option<TaskCheckbox>,
+    ctx: &RenderContext<'_>,
+    target: Option<inline::SelectionTarget<'_>>,
+) -> Element<'a, Message> {
     let mut row = iced::widget::Row::new()
         .align_y(Alignment::Center)
         .spacing(if task.is_some() {
@@ -877,9 +1052,10 @@ pub fn paragraph_block_borrowed<'a>(
         row = row.push(box_widget.with_palette(Palette::pro()));
     }
 
-    row.push(inline::rich_text_block_borrowed(
+    row.push(inline::rich_text_element_borrowed_with_selection(
         spans,
         ctx.source_file.as_deref(),
+        target,
     ))
     .into()
 }
@@ -891,18 +1067,52 @@ pub fn render_block_borrowed<'a>(
     table_index: usize,
     ctx: &RenderContext<'_>,
 ) -> Element<'a, Message> {
+    render_block_borrowed_with_selection(block, table_index, TextBlockId(0), ctx)
+}
+
+/// Renders one block borrowing from `block`, assigning `base_id` as its starting [`TextBlockId`] when `ctx.selection` is `Some`.
+#[must_use]
+pub fn render_block_borrowed_with_selection<'a>(
+    block: &'a RenderBlock,
+    table_index: usize,
+    base_id: TextBlockId,
+    ctx: &RenderContext<'_>,
+) -> Element<'a, Message> {
+    let target = ctx.selection.as_ref().map(|store| {
+        inline::SelectionTarget::new(
+            store,
+            SelectionSurfaceId::MarkdownViewer,
+            base_id,
+            BlockSeparator::Paragraph,
+        )
+    });
     match &block.kind {
-        BlockKind::Heading { spans, .. } => {
-            heading::heading_block_borrowed(spans, ctx.source_file.as_deref())
-        }
+        BlockKind::Heading { spans, .. } => heading::heading_block_borrowed_with_selection(
+            spans,
+            ctx.source_file.as_deref(),
+            target,
+        ),
         BlockKind::Paragraph {
             spans,
             indent,
             marker,
             task,
-        } => paragraph_block_borrowed(spans, *indent, marker.as_ref(), *task, ctx),
-        BlockKind::Code(model) => code::code_block_borrowed(model),
-        BlockKind::Table(model) => table::table_widget_borrowed(model, table_index),
+        } => paragraph_block_borrowed_with_selection(
+            spans,
+            *indent,
+            marker.as_ref(),
+            *task,
+            ctx,
+            target,
+        ),
+        BlockKind::Code(model) => code::code_block_borrowed_with_selection(model, target),
+        BlockKind::Table(model) => {
+            let table_sel = ctx
+                .selection
+                .as_ref()
+                .map(|store| (store, SelectionSurfaceId::MarkdownViewer, base_id));
+            table::table_widget_borrowed_with_selection(model, table_index, table_sel)
+        }
         BlockKind::Spacer(amount) => Space::new().height(*amount).into(),
         BlockKind::Separator => rule::horizontal(SEPARATOR_WIDTH).into(),
     }
@@ -916,17 +1126,43 @@ pub fn render_cached_document_borrowed<'a>(
     blocks: &'a [RenderBlock],
     ctx: &RenderContext<'_>,
 ) -> Element<'a, Message> {
+    render_cached_document_borrowed_inner(front_matter_rows, blocks, ctx, true)
+}
+
+fn render_cached_document_borrowed_inner<'a>(
+    front_matter_rows: &'a [yaml::YamlRowModel],
+    blocks: &'a [RenderBlock],
+    ctx: &RenderContext<'_>,
+    sync_store: bool,
+) -> Element<'a, Message> {
+    if sync_store && let Some(store) = ctx.selection.as_ref() {
+        store.set_full_document_blocks(
+            SelectionSurfaceId::MarkdownViewer,
+            collect_full_document_blocks(front_matter_rows, blocks),
+        );
+    }
+
     let mut children: Vec<Element<'a, Message>> = Vec::with_capacity(2);
     if !front_matter_rows.is_empty() {
-        children.push(yaml::yaml_block_borrowed(front_matter_rows));
+        let yaml_sel = ctx
+            .selection
+            .as_ref()
+            .map(|store| (store, SelectionSurfaceId::MarkdownViewer, TextBlockId(0)));
+        children.push(yaml::yaml_block_borrowed_with_selection(
+            front_matter_rows,
+            yaml_sel,
+        ));
     }
     let mut table_index = 0usize;
+    let mut next_id = front_matter_rows.len() * 2;
     let body_items = blocks.iter().map(|block| {
         let idx = table_index;
         if matches!(block.kind, BlockKind::Table(_)) {
             table_index += 1;
         }
-        render_block_borrowed(block, idx, ctx)
+        let base_id = TextBlockId(next_id);
+        next_id += block_id_count(block);
+        render_block_borrowed_with_selection(block, idx, base_id, ctx)
     });
     children.push(
         Column::with_children(body_items)
@@ -942,6 +1178,9 @@ pub fn render_cached_document_borrowed<'a>(
 
 /// Renders pre-solved front-matter rows and blocks using zero-copy borrowing
 /// and prefix-sum viewport culling when `blocks.len() > VIRTUALIZATION_BLOCK_THRESHOLD`.
+///
+/// Populates full-document blocks on `ctx.selection` so `Ctrl+A` copies the
+/// entire document even when off-screen blocks are culled.
 #[must_use]
 pub fn render_cached_document_virtual<'a>(
     front_matter_rows: &'a [yaml::YamlRowModel],
@@ -950,8 +1189,46 @@ pub fn render_cached_document_virtual<'a>(
     scroll: ScrollSnapshot,
     ctx: &RenderContext<'_>,
 ) -> Element<'a, Message> {
+    render_cached_document_virtual_inner(front_matter_rows, blocks, height_index, scroll, ctx, true)
+}
+
+/// Variant of [`render_cached_document_virtual`] for callers that have already
+/// synced full-document blocks via [`DocumentRenderCache::sync_selection_blocks`].
+#[must_use]
+pub fn render_cached_document_virtual_presynced<'a>(
+    front_matter_rows: &'a [yaml::YamlRowModel],
+    blocks: &'a [RenderBlock],
+    height_index: &BlockHeightIndex,
+    scroll: ScrollSnapshot,
+    ctx: &RenderContext<'_>,
+) -> Element<'a, Message> {
+    render_cached_document_virtual_inner(
+        front_matter_rows,
+        blocks,
+        height_index,
+        scroll,
+        ctx,
+        false,
+    )
+}
+
+fn render_cached_document_virtual_inner<'a>(
+    front_matter_rows: &'a [yaml::YamlRowModel],
+    blocks: &'a [RenderBlock],
+    height_index: &BlockHeightIndex,
+    scroll: ScrollSnapshot,
+    ctx: &RenderContext<'_>,
+    sync_store: bool,
+) -> Element<'a, Message> {
+    if sync_store && let Some(store) = ctx.selection.as_ref() {
+        store.set_full_document_blocks(
+            SelectionSurfaceId::MarkdownViewer,
+            collect_full_document_blocks(front_matter_rows, blocks),
+        );
+    }
+
     if blocks.len() <= VIRTUALIZATION_BLOCK_THRESHOLD {
-        return render_cached_document_borrowed(front_matter_rows, blocks, ctx);
+        return render_cached_document_borrowed_inner(front_matter_rows, blocks, ctx, false);
     }
 
     let range = height_index.visible_range(scroll, DOC_OVERSCAN_PX);
@@ -961,6 +1238,11 @@ pub fn render_cached_document_virtual<'a>(
         .iter()
         .filter(|b| matches!(b.kind, BlockKind::Table(_)))
         .count();
+    let mut next_id = front_matter_rows.len() * 2
+        + blocks[..range.start]
+            .iter()
+            .map(block_id_count)
+            .sum::<usize>();
 
     let mut body_children: Vec<Element<'a, Message>> = Vec::with_capacity(range.len() + 2);
     if top_spacer > 0.0 {
@@ -971,7 +1253,11 @@ pub fn render_cached_document_virtual<'a>(
         if matches!(block.kind, BlockKind::Table(_)) {
             table_index += 1;
         }
-        body_children.push(render_block_borrowed(block, idx, ctx));
+        let base_id = TextBlockId(next_id);
+        next_id += block_id_count(block);
+        body_children.push(render_block_borrowed_with_selection(
+            block, idx, base_id, ctx,
+        ));
     }
     if bottom_spacer > 0.0 {
         body_children.push(Space::new().height(bottom_spacer).into());
@@ -979,7 +1265,14 @@ pub fn render_cached_document_virtual<'a>(
 
     let mut children: Vec<Element<'a, Message>> = Vec::with_capacity(2);
     if range.start == 0 && !front_matter_rows.is_empty() {
-        children.push(yaml::yaml_block_borrowed(front_matter_rows));
+        let yaml_sel = ctx
+            .selection
+            .as_ref()
+            .map(|store| (store, SelectionSurfaceId::MarkdownViewer, TextBlockId(0)));
+        children.push(yaml::yaml_block_borrowed_with_selection(
+            front_matter_rows,
+            yaml_sel,
+        ));
     }
     children.push(
         Column::with_children(body_children)
@@ -1607,6 +1900,8 @@ pub struct DocumentRenderCache {
     layer1_rebuilds: u64,
     layer2_rebuilds: u64,
     layer3_rebuilds: u64,
+    full_blocks_rev: u64,
+    synced_selection_rev: std::sync::Mutex<Option<u64>>,
 }
 
 impl DocumentRenderCache {
@@ -1799,6 +2094,7 @@ impl DocumentRenderCache {
         let height_index =
             BlockHeightIndex::from_blocks(&front_matter_rows, &blocks, available_width);
 
+        self.full_blocks_rev += 1;
         self.layer3 = Some(Layer3Entry {
             layer2_rev: l2_rev,
             search_term: normalized_term.map(str::to_owned),
@@ -1891,6 +2187,25 @@ impl DocumentRenderCache {
     #[must_use]
     pub fn layer3_rebuilds(&self) -> u64 {
         self.layer3_rebuilds
+    }
+
+    /// Syncs the full document's ordered selectable blocks into `store` once per
+    /// full Layer 3 rebuild so virtualized `Ctrl+A` and cross-scroll copy cover
+    /// the entire document without per-frame allocations.
+    pub fn sync_selection_blocks(&self, store: &SelectionStore) {
+        let Some(l3) = self.layer3.as_ref() else {
+            return;
+        };
+        let mut synced = self
+            .synced_selection_rev
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *synced == Some(self.full_blocks_rev) {
+            return;
+        }
+        let all_blocks = collect_full_document_blocks(&l3.front_matter_rows, &l3.blocks);
+        store.set_full_document_blocks(SelectionSurfaceId::MarkdownViewer, all_blocks);
+        *synced = Some(self.full_blocks_rev);
     }
 
     /// Number of times this cache has rebuilt its final render blocks (Layer 3).

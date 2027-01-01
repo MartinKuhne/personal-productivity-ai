@@ -18,6 +18,9 @@
 use crate::markdown::parse_yaml_to_pairs;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::Message;
+use crate::ui_iced::selectable_text::{
+    BlockSeparator, SelectionStore, SelectionSurfaceId, TextBlockId, selectable_text,
+};
 use hoarfrost::token::space;
 use hoarfrost::token::typography;
 use iced::widget::{Column, container, text};
@@ -143,11 +146,24 @@ pub fn yaml_rows_from_value(yaml: &serde_norway::Value, available_width: f32) ->
 /// An empty row list renders nothing.
 #[must_use]
 pub fn yaml_block(rows: &[YamlRowModel]) -> Element<'static, Message> {
+    yaml_block_with_selection(rows, None)
+}
+
+/// Renders the owned front-matter block, enabling key/value selection when `selection` is `Some`.
+#[must_use]
+pub fn yaml_block_with_selection(
+    rows: &[YamlRowModel],
+    selection: Option<(&SelectionStore, SelectionSurfaceId, TextBlockId)>,
+) -> Element<'static, Message> {
     let palette = Palette::fastmd_dark();
 
-    let body = rows.iter().fold(
+    let body = rows.iter().enumerate().fold(
         Column::<Message>::new().spacing(YAML_ROW_SPACING),
-        |body, row_model| body.push(yaml_row(row_model)),
+        |body, (index, row_model)| {
+            let row_sel = selection
+                .map(|(store, surface, base)| (store, surface, TextBlockId(base.0 + index * 2)));
+            body.push(yaml_row_with_selection(row_model, row_sel))
+        },
     );
 
     container(body)
@@ -163,11 +179,24 @@ pub fn yaml_block(rows: &[YamlRowModel]) -> Element<'static, Message> {
 /// `rows`.
 #[must_use]
 pub fn yaml_block_borrowed<'a>(rows: &'a [YamlRowModel]) -> Element<'a, Message> {
+    yaml_block_borrowed_with_selection(rows, None)
+}
+
+/// Renders the front-matter block borrowing from `rows`, enabling key/value selection when `selection` is `Some`.
+#[must_use]
+pub fn yaml_block_borrowed_with_selection<'a>(
+    rows: &'a [YamlRowModel],
+    selection: Option<(&SelectionStore, SelectionSurfaceId, TextBlockId)>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
 
-    let body = rows.iter().fold(
+    let body = rows.iter().enumerate().fold(
         Column::<Message>::new().spacing(YAML_ROW_SPACING),
-        |body, row_model| body.push(yaml_row_borrowed(row_model)),
+        |body, (index, row_model)| {
+            let row_sel = selection
+                .map(|(store, surface, base)| (store, surface, TextBlockId(base.0 + index * 2)));
+            body.push(yaml_row_borrowed_with_selection(row_model, row_sel))
+        },
     );
 
     container(body)
@@ -183,22 +212,58 @@ pub fn yaml_block_borrowed<'a>(rows: &'a [YamlRowModel]) -> Element<'a, Message>
 /// `model`.
 #[must_use]
 pub fn yaml_row_borrowed<'a>(model: &'a YamlRowModel) -> Element<'a, Message> {
+    yaml_row_borrowed_with_selection(model, None)
+}
+
+/// Renders one front-matter row borrowing from `model`, attaching key (`Tab`) and value (`Line`) selection blocks when `selection` is `Some`.
+#[must_use]
+pub fn yaml_row_borrowed_with_selection<'a>(
+    model: &'a YamlRowModel,
+    selection: Option<(&SelectionStore, SelectionSurfaceId, TextBlockId)>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
 
-    let key = text(model.key.as_str())
-        .size(YAML_ROW_SIZE)
-        .line_height(typography::BODY.iced_line_height())
-        .color(palette.accent_text_soft)
-        .width(Length::Fixed(model.key_width.max(0.0)));
+    let key: Element<'a, Message> = match selection {
+        Some((store, surface, base_id)) => selectable_text(model.key.as_str())
+            .size(YAML_ROW_SIZE)
+            .line_height(typography::BODY.iced_line_height())
+            .color(palette.accent_text_soft)
+            .width(Length::Fixed(model.key_width.max(0.0)))
+            .block_id(base_id)
+            .separator(BlockSeparator::Tab)
+            .surface(surface)
+            .store(store.clone())
+            .into(),
+        None => text(model.key.as_str())
+            .size(YAML_ROW_SIZE)
+            .line_height(typography::BODY.iced_line_height())
+            .color(palette.accent_text_soft)
+            .width(Length::Fixed(model.key_width.max(0.0)))
+            .into(),
+    };
 
-    let value = text(model.value.as_str())
-        .size(YAML_ROW_SIZE)
-        .line_height(typography::BODY.iced_line_height())
-        .color(palette.text_value)
-        .width(Length::Fixed(model.value_width.max(0.0)))
-        .wrapping(iced::widget::text::Wrapping::Word);
+    let value: Element<'a, Message> = match selection {
+        Some((store, surface, base_id)) => selectable_text(model.value.as_str())
+            .size(YAML_ROW_SIZE)
+            .line_height(typography::BODY.iced_line_height())
+            .color(palette.text_value)
+            .width(Length::Fixed(model.value_width.max(0.0)))
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .block_id(TextBlockId(base_id.0 + 1))
+            .separator(BlockSeparator::Line)
+            .surface(surface)
+            .store(store.clone())
+            .into(),
+        None => text(model.value.as_str())
+            .size(YAML_ROW_SIZE)
+            .line_height(typography::BODY.iced_line_height())
+            .color(palette.text_value)
+            .width(Length::Fixed(model.value_width.max(0.0)))
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+    };
 
-    let cells = iced::widget::Row::with_children(vec![key.into(), value.into()])
+    let cells = iced::widget::Row::with_children(vec![key, value])
         .spacing(YAML_COLUMN_GAP)
         .align_y(Alignment::Start);
 
@@ -216,22 +281,58 @@ pub fn yaml_row_borrowed<'a>(model: &'a YamlRowModel) -> Element<'a, Message> {
 /// Renders one front-matter row: strong key cell, wrapping value cell.
 #[must_use]
 pub fn yaml_row(model: &YamlRowModel) -> Element<'static, Message> {
+    yaml_row_with_selection(model, None)
+}
+
+/// Renders one owned front-matter row, attaching key (`Tab`) and value (`Line`) selection blocks when `selection` is `Some`.
+#[must_use]
+pub fn yaml_row_with_selection(
+    model: &YamlRowModel,
+    selection: Option<(&SelectionStore, SelectionSurfaceId, TextBlockId)>,
+) -> Element<'static, Message> {
     let palette = Palette::fastmd_dark();
 
-    let key = text(model.key.clone())
-        .size(YAML_ROW_SIZE)
-        .line_height(typography::BODY.iced_line_height())
-        .color(palette.accent_text_soft)
-        .width(Length::Fixed(model.key_width.max(0.0)));
+    let key: Element<'static, Message> = match selection {
+        Some((store, surface, base_id)) => selectable_text(model.key.clone())
+            .size(YAML_ROW_SIZE)
+            .line_height(typography::BODY.iced_line_height())
+            .color(palette.accent_text_soft)
+            .width(Length::Fixed(model.key_width.max(0.0)))
+            .block_id(base_id)
+            .separator(BlockSeparator::Tab)
+            .surface(surface)
+            .store(store.clone())
+            .into(),
+        None => text(model.key.clone())
+            .size(YAML_ROW_SIZE)
+            .line_height(typography::BODY.iced_line_height())
+            .color(palette.accent_text_soft)
+            .width(Length::Fixed(model.key_width.max(0.0)))
+            .into(),
+    };
 
-    let value = text(model.value.clone())
-        .size(YAML_ROW_SIZE)
-        .line_height(typography::BODY.iced_line_height())
-        .color(palette.text_value)
-        .width(Length::Fixed(model.value_width.max(0.0)))
-        .wrapping(iced::widget::text::Wrapping::Word);
+    let value: Element<'static, Message> = match selection {
+        Some((store, surface, base_id)) => selectable_text(model.value.clone())
+            .size(YAML_ROW_SIZE)
+            .line_height(typography::BODY.iced_line_height())
+            .color(palette.text_value)
+            .width(Length::Fixed(model.value_width.max(0.0)))
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .block_id(TextBlockId(base_id.0 + 1))
+            .separator(BlockSeparator::Line)
+            .surface(surface)
+            .store(store.clone())
+            .into(),
+        None => text(model.value.clone())
+            .size(YAML_ROW_SIZE)
+            .line_height(typography::BODY.iced_line_height())
+            .color(palette.text_value)
+            .width(Length::Fixed(model.value_width.max(0.0)))
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+    };
 
-    let cells = iced::widget::Row::with_children(vec![key.into(), value.into()])
+    let cells = iced::widget::Row::with_children(vec![key, value])
         .spacing(YAML_COLUMN_GAP)
         .align_y(Alignment::Start);
 

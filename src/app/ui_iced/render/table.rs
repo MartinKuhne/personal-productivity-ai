@@ -70,13 +70,16 @@
 //!
 //! Unit tests live in the sibling `table_tests.rs` sidecar.
 
-use super::inline::{BODY_SIZE, SpanModel, spans_from_inline};
+use super::inline::{BODY_SIZE, SelectionTarget, SpanModel, spans_from_inline};
 use super::sticky_scroll::StickyHorizontalScroll;
 use crate::markdown::model::InlineElem;
 use crate::markdown::table_layout::TableLayout;
 use crate::markdown::table_width::DeficitStrategy;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::Message;
+use crate::ui_iced::selectable_text::{
+    BlockSeparator, SelectionStore, SelectionSurfaceId, TextBlockId, selectable_text,
+};
 use crate::ui_iced::table_width::{
     CELL_PADDING_X, CELL_PADDING_Y, IcedTextMeasurer, TablePadding, column_length, column_widths,
     solve_table_layout,
@@ -260,6 +263,27 @@ pub fn table_scroll_id(table_index: usize) -> iced::widget::Id {
     iced::widget::Id::from(format!("md_table_hscroll_{table_index}"))
 }
 
+/// Separator emitted after cell `(col_index, col_count)`: tabs between cells, newline at row end.
+#[must_use]
+pub const fn cell_separator(col_index: usize, col_count: usize) -> BlockSeparator {
+    if col_index + 1 < col_count {
+        BlockSeparator::Tab
+    } else {
+        BlockSeparator::Line
+    }
+}
+
+/// Global [`TextBlockId`] for cell `(row_index, col_index)` inside a table starting at `base_id`.
+#[must_use]
+pub const fn cell_block_id(
+    base_id: TextBlockId,
+    row_index: usize,
+    col_index: usize,
+    col_count: usize,
+) -> TextBlockId {
+    TextBlockId(base_id.0 + row_index * col_count + col_index)
+}
+
 /// Renders a solved table borrowing all header and body cells directly from
 /// `model` — passing lightweight `0..body_rows.len()` row indices into
 /// `iced::widget::table` so no row or cell data is cloned per frame.
@@ -270,9 +294,19 @@ pub fn table_widget_borrowed<'a>(
     model: &'a TableModel,
     table_index: usize,
 ) -> Element<'a, Message> {
+    table_widget_borrowed_with_selection(model, table_index, None)
+}
+
+/// Renders a solved table borrowing from `model`, enabling cell-level selection when `selection` is `Some`.
+#[must_use]
+pub fn table_widget_borrowed_with_selection<'a>(
+    model: &'a TableModel,
+    table_index: usize,
+    selection: Option<(&SelectionStore, SelectionSurfaceId, TextBlockId)>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
 
-    let grid = grid_element_borrowed(model);
+    let grid = grid_element_borrowed(model, selection);
     let framed: Element<'a, Message> = match grid {
         Some(grid) if model.needs_horizontal_scroll => StickyHorizontalScroll::new(grid, palette)
             .id(table_scroll_id(table_index))
@@ -300,22 +334,45 @@ pub fn table_widget_borrowed<'a>(
 
 /// Builds a zero-copy iced `Table` using lightweight `usize` row indices and
 /// borrowing `&'a TableModel` directly inside column closures.
-fn grid_element_borrowed<'a>(model: &'a TableModel) -> Option<Element<'a, Message>> {
-    if model.column_count() == 0 {
+fn grid_element_borrowed<'a>(
+    model: &'a TableModel,
+    selection: Option<(&SelectionStore, SelectionSurfaceId, TextBlockId)>,
+) -> Option<Element<'a, Message>> {
+    let col_count = model.column_count();
+    if col_count == 0 {
         return None;
     }
 
     let body_rows = model.body_rows();
-    let columns = (0..model.column_count())
+    let columns = (0..col_count)
         .map(|col_index| {
             let width = column_length(model.column_widths.get(col_index).copied().unwrap_or(0.0));
             let header = model.header_row().and_then(|row| row.get(col_index));
+            let sep = cell_separator(col_index, col_count);
+            let header_target = selection.map(|(store, surface, base_id)| {
+                SelectionTarget::new(
+                    store,
+                    surface,
+                    cell_block_id(base_id, 0, col_index, col_count),
+                    sep,
+                )
+            });
+            let row_sel =
+                selection.map(|(store, surface, base_id)| (store.clone(), surface, base_id));
             table::column(
-                cell_element_borrowed(header, false, width),
+                cell_element_borrowed_with_selection(header, false, width, header_target),
                 move |row_index: usize| {
                     let striped = TableModel::is_striped(row_index);
                     let cell = body_rows.get(row_index).and_then(|row| row.get(col_index));
-                    cell_element_borrowed(cell, striped, width)
+                    let target = row_sel.as_ref().map(|(store, surface, base_id)| {
+                        SelectionTarget::new(
+                            store,
+                            *surface,
+                            cell_block_id(*base_id, row_index + 1, col_index, col_count),
+                            sep,
+                        )
+                    });
+                    cell_element_borrowed_with_selection(cell, striped, width, target)
                 },
             )
             .width(width)
@@ -343,13 +400,35 @@ pub fn cell_element_borrowed<'a>(
     striped: bool,
     column: Length,
 ) -> Element<'a, Message> {
+    cell_element_borrowed_with_selection(cell, striped, column, None)
+}
+
+/// Renders one cell borrowing spans directly from `cell`, enabling selection when `target` is `Some`.
+#[must_use]
+pub fn cell_element_borrowed_with_selection<'a>(
+    cell: Option<&'a TableCellModel>,
+    striped: bool,
+    column: Length,
+    target: Option<SelectionTarget<'_>>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
     let spans: &'a [SpanModel] = cell.map_or(&[][..], |cell| cell.spans.as_slice());
 
     let content: Element<'a, Message> = if spans.is_empty() {
-        text("").size(BODY_SIZE).into()
+        match target {
+            Some(target) => selectable_text("")
+                .size(BODY_SIZE)
+                .line_height(typography::BODY.iced_line_height())
+                .width(Length::Fill)
+                .block_id(target.block_id)
+                .separator(target.separator)
+                .surface(target.surface)
+                .store(target.store.clone())
+                .into(),
+            None => text("").size(BODY_SIZE).into(),
+        }
     } else {
-        super::inline::rich_text_element_borrowed(spans, None)
+        super::inline::rich_text_element_borrowed_with_selection(spans, None, target)
     };
 
     container(content)
@@ -374,9 +453,18 @@ pub fn cell_element_borrowed<'a>(
 /// overflow fallback for a table that cannot fit.
 #[must_use]
 pub fn table_widget(model: &TableModel) -> Element<'static, Message> {
+    table_widget_with_selection(model, None)
+}
+
+/// Renders an owned solved table, enabling cell-level selection when `selection` is `Some`.
+#[must_use]
+pub fn table_widget_with_selection(
+    model: &TableModel,
+    selection: Option<(&SelectionStore, SelectionSurfaceId, TextBlockId)>,
+) -> Element<'static, Message> {
     let palette = Palette::fastmd_dark();
 
-    let grid = grid_element(model);
+    let grid = grid_element(model, selection);
     let framed: Element<'static, Message> = match grid {
         // Use `StickyHorizontalScroll` so the horizontal scrollbar stays pinned
         // to the bottom edge of the visible viewport even when a tall table's
@@ -412,12 +500,16 @@ pub fn table_widget(model: &TableModel) -> Element<'static, Message> {
 ///
 /// Every column is pinned to its solved width **and every cell is pinned to
 /// the same `Length`** — see the module docs for why the two must agree.
-fn grid_element(model: &TableModel) -> Option<Element<'static, Message>> {
-    if model.column_count() == 0 {
+fn grid_element(
+    model: &TableModel,
+    selection: Option<(&SelectionStore, SelectionSurfaceId, TextBlockId)>,
+) -> Option<Element<'static, Message>> {
+    let col_count = model.column_count();
+    if col_count == 0 {
         return None;
     }
 
-    let columns = (0..model.column_count())
+    let columns = (0..col_count)
         .map(|index| {
             let width = column_length(model.column_widths.get(index).copied().unwrap_or(0.0));
             let header = model
@@ -429,11 +521,30 @@ fn grid_element(model: &TableModel) -> Option<Element<'static, Message>> {
                     width: 0.0,
                     is_header: true,
                 });
+            let sep = cell_separator(index, col_count);
+            let header_target = selection.map(|(store, surface, base_id)| {
+                SelectionTarget::new(
+                    store,
+                    surface,
+                    cell_block_id(base_id, 0, index, col_count),
+                    sep,
+                )
+            });
+            let row_sel =
+                selection.map(|(store, surface, base_id)| (store.clone(), surface, base_id));
             table::column(
-                cell_element(Some(&header), false, width),
+                cell_element_with_selection(Some(&header), false, width, header_target),
                 move |row: TableRowData| {
                     let striped = TableModel::is_striped(row.index);
-                    cell_element(row.cells.get(index), striped, width)
+                    let target = row_sel.as_ref().map(|(store, surface, base_id)| {
+                        SelectionTarget::new(
+                            store,
+                            *surface,
+                            cell_block_id(*base_id, row.index + 1, index, col_count),
+                            sep,
+                        )
+                    });
+                    cell_element_with_selection(row.cells.get(index), striped, width, target)
                 },
             )
             .width(width)
@@ -483,13 +594,37 @@ pub fn cell_element(
     striped: bool,
     column: Length,
 ) -> Element<'static, Message> {
+    cell_element_with_selection(cell, striped, column, None)
+}
+
+/// Renders one owned cell, enabling selection when `target` is `Some`.
+///
+/// Preserves the pinned `width(column)` wrapper required to avoid defect #17.
+#[must_use]
+pub fn cell_element_with_selection(
+    cell: Option<&TableCellModel>,
+    striped: bool,
+    column: Length,
+    target: Option<SelectionTarget<'_>>,
+) -> Element<'static, Message> {
     let palette = Palette::fastmd_dark();
     let spans: &[SpanModel] = cell.map_or(&[][..], |cell| cell.spans.as_slice());
 
     let content: Element<'static, Message> = if spans.is_empty() {
-        text(String::new()).size(BODY_SIZE).into()
+        match target {
+            Some(target) => selectable_text(String::new())
+                .size(BODY_SIZE)
+                .line_height(typography::BODY.iced_line_height())
+                .width(Length::Fill)
+                .block_id(target.block_id)
+                .separator(target.separator)
+                .surface(target.surface)
+                .store(target.store.clone())
+                .into(),
+            None => text(String::new()).size(BODY_SIZE).into(),
+        }
     } else {
-        super::inline::rich_text_element(spans, None)
+        super::inline::rich_text_element_with_selection(spans, None, target)
     };
 
     container(content)
