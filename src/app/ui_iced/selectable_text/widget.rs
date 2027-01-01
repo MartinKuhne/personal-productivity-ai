@@ -609,9 +609,41 @@ impl SelectionStore {
             return false;
         };
         if drag.surface != surface {
+            inner.drag = Some(drag);
             return false;
         }
         let fire_link = !drag.dragging && block.is_some() && drag.pending_link_block == block;
+        if fire_link {
+            inner.selection = None;
+        }
+        fire_link
+    }
+
+    /// Completes a pointer release for a specific child `block` without stealing
+    /// a pending link press owned by a sibling block on the same surface.
+    fn finish_press_for_block(
+        &self,
+        surface: SelectionSurfaceId,
+        block: TextBlockId,
+        is_link_block: bool,
+    ) -> bool {
+        let mut inner = self.lock();
+        let Some(drag) = inner.drag.as_ref() else {
+            return false;
+        };
+        if drag.surface != surface {
+            return false;
+        }
+        if !drag.dragging
+            && let Some(link_block) = drag.pending_link_block
+            && link_block != block
+        {
+            return false;
+        }
+        let Some(drag) = inner.drag.take() else {
+            return false;
+        };
+        let fire_link = !drag.dragging && is_link_block && drag.pending_link_block == Some(block);
         if fire_link {
             inner.selection = None;
         }
@@ -1179,7 +1211,7 @@ where
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 let pressed_span = state.span_pressed.take();
                 let is_link_block = pressed_span.is_some();
-                let fire_link = store.finish_press(surface, is_link_block.then_some(block_id));
+                let fire_link = store.finish_press_for_block(surface, block_id, is_link_block);
                 if fire_link
                     && let Some(on_link_click) = &self.on_link_click
                     && let Some(span) = pressed_span
@@ -1642,7 +1674,7 @@ where
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                let _ = store.finish_press(surface, None);
+                let _ = store.finish_press_for_block(surface, block_id, false);
                 shell.request_redraw();
             }
             _ => {}

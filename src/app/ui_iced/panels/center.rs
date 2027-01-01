@@ -669,9 +669,10 @@ pub fn center_panel_rendered_virtual<'a>(
     center_panel_rendered_virtual_with_selection(view_model, document, None, on_scroll)
 }
 
-/// Zero-copy virtualized center panel wrapped in a [`SelectableScope`] when
-/// `selection` is `Some`, enabling cross-block drag selection, `Ctrl+C`,
-/// `Ctrl+A`, and right-click context menus on the read-only Markdown viewer.
+/// Zero-copy virtualized center panel wrapped in a
+/// [`crate::ui_iced::selectable_text::SelectableScope`] when `selection` is
+/// `Some`, enabling cross-block drag selection, `Ctrl+C`, `Ctrl+A`, and
+/// right-click context menus on the read-only Markdown viewer.
 pub fn center_panel_rendered_virtual_with_selection<'a>(
     view_model: &'a CenterPanelViewModel,
     document: Option<iced::Element<'a, Message>>,

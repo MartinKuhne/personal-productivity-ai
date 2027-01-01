@@ -2,15 +2,22 @@
 //!
 //! This bounded subsystem provides:
 //!
-//! - [`model`] — pure text-selection model, UTF-8-safe word/line bounds,
-//!   multi-block extraction, single-line paste normalization, and
-//!   grapheme-safe prompt slicing/splicing.
-//! - [`widget`] — zero-message live selection store ([`SelectionStore`]),
-//!   selectable rich/plain text widgets ([`SelectableRich`],
-//!   [`SelectableText`]), and surface coordinator ([`SelectableScope`]).
-//! - [`prompt_clipboard`] — [`NormalizedClipboard`] decorator and
-//!   [`PromptInputWrapper`] for single-line prompt paste normalization and
-//!   right-click context-menu state capture.
+//! - [`crate::ui_iced::selectable_text::model`] — pure text-selection model,
+//!   UTF-8-safe word/line bounds, multi-block extraction, single-line paste
+//!   normalization, and grapheme-safe prompt slicing/splicing.
+//! - [`crate::ui_iced::selectable_text::widget`] — zero-message live selection
+//!   store ([`crate::ui_iced::selectable_text::SelectionStore`]), selectable
+//!   rich/plain text widgets
+//!   ([`crate::ui_iced::selectable_text::SelectableRich`],
+//!   [`crate::ui_iced::selectable_text::SelectableText`]), and surface
+//!   coordinator ([`crate::ui_iced::selectable_text::SelectableScope`]).
+//! - [`crate::ui_iced::selectable_text::prompt_clipboard`] —
+//!   [`crate::ui_iced::selectable_text::NormalizedClipboard`] decorator and
+//!   [`crate::ui_iced::selectable_text::PromptInputWrapper`] for single-line
+//!   prompt paste normalization and right-click context-menu state capture.
+
+#[cfg(test)]
+mod integration_tests;
 
 pub mod model;
 pub mod prompt_clipboard;

@@ -120,7 +120,10 @@ fn base_bands(state: &AppState) -> iced::Element<'_, Message> {
             &state.panes,
             || left_panel(&state.models.left),
             || center_body(state),
-            || agent_panel_with_selection(&state.models.agent, state.overlay.text_selection.clone()),
+            || agent_panel_with_selection(
+                &state.models.agent,
+                state.overlay.text_selection.clone()
+            ),
             |event| Message::Layout(LayoutMessage::PaneResized(event)),
         ))
         .width(Length::Fill)

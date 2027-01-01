@@ -104,11 +104,15 @@ fn agent_panel_with_selection_separates_status_and_transcript_surfaces() {
     })]);
 
     assert!(store.select_all(SelectionSurfaceId::AgentContext));
-    let expected_status = format!("{}Streaming", strings::AGENT_STATUS_PREFIX);
+    let expected_context = format!(
+        "{}Streaming\n{}",
+        strings::AGENT_STATUS_PREFIX,
+        vm.prompt_prefix
+    );
     assert_eq!(
         store.selected_text(SelectionSurfaceId::AgentContext),
-        Some(expected_status),
-        "status line must register on AgentContext with TextBlockId(0)"
+        Some(expected_context),
+        "status line (TextBlockId(0)) and prompt prefix (TextBlockId(1)) must register on AgentContext"
     );
 
     assert!(store.select_all(SelectionSurfaceId::AgentTranscript));
