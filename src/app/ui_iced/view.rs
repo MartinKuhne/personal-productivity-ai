@@ -36,7 +36,7 @@ use crate::markdown::parse_markdown_to_events;
 use crate::markdown::table_width::DeficitStrategy;
 use crate::ui::theme::Palette;
 use crate::ui_iced::about::about_card;
-use crate::ui_iced::agent::agent_panel;
+use crate::ui_iced::agent::agent_panel_with_selection;
 use crate::ui_iced::app::{AppState, OverlayLayer, TooltipId, band1_order};
 use crate::ui_iced::batch_dialog::{BatchDialogViewModel, batch_modal};
 use crate::ui_iced::dialogs::dialog_card;
@@ -120,7 +120,7 @@ fn base_bands(state: &AppState) -> iced::Element<'_, Message> {
             &state.panes,
             || left_panel(&state.models.left),
             || center_body(state),
-            || agent_panel(&state.models.agent),
+            || agent_panel_with_selection(&state.models.agent, state.overlay.text_selection.clone()),
             |event| Message::Layout(LayoutMessage::PaneResized(event)),
         ))
         .width(Length::Fill)
