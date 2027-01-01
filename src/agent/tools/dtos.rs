@@ -180,7 +180,7 @@ pub struct WebFetchInput {
     #[schemars(description = strings::FIELD_WEB_FETCH_INPUT_FORCE_REFETCH)]
     #[serde(default)]
     pub force_refetch: bool,
-    #[schemars(description = strings::FIELD_CURSOR_DESCRIPTION)]
+    #[schemars(description = strings::FIELD_WEB_FETCH_INPUT_CURSOR)]
     #[serde(default)]
     pub cursor: Option<String>,
 }

@@ -70,7 +70,7 @@ pub fn tool_web_delegate(
             // injection can drive (it runs many fetches in one
             // session).
             "content": format!(
-                "{SECURITY_HEADER}\n\nYou are a web research delegate. Use the web_search and web_fetch tools to execute the user's instruction. Gather information and return a concise, accurate summary. Do not converse, just output the final summarized answer."
+                "{SECURITY_HEADER}\n\nYou are a web research delegate. Use the web_search and web_fetch tools to execute the user's instruction. Fetch each URL at most once; to read more lines of a page, send only its `cursor`, never the same `url` again. Stop fetching as soon as you have the requested facts, and return a concise, accurate summary. Do not converse, just output the final summarized answer."
             )
         }),
         serde_json::json!({

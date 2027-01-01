@@ -100,3 +100,55 @@ fn registered_clones_descriptor() {
     assert_eq!(r.descriptor.name, "web_delegate");
     assert_eq!(r.executor.descriptor().name, "web_delegate");
 }
+
+#[test]
+fn web_fetch_description_prevents_repeated_fetches() {
+    let desc = WebFetchTool.descriptor().description.as_ref();
+    assert!(
+        desc.contains("send ONLY `cursor` unchanged and omit `url`"),
+        "description must direct cursor-only pagination: {desc}"
+    );
+    assert!(
+        desc.contains("Do NOT send the same `url` again without `cursor`"),
+        "description must warn against restarting at page 1: {desc}"
+    );
+    assert!(
+        desc.contains("no `cursor`, you have all pages; do NOT call again"),
+        "description must state stop condition when cursor is absent: {desc}"
+    );
+    assert!(
+        desc.contains("Stop reading pages as soon as you have the facts you need"),
+        "description must tell the LLM to stop once facts are gathered: {desc}"
+    );
+    assert!(
+        !desc.contains("other search parameters"),
+        "web_fetch description must not mention search parameters: {desc}"
+    );
+}
+
+#[test]
+fn web_fetch_schema_fields_guide_anti_repeat_fetching() {
+    let schema = &WebFetchTool.descriptor().parameters_schema;
+    let props = schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("properties must be an object");
+
+    let url_desc = props["url"]["description"]
+        .as_str()
+        .expect("url description must be a string");
+    assert!(url_desc.contains("Omit `url` when sending `cursor`"));
+    assert!(url_desc.contains("Do NOT re-send a URL you already fetched"));
+
+    let cursor_desc = props["cursor"]["description"]
+        .as_str()
+        .expect("cursor description must be a string");
+    assert!(cursor_desc.contains("send ONLY this `cursor` value unchanged and omit `url`"));
+    assert!(!cursor_desc.contains("other search parameters"));
+
+    let force_desc = props["force_refetch"]["description"]
+        .as_str()
+        .expect("force_refetch description must be a string");
+    assert!(force_desc.contains("Do NOT use this to paginate or re-read"));
+    assert!(force_desc.contains("live refresh"));
+}
