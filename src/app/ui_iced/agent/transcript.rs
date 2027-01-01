@@ -50,6 +50,8 @@
 //!
 //! Unit tests live in the sibling `transcript_tests.rs` sidecar.
 
+use std::cell::Cell;
+
 use hoarfrost::token::typography::{self, TypeRung};
 use hoarfrost::token::{shape, space};
 use hoarfrost::widget::button::ButtonVariant;
@@ -60,7 +62,11 @@ use iced::{Alignment, Element, Length};
 use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::logs;
-use crate::ui_iced::message::{AgentMessage, Message, RenderMessage};
+use crate::ui_iced::message::{AgentMessage, Message, RenderMessage, SelectionMessage};
+use crate::ui_iced::selectable_text::{
+    BlockSeparator, SelectionStore, SelectionSurfaceId, TextBlockId, selectable_rich,
+    selectable_scope, selectable_text,
+};
 
 use super::panel_state::{AgentPanelViewModel, TranscriptTurn};
 
@@ -248,33 +254,311 @@ pub fn markdown_settings() -> iced::widget::markdown::Settings {
     }
 }
 
-/// Renders pre-parsed Markdown items through the built-in Markdown widget.
+/// Custom [`iced::widget::markdown::Viewer`] emitting selectable rich text
+/// blocks backed by a shared [`SelectionStore`] and monotonic [`TextBlockId`]
+/// counter.
+///
+/// Recursive structures (`unordered_list`, `ordered_list`, `quote`, `table`)
+/// delegate back through `iced::widget::markdown` using `self`, so nested
+/// lists, blockquotes, and table cells are all selectable and copyable while
+/// preserving [`markdown_settings`] sizes and [`markdown_style`] chips/links.
+pub struct SelectableMarkdownViewer {
+    surface: SelectionSurfaceId,
+    store: SelectionStore,
+    next_block_id: Cell<usize>,
+    table_state: Cell<Option<(usize, usize)>>,
+}
+
+impl SelectableMarkdownViewer {
+    /// Creates a viewer targeting `surface`, backed by `store` and starting
+    /// monotonic [`TextBlockId`] allocation at `initial_block_id`.
+    #[must_use]
+    pub fn new(
+        surface: SelectionSurfaceId,
+        store: SelectionStore,
+        initial_block_id: usize,
+    ) -> Self {
+        Self {
+            surface,
+            store,
+            next_block_id: Cell::new(initial_block_id),
+            table_state: Cell::new(None),
+        }
+    }
+
+    /// Returns the next unallocated block id after rendering items through
+    /// this viewer.
+    #[must_use]
+    pub fn next_block_id(&self) -> usize {
+        self.next_block_id.get()
+    }
+
+    fn next_id(&self) -> TextBlockId {
+        alloc_block_id(&self.next_block_id)
+    }
+
+    fn take_block_separator(&self) -> BlockSeparator {
+        match self.table_state.get() {
+            None => BlockSeparator::Paragraph,
+            Some((num_cols, idx)) => {
+                self.table_state.set(Some((num_cols, idx + 1)));
+                if num_cols <= 1 || (idx + 1) % num_cols == 0 {
+                    BlockSeparator::Line
+                } else {
+                    BlockSeparator::Tab
+                }
+            }
+        }
+    }
+}
+
+fn alloc_block_id(next_block_id: &Cell<usize>) -> TextBlockId {
+    let id = next_block_id.get();
+    next_block_id.set(id + 1);
+    TextBlockId(id)
+}
+
+fn heading_metrics(
+    settings: iced::widget::markdown::Settings,
+    level: &iced::widget::markdown::HeadingLevel,
+) -> (iced::Pixels, iced::widget::text::LineHeight) {
+    use iced::widget::markdown::HeadingLevel;
+    match level {
+        HeadingLevel::H1 => (settings.h1_size, typography::TITLE_LG.iced_line_height()),
+        HeadingLevel::H2 => (settings.h2_size, typography::TITLE_MD.iced_line_height()),
+        HeadingLevel::H3 => (settings.h3_size, typography::TITLE_SM.iced_line_height()),
+        HeadingLevel::H4 => (settings.h4_size, typography::BODY.iced_line_height()),
+        HeadingLevel::H5 => (settings.h5_size, typography::CAPTION.iced_line_height()),
+        HeadingLevel::H6 => (settings.h6_size, typography::CAPTION.iced_line_height()),
+    }
+}
+
+impl<'a> iced::widget::markdown::Viewer<'a, Message, iced::Theme, iced::Renderer>
+    for SelectableMarkdownViewer
+{
+    fn on_link_click(url: iced::widget::markdown::Uri) -> Message {
+        link_activated_message(url)
+    }
+
+    fn image(
+        &self,
+        settings: iced::widget::markdown::Settings,
+        _url: &'a iced::widget::markdown::Uri,
+        _title: &'a str,
+        alt: &iced::widget::markdown::Text,
+    ) -> Element<'a, Message, iced::Theme, iced::Renderer> {
+        let block_id = self.next_id();
+        let separator = self.take_block_separator();
+        container(
+            selectable_rich(alt.spans(settings.style))
+                .size(settings.text_size)
+                .line_height(TRANSCRIPT_RUNG.iced_line_height())
+                .on_link_click(Self::on_link_click)
+                .block_id(block_id)
+                .separator(separator)
+                .surface(self.surface)
+                .store(self.store.clone()),
+        )
+        .padding(settings.spacing.0)
+        .class(<iced::Theme as iced::widget::markdown::Catalog>::code_block())
+        .into()
+    }
+
+    fn heading(
+        &self,
+        settings: iced::widget::markdown::Settings,
+        level: &'a iced::widget::markdown::HeadingLevel,
+        text: &'a iced::widget::markdown::Text,
+        index: usize,
+    ) -> Element<'a, Message, iced::Theme, iced::Renderer> {
+        let (size, line_height) = heading_metrics(settings, level);
+        let block_id = self.next_id();
+        let separator = self.take_block_separator();
+        container(
+            selectable_rich(text.spans(settings.style))
+                .on_link_click(Self::on_link_click)
+                .size(size)
+                .line_height(line_height)
+                .block_id(block_id)
+                .separator(separator)
+                .surface(self.surface)
+                .store(self.store.clone()),
+        )
+        .padding(iced::padding::top(if index > 0 {
+            settings.text_size / 2.0
+        } else {
+            iced::Pixels::ZERO
+        }))
+        .into()
+    }
+
+    fn paragraph(
+        &self,
+        settings: iced::widget::markdown::Settings,
+        text: &iced::widget::markdown::Text,
+    ) -> Element<'a, Message, iced::Theme, iced::Renderer> {
+        let block_id = self.next_id();
+        let separator = self.take_block_separator();
+        selectable_rich(text.spans(settings.style))
+            .size(settings.text_size)
+            .line_height(TRANSCRIPT_RUNG.iced_line_height())
+            .on_link_click(Self::on_link_click)
+            .block_id(block_id)
+            .separator(separator)
+            .surface(self.surface)
+            .store(self.store.clone())
+            .into()
+    }
+
+    fn code_block(
+        &self,
+        settings: iced::widget::markdown::Settings,
+        _language: Option<&'a str>,
+        _code: &'a str,
+        lines: &'a [iced::widget::markdown::Text],
+    ) -> Element<'a, Message, iced::Theme, iced::Renderer> {
+        let code_line_height = crate::ui_iced::render::code::CODE_RUNG.iced_line_height();
+        let last_idx = lines.len().saturating_sub(1);
+        let trailing_sep = if lines.is_empty() {
+            BlockSeparator::Paragraph
+        } else {
+            self.take_block_separator()
+        };
+        let line_elements: Vec<Element<'a, Message, iced::Theme, iced::Renderer>> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let block_id = self.next_id();
+                let separator = if i < last_idx {
+                    BlockSeparator::Line
+                } else {
+                    trailing_sep
+                };
+                selectable_rich(line.spans(settings.style))
+                    .on_link_click(Self::on_link_click)
+                    .font(settings.style.code_block_font)
+                    .size(settings.code_size)
+                    .line_height(code_line_height)
+                    .block_id(block_id)
+                    .separator(separator)
+                    .surface(self.surface)
+                    .store(self.store.clone())
+                    .into()
+            })
+            .collect();
+
+        container(
+            scrollable(container(Column::with_children(line_elements)).padding(settings.code_size))
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::default()
+                        .width(settings.code_size / 2)
+                        .scroller_width(settings.code_size / 2),
+                )),
+        )
+        .width(Length::Fill)
+        .padding(settings.code_size / 4)
+        .class(<iced::Theme as iced::widget::markdown::Catalog>::code_block())
+        .into()
+    }
+
+    fn unordered_list(
+        &self,
+        settings: iced::widget::markdown::Settings,
+        bullets: &'a [iced::widget::markdown::Bullet],
+    ) -> Element<'a, Message, iced::Theme, iced::Renderer> {
+        iced::widget::markdown::unordered_list(self, settings, bullets)
+    }
+
+    fn ordered_list(
+        &self,
+        settings: iced::widget::markdown::Settings,
+        start: u64,
+        bullets: &'a [iced::widget::markdown::Bullet],
+    ) -> Element<'a, Message, iced::Theme, iced::Renderer> {
+        iced::widget::markdown::ordered_list(self, settings, start, bullets)
+    }
+
+    fn quote(
+        &self,
+        settings: iced::widget::markdown::Settings,
+        contents: &'a [iced::widget::markdown::Item],
+    ) -> Element<'a, Message, iced::Theme, iced::Renderer> {
+        iced::widget::markdown::quote(self, settings, contents)
+    }
+
+    fn table(
+        &self,
+        settings: iced::widget::markdown::Settings,
+        columns: &'a [iced::widget::markdown::Column],
+        rows: &'a [iced::widget::markdown::Row],
+    ) -> Element<'a, Message, iced::Theme, iced::Renderer> {
+        let prev = self.table_state.get();
+        self.table_state.set(Some((columns.len(), 0)));
+        let element = iced::widget::markdown::table(self, settings, columns, rows);
+        self.table_state.set(prev);
+        element
+    }
+}
+
+/// Renders pre-parsed Markdown items through [`SelectableMarkdownViewer`]
+/// using the supplied [`SelectionStore`] and monotonic `next_block_id`
+/// counter.
+///
+/// Link clicks emit [`link_activated_message`].
+#[must_use]
+pub fn render_markdown_items_with_selection<'a>(
+    items: &'a [iced::widget::markdown::Item],
+    selection: &SelectionStore,
+    next_block_id: &Cell<usize>,
+) -> Element<'a, Message> {
+    let viewer = SelectableMarkdownViewer::new(
+        SelectionSurfaceId::AgentTranscript,
+        selection.clone(),
+        next_block_id.get(),
+    );
+    let element = iced::widget::markdown::view_with(items, markdown_settings(), &viewer);
+    next_block_id.set(viewer.next_block_id());
+    element
+}
+
+/// Renders pre-parsed Markdown items through the built-in Markdown widget
+/// backed by a fresh [`SelectionStore`].
 ///
 /// The items are owned by the caller (the [`TranscriptTurn`]) because
-/// `markdown::view` borrows them for the returned `Element`'s lifetime
-/// (`iced_widget-0.14.2/src/markdown.rs:1197-1206`). Link clicks map to
+/// `markdown::view_with` borrows them for the returned `Element`'s lifetime
+/// (`iced_widget-0.14.2/src/markdown.rs:1213-1231`). Link clicks map to
 /// [`link_activated_message`].
 ///
 /// Purity: pure over `items` (the only effect is the message the widget
 /// emits on a link click).
 #[must_use]
 pub fn render_markdown_items(items: &[iced::widget::markdown::Item]) -> Element<'_, Message> {
-    iced::widget::markdown::view(items, markdown_settings()).map(link_activated_message)
+    render_markdown_items_with_selection(items, &SelectionStore::new(), &Cell::new(0))
 }
 
-/// Renders a single turn: a user turn as themed text, an assistant turn as
-/// Markdown (from its pre-parsed items).
+/// Renders a single turn with read-only selection support: a user turn as
+/// selectable themed text, an assistant turn through
+/// [`SelectableMarkdownViewer`].
 ///
-/// Purity: pure over `turn`.
+/// Shares `next_block_id` with the surrounding transcript so every block
+/// receives a unique, strictly increasing [`TextBlockId`].
 #[must_use]
-pub fn render_turn(turn: &TranscriptTurn) -> Element<'_, Message> {
+pub fn render_turn_with_selection<'a>(
+    turn: &'a TranscriptTurn,
+    selection: &SelectionStore,
+    next_block_id: &Cell<usize>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
     match turn {
         TranscriptTurn::User { text: user_text } => container(
-            text(user_text)
+            selectable_text(user_text.as_str())
                 .size(TRANSCRIPT_TEXT_SIZE)
                 .line_height(TRANSCRIPT_RUNG.iced_line_height())
-                .color(palette.text_strong),
+                .color(palette.text_strong)
+                .block_id(alloc_block_id(next_block_id))
+                .separator(BlockSeparator::Paragraph)
+                .surface(SelectionSurfaceId::AgentTranscript)
+                .store(selection.clone()),
         )
         .padding(TURN_PADDING)
         .style(move |_theme| container::Style {
@@ -288,32 +572,35 @@ pub fn render_turn(turn: &TranscriptTurn) -> Element<'_, Message> {
         })
         .width(Length::Fill)
         .into(),
-        TranscriptTurn::Assistant { items, .. } => render_markdown_items(items),
+        TranscriptTurn::Assistant { items, .. } => {
+            render_markdown_items_with_selection(items, selection, next_block_id)
+        }
     }
 }
 
-/// The gated, disclosable "Thinking Process" block (UI-048).
+/// Renders a single turn: a user turn as themed text, an assistant turn as
+/// Markdown (from its pre-parsed items).
+///
+/// Purity: pure over `turn`.
+#[must_use]
+pub fn render_turn(turn: &TranscriptTurn) -> Element<'_, Message> {
+    render_turn_with_selection(turn, &SelectionStore::new(), &Cell::new(0))
+}
+
+/// The gated, disclosable "Thinking Process" block (UI-048) with read-only
+/// selection support.
 ///
 /// The block is allocated only when [`AgentPanelViewModel::show_thinking`]
 /// holds; the header is a button that flips the disclosure via
 /// [`AgentMessage::ThinkingToggled`], and the body renders the extracted
-/// thinking text in muted italics.
-///
-/// # Why the header is iced's `button`, not the framework's
-///
-/// [`Button`] has no `.width()`
-/// builder — its width comes from the content `size_hint` inside a fixed
-/// control band (`hoarfrost::widget::button::HEIGHT_COMPACT`
-/// / `HEIGHT_STANDARD`), and the only width-shaped constructor is
-/// `hoarfrost::widget::button_widget::Button::icon_only`. A
-/// disclosure header has to stretch the full pane
-/// width so the whole row is the click target, which the framework control
-/// cannot express. That is a framework gap, not a preference — recorded here
-/// so the next pass does not read the iced widget as an oversight.
-///
-/// Purity: pure over `view_model`.
+/// thinking text in muted italic [`SelectableText`](crate::ui_iced::selectable_text::SelectableText)
+/// sharing `next_block_id` with the transcript turn list.
 #[must_use]
-pub fn thinking_block(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
+pub fn thinking_block_with_selection<'a>(
+    view_model: &'a AgentPanelViewModel,
+    selection: &SelectionStore,
+    next_block_id: &Cell<usize>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
 
     let chevron = if view_model.thinking_expanded {
@@ -322,7 +609,7 @@ pub fn thinking_block(view_model: &AgentPanelViewModel) -> Element<'_, Message> 
         strings::ICON_DISCLOSE_COLLAPSED
     };
 
-    let header: Element<'_, Message> = container(
+    let header: Element<'a, Message> = container(
         Button::new(
             ButtonVariant::Ghost,
             Row::with_children(vec![
@@ -347,12 +634,16 @@ pub fn thinking_block(view_model: &AgentPanelViewModel) -> Element<'_, Message> 
     .width(Length::Fill)
     .into();
 
-    let body: Element<'_, Message> = if view_model.thinking_expanded {
-        text(&view_model.thinking)
+    let body: Element<'a, Message> = if view_model.thinking_expanded {
+        selectable_text(view_model.thinking.as_str())
             .size(TRANSCRIPT_TEXT_SIZE)
             .line_height(TRANSCRIPT_RUNG.iced_line_height())
             .font(italic_font())
             .color(palette.text_muted)
+            .block_id(alloc_block_id(next_block_id))
+            .separator(BlockSeparator::Paragraph)
+            .surface(SelectionSurfaceId::AgentTranscript)
+            .store(selection.clone())
             .into()
     } else {
         Column::<Message>::new().into()
@@ -363,22 +654,54 @@ pub fn thinking_block(view_model: &AgentPanelViewModel) -> Element<'_, Message> 
         .into()
 }
 
-/// The transcript body: thinking block, turn list, and the waiting
-/// placeholder — assembled in order.
+/// The gated, disclosable "Thinking Process" block (UI-048).
+///
+/// The block is allocated only when [`AgentPanelViewModel::show_thinking`]
+/// holds; the header is a button that flips the disclosure via
+/// [`AgentMessage::ThinkingToggled`], and the body renders the extracted
+/// thinking text in muted italics.
+///
+/// # Why the header is iced's `button`, not the framework's
+///
+/// [`Button`] has no `.width()`
+/// builder — its width comes from the content `size_hint` inside a fixed
+/// control band (`hoarfrost::widget::button::HEIGHT_COMPACT`
+/// / `HEIGHT_STANDARD`), and the only width-shaped constructor is
+/// `hoarfrost::widget::button_widget::Button::icon_only`. A
+/// disclosure header has to stretch the full pane
+/// width so the whole row is the click target, which the framework control
+/// cannot express. That is a framework gap, not a preference — recorded here
+/// so the next pass does not read the iced widget as an oversight.
 ///
 /// Purity: pure over `view_model`.
 #[must_use]
-pub fn transcript_body(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
-    let palette = Palette::fastmd_dark();
+pub fn thinking_block(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
+    thinking_block_with_selection(view_model, &SelectionStore::new(), &Cell::new(0))
+}
 
-    let mut children: Vec<Element<'_, Message>> = Vec::new();
+/// The transcript body with read-only selection support: thinking block, turn
+/// list, and the waiting placeholder — assembled in order with one monotonic
+/// [`TextBlockId`] counter shared across the whole surface.
+#[must_use]
+pub fn transcript_body_with_selection<'a>(
+    view_model: &'a AgentPanelViewModel,
+    selection: &SelectionStore,
+) -> Element<'a, Message> {
+    let palette = Palette::fastmd_dark();
+    let next_block_id = Cell::new(0usize);
+
+    let mut children: Vec<Element<'a, Message>> = Vec::new();
 
     if view_model.show_thinking() {
-        children.push(thinking_block(view_model));
+        children.push(thinking_block_with_selection(
+            view_model,
+            selection,
+            &next_block_id,
+        ));
     }
 
     for turn in view_model.turns.iter() {
-        children.push(render_turn(turn));
+        children.push(render_turn_with_selection(turn, selection, &next_block_id));
     }
 
     if view_model.waiting_for_response() {
@@ -393,8 +716,45 @@ pub fn transcript_body(view_model: &AgentPanelViewModel) -> Element<'_, Message>
     }
 
     Column::with_children(children)
+        .width(Length::Fill)
         .spacing(TRANSCRIPT_SPACING)
         .padding(TRANSCRIPT_PADDING)
+        .into()
+}
+
+/// The transcript body: thinking block, turn list, and the waiting
+/// placeholder — assembled in order.
+///
+/// Purity: pure over `view_model`.
+#[must_use]
+pub fn transcript_body(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
+    transcript_body_with_selection(view_model, &SelectionStore::new())
+}
+
+/// Renders the scrolling agent transcript from a snapshot with read-only text
+/// selection, `Ctrl+A`, `Ctrl+C`, and right-click context-menu support.
+///
+/// The [`SelectableScope`](crate::ui_iced::selectable_text::SelectableScope)
+/// sits **inside** the `scrollable` so pointer coordinates during gap drags
+/// match the registered block bounds in scrolled content space.
+#[must_use]
+pub fn agent_transcript_view_with_selection<'a>(
+    view_model: &'a AgentPanelViewModel,
+    selection: SelectionStore,
+) -> Element<'a, Message> {
+    let scoped_body = selectable_scope(
+        SelectionSurfaceId::AgentTranscript,
+        selection.clone(),
+        transcript_body_with_selection(view_model, &selection),
+    )
+    .on_context_menu(Message::Selection(SelectionMessage::ContextMenuOpened {
+        surface: SelectionSurfaceId::AgentTranscript,
+    }));
+
+    scrollable(scoped_body)
+        .id(AGENT_TRANSCRIPT_SCROLLABLE_ID)
+        .height(Length::Fill)
+        .on_scroll(|viewport| scroll_reported_message(&logs::scroll_snapshot(&viewport)))
         .into()
 }
 
@@ -405,17 +765,15 @@ pub fn transcript_body(view_model: &AgentPanelViewModel) -> Element<'_, Message>
 /// * Markdown link → [`RenderMessage::LinkActivated`] (`source_file: None`)
 /// * any scroll of the list → [`AgentMessage::ScrollReported`], the input
 ///   the reducer feeds to [`crate::ui_iced::logs::should_follow`].
+/// * right-click → [`SelectionMessage::ContextMenuOpened`] for
+///   [`SelectionSurfaceId::AgentTranscript`].
 ///
 /// The scrollable is always allocated; an empty transcript renders an empty
 /// column inside it, so the shape never changes across the empty/non-empty
 /// transition.
 #[must_use]
 pub fn agent_transcript_view(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
-    scrollable(transcript_body(view_model))
-        .id(AGENT_TRANSCRIPT_SCROLLABLE_ID)
-        .height(Length::Fill)
-        .on_scroll(|viewport| scroll_reported_message(&logs::scroll_snapshot(&viewport)))
-        .into()
+    agent_transcript_view_with_selection(view_model, SelectionStore::new())
 }
 
 /// Italic variant of the default UI font — iced's `Text` has no `.italic()`

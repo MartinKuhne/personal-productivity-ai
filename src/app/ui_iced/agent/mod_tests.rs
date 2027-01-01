@@ -9,10 +9,11 @@
 
 use crate::bus::events::user_command::UserCommand;
 use crate::ui::strings;
-use crate::ui_iced::message::Message;
+use crate::ui_iced::message::{Message, SelectionMessage};
+use crate::ui_iced::selectable_text::{SelectionStore, SelectionSurfaceId};
 use hoarfrost::widget::text_input_model::TextInputModel;
 
-use super::{TranscriptTurn, agent_panel, close_message};
+use super::{TranscriptTurn, agent_panel, agent_panel_with_selection, close_message};
 use crate::ui_iced::agent::test_support::base_vm;
 
 #[test]
@@ -84,4 +85,67 @@ fn re_exports_are_reachable() {
         text: "x".to_string(),
     };
     let _: super::AgentPanelState = super::AgentPanelState::new();
+}
+
+#[test]
+fn agent_panel_with_selection_separates_status_and_transcript_surfaces() {
+    let mut vm = base_vm();
+    vm.status = "Streaming".to_string();
+    std::sync::Arc::make_mut(&mut vm.turns).push(TranscriptTurn::User {
+        text: "Prompt body".to_string(),
+    });
+
+    let store = SelectionStore::new();
+    let mut ui = iced_test::simulator(agent_panel_with_selection(&vm, store.clone()));
+    let pos = iced::Point::new(1.0, 1.0);
+    ui.point_at(pos);
+    ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position: pos,
+    })]);
+
+    assert!(store.select_all(SelectionSurfaceId::AgentContext));
+    let expected_status = format!("{}Streaming", strings::AGENT_STATUS_PREFIX);
+    assert_eq!(
+        store.selected_text(SelectionSurfaceId::AgentContext),
+        Some(expected_status),
+        "status line must register on AgentContext with TextBlockId(0)"
+    );
+
+    assert!(store.select_all(SelectionSurfaceId::AgentTranscript));
+    assert_eq!(
+        store.selected_text(SelectionSurfaceId::AgentTranscript),
+        Some("Prompt body".to_string()),
+        "transcript must register independently on AgentTranscript"
+    );
+}
+
+#[test]
+fn agent_panel_with_selection_status_right_click_emits_context_menu() {
+    let mut vm = base_vm();
+    vm.status = "Ready".to_string();
+    let status_label = format!("{}Ready", strings::AGENT_STATUS_PREFIX);
+
+    let store = SelectionStore::new();
+    let mut ui = iced_test::simulator(agent_panel_with_selection(&vm, store.clone()));
+    let bounds = ui
+        .find(status_label.as_str())
+        .expect("status label must be discoverable")
+        .bounds();
+    let center = iced::Point::new(bounds.x + bounds.width / 2.0, bounds.center_y());
+    let _ = ui.point_at(center);
+    ui.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+        iced::mouse::Button::Right,
+    ))]);
+
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        messages.contains(&Message::Selection(SelectionMessage::ContextMenuOpened {
+            surface: SelectionSurfaceId::AgentContext,
+        })),
+        "right-clicking status line must emit ContextMenuOpened(AgentContext), got {messages:?}"
+    );
+    assert_eq!(
+        store.active_surface(),
+        Some(SelectionSurfaceId::AgentContext)
+    );
 }
