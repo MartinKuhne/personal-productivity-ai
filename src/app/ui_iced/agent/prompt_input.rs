@@ -34,6 +34,10 @@ use crate::bus::events::user_command::UserCommand;
 use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::{AgentMessage, Message};
+use crate::ui_iced::selectable_text::{
+    BlockSeparator, SelectionStore, SelectionSurfaceId, TextBlockId, prompt_input_wrapper,
+    selectable_text,
+};
 
 use super::panel_state::AgentPanelViewModel;
 
@@ -228,6 +232,14 @@ pub const ROW_SPACING: f32 = space::SM;
 /// inner padding rung.
 pub const ROW_PADDING: f32 = space::XS;
 
+/// Stable block id for the prompt prefix label on [`SelectionSurfaceId::AgentContext`].
+/// Distinct from the agent status line (`TextBlockId(0)`).
+const PROMPT_PREFIX_BLOCK_ID: TextBlockId = TextBlockId(1);
+
+/// Stable block id for the active file context label on [`SelectionSurfaceId::AgentContext`].
+/// Distinct from the agent status line (`TextBlockId(0)`) and prompt prefix (`TextBlockId(1)`).
+const FILE_CONTEXT_BLOCK_ID: TextBlockId = TextBlockId(2);
+
 /// Stable id for the agent prompt field ([AGENTS §5]).
 pub const PROMPT_INPUT_ID: &str = "agent_prompt_input";
 
@@ -406,11 +418,21 @@ fn prompt_field_emit(emission: TextInputEmission) -> Option<Message> {
     }
 }
 
-/// Renders the agent prompt block from a snapshot, stacked vertically for a
-/// narrow right pane:
+/// Renders the agent prompt block with an empty transient [`SelectionStore`].
 ///
-/// 1. Context band (`prompt_prefix` + `file_context`, always allocated)
-/// 2. Full-width controlled `TextInput`
+/// Delegates to [`agent_prompt_row_with_selection`].
+#[must_use]
+pub fn agent_prompt_row(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
+    agent_prompt_row_with_selection(view_model, SelectionStore::new())
+}
+
+/// Renders the agent prompt block from a snapshot with shared text selection
+/// and prompt context-menu wiring, stacked vertically for a narrow right pane:
+///
+/// 1. Context band (`prompt_prefix` + `file_context`, always allocated and
+///    selectable on [`SelectionSurfaceId::AgentContext`])
+/// 2. Full-width controlled `TextInput` wrapped in [`prompt_input_wrapper`] for
+///    single-line paste normalization and right-click context menu reporting
 /// 3. Controls row (`[Send] [Queue] [Stop]`, always allocated)
 /// 4. Queue badge (when prompts are queued)
 ///
@@ -422,41 +444,63 @@ fn prompt_field_emit(emission: TextInputEmission) -> Option<Message> {
 /// * Stop while running → [`UserCommand::CancelAgent`]
 /// * blur → [`AgentMessage::InputFocusCommitted`] with the settled value, never Submit
 /// * focus edges → [`AgentMessage::InputFocusChanged`]
+/// * right-click in prompt input → [`AgentMessage::PromptContextMenuOpened`]
 /// * clear tier → no message
 #[must_use]
-pub fn agent_prompt_row(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
+pub fn agent_prompt_row_with_selection<'a>(
+    view_model: &'a AgentPanelViewModel,
+    selection: SelectionStore,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
     let prompt = view_model.command_input.value.as_str();
 
-    let prompt_prefix = text(&view_model.prompt_prefix)
+    let prompt_prefix = selectable_text(&view_model.prompt_prefix)
         .font(Font::MONOSPACE)
         .size(PROMPT_PREFIX_SIZE)
         .line_height(typography::CAPTION.iced_line_height())
-        .color(palette.text_strong);
+        .color(palette.text_strong)
+        .block_id(PROMPT_PREFIX_BLOCK_ID)
+        .separator(BlockSeparator::Line)
+        .surface(SelectionSurfaceId::AgentContext)
+        .store(selection.clone());
 
     let (file_name, file_size) = view_model
         .file_context
         .clone()
         .unwrap_or_else(|| (String::new(), FILE_CONTEXT_FALLBACK_SIZE));
 
-    let file_label = text(file_name)
+    let file_label = selectable_text(file_name)
         .font(Font::MONOSPACE)
         .size(file_size)
         .line_height(typography::CAPTION.iced_line_height())
-        .color(palette.text_muted);
+        .color(palette.text_muted)
+        .block_id(FILE_CONTEXT_BLOCK_ID)
+        .separator(BlockSeparator::Line)
+        .surface(SelectionSurfaceId::AgentContext)
+        .store(selection.clone());
 
     let context_band = Column::with_children(vec![prompt_prefix.into(), file_label.into()])
         .spacing(CONTEXT_SPACING);
 
-    let command_field = TextInput::controlled(
-        InputKind::TextEntry,
-        view_model.command_input.controlled(),
-        PROMPT_INPUT_ID,
-        prompt_field_emit,
+    let command_field = prompt_input_wrapper(
+        TextInput::controlled(
+            InputKind::TextEntry,
+            view_model.command_input.controlled(),
+            PROMPT_INPUT_ID,
+            prompt_field_emit,
+        )
+        .width(Length::Fill)
+        .compact()
+        .palette(Palette::pro()),
+        prompt,
+        selection,
     )
-    .width(Length::Fill)
-    .compact()
-    .palette(Palette::pro());
+    .on_context_menu(|selection, cursor_pos| {
+        Message::Agent(AgentMessage::PromptContextMenuOpened {
+            selection,
+            cursor_pos,
+        })
+    });
 
     let send_button = gated_button(
         ButtonVariant::Primary,

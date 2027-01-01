@@ -1275,6 +1275,56 @@ fn dismisses_context_menu_covers_the_row_message_vocabulary() {
         }
     )));
     assert!(!dismisses_context_menu(&Message::Menu(MenuMessage::Closed)));
+
+    // Selection and prompt menu activations dismiss the menu.
+    assert!(dismisses_context_menu(&Message::Selection(
+        SelectionMessage::CopyRequested {
+            surface: crate::ui_iced::selectable_text::SelectionSurfaceId::MarkdownViewer,
+        }
+    )));
+    assert!(dismisses_context_menu(&Message::Selection(
+        SelectionMessage::SelectAllRequested {
+            surface: crate::ui_iced::selectable_text::SelectionSurfaceId::AgentTranscript,
+        }
+    )));
+    assert!(dismisses_context_menu(&Message::Agent(
+        AgentMessage::PromptCutRequested { selection: (0, 2) }
+    )));
+    assert!(dismisses_context_menu(&Message::Agent(
+        AgentMessage::PromptCopyRequested { selection: (0, 2) }
+    )));
+    assert!(dismisses_context_menu(&Message::Agent(
+        AgentMessage::PromptPasteRequested {
+            selection: None,
+            cursor_pos: 0,
+        }
+    )));
+    assert!(dismisses_context_menu(&Message::Agent(
+        AgentMessage::PromptSelectAllRequested
+    )));
+
+    // Open/clear/receive messages must NOT self-dismiss the context menu.
+    assert!(!dismisses_context_menu(&Message::Selection(
+        SelectionMessage::ContextMenuOpened {
+            surface: crate::ui_iced::selectable_text::SelectionSurfaceId::MarkdownViewer,
+        }
+    )));
+    assert!(!dismisses_context_menu(&Message::Selection(
+        SelectionMessage::Cleared
+    )));
+    assert!(!dismisses_context_menu(&Message::Agent(
+        AgentMessage::PromptContextMenuOpened {
+            selection: Some((0, 2)),
+            cursor_pos: 2,
+        }
+    )));
+    assert!(!dismisses_context_menu(&Message::Agent(
+        AgentMessage::PromptPasteReceived {
+            text: Some("hi".to_string()),
+            selection: None,
+            cursor_pos: 0,
+        }
+    )));
 }
 
 #[test]

@@ -52,7 +52,8 @@ use crate::bus::events::user_command::UserCommand;
 use crate::ui_iced::app::{AppState, DirtyModels};
 use crate::ui_iced::message::{
     AboutMessage, AgentDebugMessage, AgentMessage, DialogMessage, InboundMessage, LayoutMessage,
-    LogsMessage, MenuMessage, Message, OverlayMessage, RenderMessage, TreeMessage, WindowMessage,
+    LogsMessage, MenuMessage, Message, OverlayMessage, RenderMessage, SelectionMessage,
+    TreeMessage, WindowMessage,
 };
 
 use command_router::{dismisses_context_menu, route_command};
@@ -64,8 +65,8 @@ use overlay::{
     reduce_editor, reduce_logs, reduce_movable, reduce_options, reduce_overlay, reduce_tools,
 };
 use panels::{
-    reduce_agent, reduce_boot, reduce_layout, reduce_render, reduce_search, reduce_tab,
-    reduce_theme, reduce_tree, reduce_window,
+    reduce_agent, reduce_boot, reduce_layout, reduce_render, reduce_search, reduce_selection,
+    reduce_tab, reduce_theme, reduce_tree, reduce_window,
 };
 
 /// Top-level iced reducer.
@@ -144,7 +145,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::Overlay(message) => reduce_overlay(state, message),
         Message::Movable(message) => tasks.push(reduce_movable(state, message)),
         Message::Boot(message) => tasks.push(reduce_boot(message)),
-        Message::Selection(_) => {}
+        Message::Selection(message) => tasks.extend(reduce_selection(state, message)),
     }
 
     tasks.extend(finish_frame(state));
@@ -184,6 +185,12 @@ fn dirty_for_message(message: &Message) -> DirtyModels {
         Message::Tab(_) | Message::Editor(_) => DirtyModels::OVERLAY,
         Message::Agent(AgentMessage::ScrollReported { .. }) => DirtyModels::NONE,
         Message::Agent(AgentMessage::Submit { .. }) => DirtyModels::ALL,
+        Message::Agent(AgentMessage::PromptContextMenuOpened { .. }) => DirtyModels::OVERLAY,
+        Message::Agent(
+            AgentMessage::PromptCopyRequested { .. }
+            | AgentMessage::PromptPasteRequested { .. }
+            | AgentMessage::PromptSelectAllRequested,
+        ) => DirtyModels::NONE,
         Message::Agent(_) => DirtyModels::AGENT,
         Message::Search(_) => DirtyModels::LEFT,
         Message::Logs(LogsMessage::ScrollReported { .. }) => DirtyModels::NONE,
@@ -230,7 +237,8 @@ fn dirty_for_message(message: &Message) -> DirtyModels {
         }
         Message::Movable(_) => DirtyModels::LOGS | DirtyModels::DEBUG | DirtyModels::OVERLAY,
         Message::Boot(_) => DirtyModels::NONE,
-        Message::Selection(_) => DirtyModels::OVERLAY,
+        Message::Selection(SelectionMessage::ContextMenuOpened { .. }) => DirtyModels::OVERLAY,
+        Message::Selection(_) => DirtyModels::NONE,
     }
 }
 

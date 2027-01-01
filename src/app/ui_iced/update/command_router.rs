@@ -10,7 +10,9 @@ use crate::ui_iced::app::AppState;
 use crate::ui_iced::batch_dialog::{BatchDialogViewModel, index_of_selected};
 use crate::ui_iced::dialogs::{DialogKind, MoveDestination};
 use crate::ui_iced::editor::EditorViewModel;
-use crate::ui_iced::message::{BatchDialogMessage, BootMessage, Message, TreeMessage};
+use crate::ui_iced::message::{
+    AgentMessage, BatchDialogMessage, BootMessage, Message, SelectionMessage, TreeMessage,
+};
 use crate::ui_iced::persisted::UiStateGeometryStorage;
 use hoarfrost::surface::movable::GeometryStorage;
 /// Whether `message` is user intent that must dismiss a floating tree or tab
@@ -48,6 +50,17 @@ pub(super) fn dismisses_context_menu(message: &Message) -> bool {
                 | TreeMessage::SkillRunRequested(_)
                 | TreeMessage::PrintRequested { .. }
                 | TreeMessage::DeleteSelectedRequested { .. }
+        ),
+        Message::Selection(message) => matches!(
+            message,
+            SelectionMessage::CopyRequested { .. } | SelectionMessage::SelectAllRequested { .. }
+        ),
+        Message::Agent(message) => matches!(
+            message,
+            AgentMessage::PromptCutRequested { .. }
+                | AgentMessage::PromptCopyRequested { .. }
+                | AgentMessage::PromptPasteRequested { .. }
+                | AgentMessage::PromptSelectAllRequested
         ),
         _ => false,
     }
