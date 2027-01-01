@@ -61,8 +61,8 @@ pub use panel_state::{
     turns_from_content, waiting_for_first_response,
 };
 pub use prompt_input::{
-    agent_prompt_row, cancel_enabled, clear_session_message, queue_display, queue_enabled,
-    send_enabled,
+    agent_prompt_row, agent_prompt_row_with_selection, cancel_enabled, clear_session_message,
+    queue_display, queue_enabled, send_enabled,
 };
 pub use transcript::{
     AGENT_TRANSCRIPT_SCROLLABLE_ID, SelectableMarkdownViewer, agent_transcript_view,
@@ -186,9 +186,8 @@ pub fn agent_panel_with_selection<'a>(
         surface: SelectionSurfaceId::AgentContext,
     }));
 
-    let body = agent_transcript_view_with_selection(view_model, selection);
-    // Wired to agent_prompt_row_with_selection by coordinator after merge
-    let prompt = agent_prompt_row(view_model);
+    let body = agent_transcript_view_with_selection(view_model, selection.clone());
+    let prompt = agent_prompt_row_with_selection(view_model, selection);
 
     Column::with_children(vec![header.into(), status.into(), body, prompt])
         .width(Length::Fill)
