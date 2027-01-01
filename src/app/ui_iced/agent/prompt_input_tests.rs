@@ -851,3 +851,128 @@ fn prompt_model_uses_command_input_as_its_only_value_and_has_no_clear_action() {
     assert_eq!(vm.command_input.value, "draft");
     assert!(!vm.command_input.clearable);
 }
+
+// ---------------------------------------------------------------------------
+// Selection store & prompt context-menu wrapper integration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn prompt_row_with_selection_keeps_input_selector_and_emits_context_menu() {
+    use crate::ui_iced::selectable_text::{
+        SelectionStore, SelectionSurfaceId, TextBlockId, TextPosition, TextSelection,
+    };
+    use iced_test::selector::Candidate;
+
+    let mut vm = base_vm();
+    vm.prompt_prefix = "notes >".to_string();
+    vm.file_context = Some(("note.md".to_string(), FILE_CONTEXT_BASE_SIZE));
+    vm.command_input = prompt_model("hello world");
+
+    let store = SelectionStore::new();
+    store.set_selection(TextSelection::new(
+        SelectionSurfaceId::MarkdownViewer,
+        TextPosition::new(TextBlockId(0), 0),
+        TextPosition::new(TextBlockId(0), 5),
+    ));
+    assert!(store.has_selection(SelectionSurfaceId::MarkdownViewer));
+
+    let prompt_id = iced::widget::Id::from(PROMPT_INPUT_ID);
+    let mut ui = iced_test::simulator(super::agent_prompt_row_with_selection(&vm, store.clone()));
+
+    assert!(ui.find("notes >").is_ok());
+    assert!(ui.find("note.md").is_ok());
+
+    let bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::TextInput {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == prompt_id => Some(bounds),
+            _ => None,
+        })
+        .expect("agent_prompt_row_with_selection must keep PROMPT_INPUT_ID selectable");
+
+    ui.point_at(bounds.center());
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+        iced::mouse::Button::Right,
+    ))]);
+
+    assert!(
+        !store.has_selection(SelectionSurfaceId::MarkdownViewer),
+        "right-clicking the prompt input must clear read-only selection"
+    );
+
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Message::Agent(AgentMessage::PromptContextMenuOpened { .. })
+        )),
+        "right-clicking the wrapped prompt input must emit PromptContextMenuOpened, got {messages:?}"
+    );
+}
+
+#[test]
+fn prompt_row_with_selection_registers_distinct_context_block_ids() {
+    use crate::ui_iced::selectable_text::{SelectionStore, SelectionSurfaceId};
+
+    let mut vm = base_vm();
+    vm.prompt_prefix = "notes >".to_string();
+    vm.file_context = Some(("note.md".to_string(), FILE_CONTEXT_BASE_SIZE));
+
+    let store = SelectionStore::new();
+    let mut ui = iced_test::simulator(super::agent_prompt_row_with_selection(&vm, store.clone()));
+
+    // Trigger one update pass so SelectableText registers its blocks in the store.
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position: iced::Point::new(1.0, 1.0),
+    })]);
+
+    assert!(store.select_all(SelectionSurfaceId::AgentContext));
+    let selected = store
+        .selected_text(SelectionSurfaceId::AgentContext)
+        .expect("AgentContext selection should contain prompt prefix and file label");
+    assert_eq!(selected, "notes >\nnote.md");
+    assert_eq!(super::PROMPT_PREFIX_BLOCK_ID.0, 1);
+    assert_eq!(super::FILE_CONTEXT_BLOCK_ID.0, 2);
+}
+
+#[test]
+fn prompt_row_with_selection_left_click_clears_read_only_selection() {
+    use crate::ui_iced::selectable_text::{
+        SelectionStore, SelectionSurfaceId, TextBlockId, TextPosition, TextSelection,
+    };
+    use iced_test::selector::Candidate;
+
+    let vm = base_vm();
+    let store = SelectionStore::new();
+    store.set_selection(TextSelection::new(
+        SelectionSurfaceId::AgentTranscript,
+        TextPosition::new(TextBlockId(0), 0),
+        TextPosition::new(TextBlockId(0), 4),
+    ));
+
+    let prompt_id = iced::widget::Id::from(PROMPT_INPUT_ID);
+    let mut ui = iced_test::simulator(super::agent_prompt_row_with_selection(&vm, store.clone()));
+    let bounds = ui
+        .find(|candidate: Candidate<'_>| match candidate {
+            Candidate::TextInput {
+                id: Some(id),
+                bounds,
+                ..
+            } if *id == prompt_id => Some(bounds),
+            _ => None,
+        })
+        .expect("the wrapped prompt input must remain findable");
+
+    ui.point_at(bounds.center());
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+        iced::mouse::Button::Left,
+    ))]);
+
+    assert!(
+        !store.has_selection(SelectionSurfaceId::AgentTranscript),
+        "left-clicking the prompt input must clear read-only selection"
+    );
+}
