@@ -11,7 +11,10 @@ use super::inline::{SpanModel, spans_from_inline};
 use crate::markdown::{InlineElem, heading_plain_text};
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::Message;
-use crate::ui_iced::render::inline::{rich_text_element, rich_text_element_borrowed};
+use crate::ui_iced::render::inline::{
+    SelectionTarget, rich_text_element, rich_text_element_borrowed,
+    rich_text_element_borrowed_with_selection, rich_text_element_with_selection,
+};
 use hoarfrost::token::space;
 use hoarfrost::token::typography;
 use iced::Element;
@@ -100,6 +103,16 @@ pub fn heading_block(spans: &[SpanModel], source_file: Option<&Path>) -> Element
     rich_text_element(spans, source_file)
 }
 
+/// Renders a heading block from already-mapped spans, enabling selection when `target` is `Some`.
+#[must_use]
+pub fn heading_block_with_selection(
+    spans: &[SpanModel],
+    source_file: Option<&Path>,
+    target: Option<SelectionTarget<'_>>,
+) -> Element<'static, Message> {
+    rich_text_element_with_selection(spans, source_file, target)
+}
+
 /// Renders a heading block borrowing span text directly from `spans`.
 #[must_use]
 pub fn heading_block_borrowed<'a>(
@@ -107,6 +120,16 @@ pub fn heading_block_borrowed<'a>(
     source_file: Option<&Path>,
 ) -> Element<'a, Message> {
     rich_text_element_borrowed(spans, source_file)
+}
+
+/// Renders a heading block borrowing span text directly from `spans`, enabling selection when `target` is `Some`.
+#[must_use]
+pub fn heading_block_borrowed_with_selection<'a>(
+    spans: &'a [SpanModel],
+    source_file: Option<&Path>,
+    target: Option<SelectionTarget<'_>>,
+) -> Element<'a, Message> {
+    rich_text_element_borrowed_with_selection(spans, source_file, target)
 }
 
 #[cfg(test)]

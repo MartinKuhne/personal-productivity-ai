@@ -1051,3 +1051,70 @@ fn test_tall_wide_table_paints_visible_sticky_scrollbar_pixels_in_viewport() {
          found only {thumb_pixels} matching pixels"
     );
 }
+
+#[test]
+fn test_cell_separator_and_block_id_ordering() {
+    assert_eq!(cell_separator(0, 3), BlockSeparator::Tab);
+    assert_eq!(cell_separator(1, 3), BlockSeparator::Tab);
+    assert_eq!(cell_separator(2, 3), BlockSeparator::Line);
+    assert_eq!(cell_separator(0, 1), BlockSeparator::Line);
+
+    assert_eq!(cell_block_id(TextBlockId(10), 0, 0, 3), TextBlockId(10));
+    assert_eq!(cell_block_id(TextBlockId(10), 0, 2, 3), TextBlockId(12));
+    assert_eq!(cell_block_id(TextBlockId(10), 1, 0, 3), TextBlockId(13));
+    assert_eq!(cell_block_id(TextBlockId(10), 2, 2, 3), TextBlockId(18));
+}
+
+#[test]
+fn test_selectable_table_registers_tab_and_line_separators() {
+    let store = SelectionStore::new();
+    let cells = vec![
+        vec![cell("H1"), cell("H2")],
+        vec![cell("A1"), Vec::new()],
+        vec![cell("B1"), cell("B2")],
+    ];
+    let model = solve(&cells, 600.0);
+    let widget = table_widget_borrowed_with_selection(
+        &model,
+        0,
+        Some((&store, SelectionSurfaceId::MarkdownViewer, TextBlockId(0))),
+    );
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(600.0, 240.0),
+        widget,
+    );
+    ui.click(iced::Point::new(1.0, 1.0))
+        .expect("click triggers update");
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    assert_eq!(
+        store
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("H1\tH2\nA1\t\nB1\tB2")
+    );
+}
+
+#[test]
+fn test_selectable_table_owned_variant_preserves_column_layout() {
+    let store = SelectionStore::new();
+    let model = solve(&grid(2, 3), 800.0);
+    let widget = table_widget_with_selection(
+        &model,
+        Some((&store, SelectionSurfaceId::MarkdownViewer, TextBlockId(4))),
+    );
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        Size::new(800.0, 200.0),
+        widget,
+    );
+    ui.click(iced::Point::new(1.0, 1.0))
+        .expect("click triggers update");
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    assert_eq!(
+        store
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("r0c0\tr0c1\tr0c2\nr1c0\tr1c1\tr1c2")
+    );
+}

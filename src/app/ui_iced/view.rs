@@ -45,7 +45,9 @@ use crate::ui_iced::find_dialog::FindDialogViewModel;
 use crate::ui_iced::layout;
 use crate::ui_iced::message::{LayoutMessage, Message, MovableCard};
 use crate::ui_iced::overlay::modal_centered;
-use crate::ui_iced::panels::center::{VIEWER_PADDING, center_panel_rendered_virtual};
+use crate::ui_iced::panels::center::{
+    VIEWER_PADDING, center_panel_rendered_virtual_with_selection,
+};
 use crate::ui_iced::panels::left::left_panel;
 use crate::ui_iced::panels::right::{
     TOC_ROW_RIGHT_PAD_PIXELS, TOC_ROW_VERTICAL_PAD_PIXELS, toc_indent_pixels,
@@ -53,7 +55,9 @@ use crate::ui_iced::panels::right::{
 use crate::ui_iced::panels::top::top_bar;
 use crate::ui_iced::pointer_area::cursor_tracker;
 use crate::ui_iced::render::table::TABLE_PERIMETER_WIDTH;
-use crate::ui_iced::render::{RenderContext, render_cached_document_virtual, render_document};
+use crate::ui_iced::render::{
+    RenderContext, render_cached_document_virtual_presynced, render_document,
+};
 use crate::ui_iced::table_width::{IcedTextMeasurer, TextMetrics};
 use hoarfrost::surface::tooltip::{TooltipAnchor, TooltipStyle};
 use hoarfrost::token::color::Palette as ProPalette;
@@ -134,13 +138,20 @@ fn base_bands(state: &AppState) -> iced::Element<'_, Message> {
 /// The center pane body: always renders tabbed markdown views (open document
 /// or empty-state prompt).
 fn center_body(state: &AppState) -> iced::Element<'_, Message> {
-    let document = state.models.center.has_tabs().then(|| document_body(state));
-    center_panel_rendered_virtual(&state.models.center, document, |snapshot| {
-        Message::Layout(LayoutMessage::DocumentScrolled {
-            offset_y: snapshot.offset_y,
-            viewport_height: snapshot.viewport_height,
-        })
-    })
+    let has_tabs = state.models.center.has_tabs();
+    let document = has_tabs.then(|| document_body(state));
+    let selection = has_tabs.then(|| state.overlay.text_selection.clone());
+    center_panel_rendered_virtual_with_selection(
+        &state.models.center,
+        document,
+        selection,
+        |snapshot| {
+            Message::Layout(LayoutMessage::DocumentScrolled {
+                offset_y: snapshot.offset_y,
+                viewport_height: snapshot.viewport_height,
+            })
+        },
+    )
 }
 
 /// Builds a [`RenderContext`] from explicit document-rendering inputs, wiring
@@ -160,12 +171,13 @@ pub(crate) fn build_document_render_context<'a>(
 }
 
 /// Builds the [`RenderContext`] for the live document view, wiring the active
-/// table-wrap strategy, the real Fira Sans glyph measurer, and any active
-/// in-document find highlight state.
+/// table-wrap strategy, the real Fira Sans glyph measurer, any active
+/// in-document find highlight state, and the shared read-only selection store.
 pub(crate) fn document_render_context(state: &AppState) -> RenderContext<'_> {
     let tabs = &state.app.orchestrator.tabs;
     let strategy = state.app.orchestrator.config.deficit_strategy();
     build_document_render_context(strategy, tabs.loaded_path.clone(), &state.models.find)
+        .with_selection(state.overlay.text_selection.clone())
 }
 
 /// The active document rendered through the zero-copy virtualized markdown path
@@ -196,7 +208,10 @@ fn document_body(state: &AppState) -> iced::Element<'_, Message> {
     if let Some((front_matter_rows, blocks)) = cached
         && let Some(height_index) = state.document_cache.height_index()
     {
-        return render_cached_document_virtual(
+        if let Some(store) = ctx.selection.as_ref() {
+            state.document_cache.sync_selection_blocks(store);
+        }
+        return render_cached_document_virtual_presynced(
             front_matter_rows,
             blocks,
             height_index,

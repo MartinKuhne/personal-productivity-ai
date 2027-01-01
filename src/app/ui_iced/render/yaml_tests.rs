@@ -190,3 +190,37 @@ fn test_yaml_colours_come_from_palette_tokens() {
     assert_ne!(palette.accent_text_soft, palette.text_value);
     assert_ne!(palette.table_surface, palette.surface_variant);
 }
+
+#[test]
+fn test_yaml_selectable_blocks_use_tab_and_line_separators() {
+    let store = SelectionStore::new();
+    let rows = yaml_rows(
+        &[
+            ("title".to_string(), "Notes".to_string()),
+            ("author".to_string(), "Ada".to_string()),
+        ],
+        500.0,
+    );
+    let _owned = yaml_block_with_selection(
+        &rows,
+        Some((&store, SelectionSurfaceId::MarkdownViewer, TextBlockId(0))),
+    );
+    let borrowed = yaml_block_borrowed_with_selection(
+        &rows,
+        Some((&store, SelectionSurfaceId::MarkdownViewer, TextBlockId(0))),
+    );
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(500.0, 120.0),
+        borrowed,
+    );
+    ui.click(iced::Point::new(1.0, 1.0))
+        .expect("click triggers update");
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    assert_eq!(
+        store
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("title\tNotes\nauthor\tAda")
+    );
+}
