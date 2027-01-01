@@ -144,6 +144,7 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         Message::Overlay(message) => reduce_overlay(state, message),
         Message::Movable(message) => tasks.push(reduce_movable(state, message)),
         Message::Boot(message) => tasks.push(reduce_boot(message)),
+        Message::Selection(_) => {}
     }
 
     tasks.extend(finish_frame(state));
@@ -229,6 +230,7 @@ fn dirty_for_message(message: &Message) -> DirtyModels {
         }
         Message::Movable(_) => DirtyModels::LOGS | DirtyModels::DEBUG | DirtyModels::OVERLAY,
         Message::Boot(_) => DirtyModels::NONE,
+        Message::Selection(_) => DirtyModels::OVERLAY,
     }
 }
 

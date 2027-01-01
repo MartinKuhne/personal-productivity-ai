@@ -105,6 +105,14 @@ pub const KEY_CLOSE_OTHERS: &str = "close_others";
 pub const KEY_CLOSE_ALL_TABS: &str = "close_all_tabs";
 /// Row key: open the tab's document in the external editor.
 pub const KEY_OPEN_IN_EDITOR: &str = "open_in_editor";
+/// Row key: cut selected text to the clipboard.
+pub const KEY_CUT: &str = "cut";
+/// Row key: copy selected text to the clipboard.
+pub const KEY_COPY: &str = "copy";
+/// Row key: paste text from the clipboard.
+pub const KEY_PASTE: &str = "paste";
+/// Row key: select all text in the target surface or input.
+pub const KEY_SELECT_ALL: &str = "select_all";
 
 /// One §4.9.1 functional group of a context menu.
 ///
@@ -228,6 +236,17 @@ pub enum ContextTarget {
         /// The document's path.
         path: PathBuf,
     },
+    /// Read-only Markdown viewer selection surface.
+    MarkdownViewer,
+    /// Read-only agent transcript selection surface.
+    AgentTranscript,
+    /// Editable single-line agent prompt input.
+    AgentPrompt {
+        /// Current grapheme selection range `(start, end)`, when non-empty.
+        selection: Option<(usize, usize)>,
+        /// Current caret position in grapheme indices.
+        cursor_pos: usize,
+    },
 }
 
 impl ContextTarget {
@@ -244,6 +263,9 @@ impl ContextTarget {
             Self::TreeMultiSelect { paths } => paths
                 .first()
                 .map_or_else(|| Path::new(""), |path| path.as_path()),
+            Self::MarkdownViewer | Self::AgentTranscript | Self::AgentPrompt { .. } => {
+                Path::new("")
+            }
         }
     }
 }
@@ -269,6 +291,15 @@ pub fn root_id(target: &ContextTarget) -> MenuId {
             format!("multi.{joined}")
         }
         ContextTarget::Tab { index, path } => format!("tab.{index}.{}", path.display()),
+        ContextTarget::MarkdownViewer => "markdown_viewer".to_string(),
+        ContextTarget::AgentTranscript => "agent_transcript".to_string(),
+        ContextTarget::AgentPrompt {
+            selection,
+            cursor_pos,
+        } => match selection {
+            Some((start, end)) => format!("agent_prompt.{start}-{end}.{cursor_pos}"),
+            None => format!("agent_prompt.none.{cursor_pos}"),
+        },
     };
     MenuId::new(format!("{CONTEXT_MENU_ID_PREFIX}.{suffix}"))
 }

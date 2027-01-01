@@ -29,6 +29,7 @@ use crate::ui_iced::menu_surface::{refusal_label, refusal_row};
 use crate::ui_iced::message::Message;
 use crate::ui_iced::options_dialog::OptionsDialogState;
 use crate::ui_iced::search::SearchViewModel;
+use crate::ui_iced::selectable_text::SelectionStore;
 use crate::ui_iced::tools_dialog::ToolsDialogState;
 
 use super::view_models::ViewModels;
@@ -194,6 +195,9 @@ pub(super) fn context_target_kind(target: &ContextTarget) -> &'static str {
         ContextTarget::TreeFile { .. } => "tree_file",
         ContextTarget::TreeMultiSelect { .. } => "tree_multi_select",
         ContextTarget::Tab { .. } => "tab",
+        ContextTarget::MarkdownViewer => "markdown_viewer",
+        ContextTarget::AgentTranscript => "agent_transcript",
+        ContextTarget::AgentPrompt { .. } => "agent_prompt",
     }
 }
 
@@ -390,6 +394,8 @@ pub struct OverlayState {
     /// [`CursorTracker`](crate::ui_iced::pointer_area::CursorTracker) inside
     /// `view::base_bands`.
     pub cursor_slot: crate::ui_iced::pointer_area::CursorSlot,
+    /// Shared zero-message selection store for read-only Markdown and transcript surfaces.
+    pub text_selection: SelectionStore,
     /// Last reported center document viewer viewport for virtualized rendering.
     pub doc_scroll: crate::ui_iced::render::ScrollSnapshot,
     /// The agent transcript's "Thinking Process" disclosure state.
@@ -580,6 +586,7 @@ impl Default for OverlayState {
             search: SearchViewModel::new(),
             cursor: None,
             cursor_slot: crate::ui_iced::pointer_area::CursorSlot::new(),
+            text_selection: SelectionStore::new(),
             doc_scroll: crate::ui_iced::render::ScrollSnapshot::default(),
             thinking_expanded: true,
             logs_scroll: None,
@@ -1056,7 +1063,12 @@ impl OverlayState {
         match escape {
             // Step 1 spent the key on a drag; no overlay layer closed.
             PreRankedEscape::DragCancelled { .. } => None,
-            PreRankedEscape::RankWalked { .. } => closable.closed,
+            PreRankedEscape::RankWalked { .. } => {
+                if closable.closed.is_none() && self.text_selection.has_any_selection() {
+                    self.text_selection.clear();
+                }
+                closable.closed
+            }
         }
     }
 }

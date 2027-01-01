@@ -50,6 +50,7 @@ use crate::markdown::table_width::DeficitStrategy;
 use crate::ui::options::OptionsSection;
 use crate::ui::tree_search::SearchResultEntry;
 use crate::ui_iced::app::TooltipId;
+use crate::ui_iced::selectable_text::SelectionSurfaceId;
 use fastmd_agent::tools::question::PendingQuestions;
 use hoarfrost::surface::menu::cascade::MenuKey;
 use hoarfrost::surface::menu::model::MenuId;
@@ -132,6 +133,30 @@ pub enum Message {
     /// channel and not user intent: the producer is the boot task chain
     /// itself.
     Boot(BootMessage),
+    /// Shared read-only text-selection channel for Markdown viewer and agent transcript.
+    Selection(SelectionMessage),
+}
+
+/// Read-only text selection channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionMessage {
+    /// Copy the currently selected text on `surface` to the clipboard.
+    CopyRequested {
+        /// Owning selection surface.
+        surface: SelectionSurfaceId,
+    },
+    /// Select all text on `surface`.
+    SelectAllRequested {
+        /// Owning selection surface.
+        surface: SelectionSurfaceId,
+    },
+    /// Open the right-click context menu for `surface`.
+    ContextMenuOpened {
+        /// Owning selection surface.
+        surface: SelectionSurfaceId,
+    },
+    /// Clear read-only selection across all surfaces.
+    Cleared,
 }
 
 /// Boot-infrastructure channel.
@@ -637,6 +662,41 @@ pub enum AgentMessage {
         /// Total height of the scrolled content, in logical points.
         content_height: f32,
     },
+    /// Right-click opened the context menu inside the agent prompt input.
+    PromptContextMenuOpened {
+        /// Selected grapheme range `(start, end)`, if non-empty.
+        selection: Option<(usize, usize)>,
+        /// Caret position in grapheme indices.
+        cursor_pos: usize,
+    },
+    /// Cut the selected grapheme range from the prompt input to the clipboard.
+    PromptCutRequested {
+        /// Selected grapheme range `(start, end)`.
+        selection: (usize, usize),
+    },
+    /// Copy the selected grapheme range from the prompt input to the clipboard.
+    PromptCopyRequested {
+        /// Selected grapheme range `(start, end)`.
+        selection: (usize, usize),
+    },
+    /// Begin reading clipboard contents to paste into the prompt input.
+    PromptPasteRequested {
+        /// Selected grapheme range to replace, if non-empty.
+        selection: Option<(usize, usize)>,
+        /// Caret position in grapheme indices.
+        cursor_pos: usize,
+    },
+    /// Clipboard read finished for a prompt paste operation.
+    PromptPasteReceived {
+        /// Raw clipboard text, if available.
+        text: Option<String>,
+        /// Selected grapheme range to replace, if non-empty.
+        selection: Option<(usize, usize)>,
+        /// Caret position in grapheme indices.
+        cursor_pos: usize,
+    },
+    /// Select all text inside the agent prompt input.
+    PromptSelectAllRequested,
 }
 
 /// Workspace content-search channel (UI-050).

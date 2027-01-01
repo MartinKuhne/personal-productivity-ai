@@ -696,6 +696,12 @@ pub(super) fn reduce_agent(state: &mut AppState, message: AgentMessage) -> Vec<T
             });
             Vec::new()
         }
+        AgentMessage::PromptContextMenuOpened { .. }
+        | AgentMessage::PromptCutRequested { .. }
+        | AgentMessage::PromptCopyRequested { .. }
+        | AgentMessage::PromptPasteRequested { .. }
+        | AgentMessage::PromptPasteReceived { .. }
+        | AgentMessage::PromptSelectAllRequested => Vec::new(),
     }
 }
 
