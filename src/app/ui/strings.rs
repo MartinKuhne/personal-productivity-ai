@@ -766,6 +766,19 @@ pub const SHOW_IN_EXPLORER_ACTION: &str = "Show in File Explorer";
 /// Context menu item to copy file path to clipboard.
 pub const COPY_PATH_ACTION: &str = "Copy path";
 
+// Clipboard / selection actions
+/// Context menu item to cut selected text to the clipboard.
+pub const CUT_ACTION: &str = "Cut";
+
+/// Context menu item to copy selected text to the clipboard.
+pub const COPY_ACTION: &str = "Copy";
+
+/// Context menu item to paste text from the clipboard.
+pub const PASTE_ACTION: &str = "Paste";
+
+/// Context menu item to select all text in the active surface or input.
+pub const SELECT_ALL_ACTION: &str = "Select All";
+
 /// Context menu item to open rename dialog.
 pub const RENAME_ACTION: &str = "Rename";
 

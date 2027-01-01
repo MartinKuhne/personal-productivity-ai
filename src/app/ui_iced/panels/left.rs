@@ -1271,6 +1271,10 @@ pub fn context_menu_items(
         ContextTarget::Tab { path, .. } => {
             file_menu_items(&path, context.note_skills, context.typst_available)
         }
+        // Non-tree targets have no tree context-menu rows.
+        ContextTarget::MarkdownViewer
+        | ContextTarget::AgentTranscript
+        | ContextTarget::AgentPrompt { .. } => Vec::new(),
     }
 }
 
