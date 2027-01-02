@@ -213,3 +213,41 @@ fn write_new_document_avoids_existing_name_with_date_suffix() {
         path
     );
 }
+
+#[test]
+fn strip_library_prefix_matches_exact_and_rejects_unrelated() {
+    let root = Path::new("/workspace/notes");
+    assert_eq!(
+        strip_library_prefix(root, Path::new("/workspace/notes/sub/doc.md")),
+        Some(PathBuf::from("sub/doc.md"))
+    );
+    assert_eq!(
+        strip_library_prefix(root, Path::new("/workspace/other/doc.md")),
+        None
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn strip_library_prefix_handles_windows_case_and_verbatim_prefixes() {
+    let root = Path::new(r"C:\Workspace\Notes");
+    assert_eq!(
+        strip_library_prefix(root, Path::new(r"c:\workspace\notes\sub\doc.md")),
+        Some(PathBuf::from(r"sub\doc.md"))
+    );
+    assert_eq!(
+        strip_library_prefix(root, Path::new(r"\\?\C:\Workspace\Notes\doc.md")),
+        Some(PathBuf::from("doc.md"))
+    );
+    assert_eq!(
+        strip_library_prefix(
+            Path::new(r"\\?\C:\Workspace\Notes"),
+            Path::new(r"c:\workspace\notes\sub\doc.md"),
+        ),
+        Some(PathBuf::from(r"sub\doc.md"))
+    );
+    assert_eq!(
+        strip_library_prefix(root, Path::new(r"D:\Workspace\Notes\doc.md")),
+        None
+    );
+}

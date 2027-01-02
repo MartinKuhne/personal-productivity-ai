@@ -752,9 +752,35 @@ impl AppOrchestrator {
             );
         }
 
+        let previous_roots: std::collections::HashSet<std::path::PathBuf> = self
+            .content_libraries
+            .iter()
+            .map(|lib| std::path::PathBuf::from(&lib.root_folder))
+            .collect();
+
         self.agent.set_agent_config(new_config.to_agent_config());
         self.inline_editor_enabled = new_config.inline_editor_enabled;
         self.content_libraries = new_config.content_libraries.clone();
+        let mut watch_errors: Vec<(std::path::PathBuf, String)> = Vec::new();
+        if let Some(watcher) = &mut self._watcher {
+            use notify::Watcher;
+            for lib in &self.content_libraries {
+                let root_path = std::path::PathBuf::from(&lib.root_folder);
+                if !previous_roots.contains(&root_path)
+                    && root_path.is_dir()
+                    && let Err(error) = watcher.watch(&root_path, notify::RecursiveMode::Recursive)
+                {
+                    watch_errors.push((root_path, error.to_string()));
+                }
+            }
+        }
+        for (root_path, error) in watch_errors {
+            self.log_file_operation_error(
+                "FILE-4006",
+                &format!("Failed to watch {}", root_path.display()),
+                &error,
+            );
+        }
         self.selection.tree_dirty = true;
         self.dialogs.batch_dialog_config.available_dirs = new_config
             .content_libraries

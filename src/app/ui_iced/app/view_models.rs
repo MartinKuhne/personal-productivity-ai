@@ -200,6 +200,8 @@ impl ViewModels {
         left.set_query(overlay.search.query());
         left.is_searching = overlay.search.is_filtering();
         left.results = overlay.search.results_arc();
+        left.tree_scroll = overlay.tree_scroll;
+        left.search_scroll = overlay.search_scroll;
         // UI-022: `from_app` has no modifier input and defaults the field
         // to `false`; the tracked keyboard state lives on the overlay, so
         // the override happens here alongside the other search merges.

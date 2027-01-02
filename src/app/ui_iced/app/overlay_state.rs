@@ -398,6 +398,10 @@ pub struct OverlayState {
     pub text_selection: SelectionStore,
     /// Last reported center document viewer viewport for virtualized rendering.
     pub doc_scroll: crate::ui_iced::render::ScrollSnapshot,
+    /// Last reported left-pane file-tree viewport for virtualized rendering.
+    pub tree_scroll: Option<ScrollSnapshot>,
+    /// Last reported left-pane search-results viewport for virtualized rendering.
+    pub search_scroll: Option<ScrollSnapshot>,
     /// The agent transcript's "Thinking Process" disclosure state.
     pub thinking_expanded: bool,
     /// Last reported background-logs viewport.
@@ -588,6 +592,8 @@ impl Default for OverlayState {
             cursor_slot: crate::ui_iced::pointer_area::CursorSlot::new(),
             text_selection: SelectionStore::new(),
             doc_scroll: crate::ui_iced::render::ScrollSnapshot::default(),
+            tree_scroll: None,
+            search_scroll: None,
             thinking_expanded: true,
             logs_scroll: None,
             agent_scroll: None,

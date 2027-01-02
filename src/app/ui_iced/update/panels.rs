@@ -470,6 +470,20 @@ pub(super) fn reduce_tree(state: &mut AppState, message: TreeMessage) -> Vec<Tas
             state.app.orchestrator.selection.selected_files.clear();
             Vec::new()
         }
+        TreeMessage::ScrollReported {
+            offset_y,
+            viewport_height,
+            content_height,
+        } => {
+            let snapshot = ScrollSnapshot {
+                offset_y,
+                viewport_height,
+                content_height,
+            };
+            state.overlay.tree_scroll = Some(snapshot);
+            state.models.left.tree_scroll = Some(snapshot);
+            Vec::new()
+        }
     }
 }
 
@@ -912,6 +926,8 @@ pub(super) fn reduce_search(state: &mut AppState, message: SearchMessage) -> Vec
         }
         SearchMessage::Submitted { query } => {
             state.overlay.search.set_query(query);
+            state.overlay.search_scroll = None;
+            state.models.left.search_scroll = None;
             let Some(term) = state.overlay.search.submit() else {
                 return Vec::new();
             };
@@ -919,6 +935,8 @@ pub(super) fn reduce_search(state: &mut AppState, message: SearchMessage) -> Vec
         }
         SearchMessage::Cleared => {
             state.overlay.search.clear();
+            state.overlay.search_scroll = None;
+            state.models.left.search_scroll = None;
             Vec::new()
         }
         SearchMessage::ResultsReady { query, results } => {
@@ -926,6 +944,20 @@ pub(super) fn reduce_search(state: &mut AppState, message: SearchMessage) -> Vec
                 .overlay
                 .search
                 .apply_results(&query, Arc::unwrap_or_clone(results));
+            Vec::new()
+        }
+        SearchMessage::ScrollReported {
+            offset_y,
+            viewport_height,
+            content_height,
+        } => {
+            let snapshot = ScrollSnapshot {
+                offset_y,
+                viewport_height,
+                content_height,
+            };
+            state.overlay.search_scroll = Some(snapshot);
+            state.models.left.search_scroll = Some(snapshot);
             Vec::new()
         }
     }

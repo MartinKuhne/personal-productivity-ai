@@ -286,6 +286,8 @@ impl AppState {
             left.set_query(self.overlay.search.query());
             left.is_searching = self.overlay.search.is_filtering();
             left.results = self.overlay.search.results_arc();
+            left.tree_scroll = self.overlay.tree_scroll;
+            left.search_scroll = self.overlay.search_scroll;
             left.multi_select = self.overlay.modifiers.shift();
             left.hovered_row = self.overlay.hovered_tree_row.clone();
             self.models.left = left;

@@ -187,6 +187,66 @@ pub fn date_suffixed_name(file_name: &str) -> String {
     format!("{} {}{}", stem, date_str, ext)
 }
 
+/// Strip a content-library `root` prefix from `path`, returning the
+/// library-relative remainder.
+///
+/// Uses `Path::strip_prefix` first. On Windows, falls back to stripping any
+/// leading `\\?\` verbatim prefix and matching path components
+/// case-insensitively so watcher events whose drive letter, casing, or
+/// verbatim prefix differ from `root_folder` still match their library.
+#[must_use]
+pub fn strip_library_prefix(root: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        strip_windows_prefix_case_insensitive(root, path)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> Cow<'_, Path> {
+    if let Some(raw) = path.to_str()
+        && let Some(stripped) = raw.strip_prefix(r"\\?\")
+    {
+        return Cow::Owned(PathBuf::from(stripped));
+    }
+    Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+fn strip_windows_prefix_case_insensitive(root: &Path, path: &Path) -> Option<PathBuf> {
+    let norm_root = strip_verbatim_prefix(root);
+    let norm_path = strip_verbatim_prefix(path);
+    let mut root_comps = norm_root.components();
+    let mut path_comps = norm_path.components();
+
+    for root_comp in &mut root_comps {
+        let path_comp = path_comps.next()?;
+        let matched = match (root_comp, path_comp) {
+            (Component::Prefix(a), Component::Prefix(b)) => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+            (Component::RootDir, Component::RootDir) => true,
+            (Component::Normal(a), Component::Normal(b)) => a
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()),
+            (a, b) => a == b,
+        };
+        if !matched {
+            return None;
+        }
+    }
+
+    Some(path_comps.collect())
+}
+
 #[cfg(test)]
 #[path = "path_tests.rs"]
 mod tests;

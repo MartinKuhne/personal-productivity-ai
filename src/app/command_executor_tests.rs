@@ -1946,6 +1946,52 @@ fn save_options_still_propagates_in_memory_when_persistence_fails() {
     assert!(orch.selection.tree_dirty);
 }
 
+#[test]
+fn save_options_registers_newly_added_library_with_live_watcher() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let watcher = notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
+        if let Ok(event) = res {
+            let _ = event_tx.send(event);
+        }
+    })
+    .expect("watcher");
+
+    let mut orch = harness();
+    orch._watcher = Some(watcher);
+
+    let mut update = sample_options_update();
+    update.content_libraries.push(ContentLibrary {
+        root_folder: dir.path().to_string_lossy().to_string(),
+        name: "DynamicLib".to_string(),
+        kind: "text".to_string(),
+        readonly: false,
+        priority: 0,
+    });
+    orch.apply_user_command(UserCommand::SaveOptions(Box::new(update)));
+
+    let created = dir.path().join("watched-after-options.md");
+    std::fs::write(&created, "# Hello\n").expect("write note");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut observed = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(ev) = event_rx.recv_timeout(std::time::Duration::from_millis(100))
+            && ev
+                .paths
+                .iter()
+                .any(|p| p.file_name() == created.file_name())
+        {
+            observed = true;
+            break;
+        }
+    }
+    assert!(
+        observed,
+        "a content library added via SaveOptions must be registered on the live watcher"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // LLM OAuth (surface A — Chat models submenu)
 // ---------------------------------------------------------------------------
