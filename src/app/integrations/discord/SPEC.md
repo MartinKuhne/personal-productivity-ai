@@ -73,7 +73,7 @@ The Discord integration follows the existing FastMd architecture:
 The bot integrates with FastMd's existing systems:
 
 - **Configuration**: Uses `config::DiscordConfig` loaded from main config
-- **Agent/LLM**: Calls into `agent::llm_client` for LLM responses (to be implemented)
+- **Agent/LLM**: Calls into `agent::llm_client` for LLM responses
 - **Event Bus**: Publishes interaction events to `bus::events::messages` for UI observability
 - **Logging**: Uses `tracing` for structured logging
 

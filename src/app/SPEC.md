@@ -76,17 +76,18 @@
 - [REQ-459] The FastMD Viewer SHALL support a configuration key `pdf_converter_command` as an array of command and arguments that include `{input}` and `{output}` placeholders
 - [REQ-459A] When exporting Markdown to PDF, the FastMD Viewer SHALL use a base text size of 10pt, and heading sizes of 16pt (H1), 14pt (H2), and 12pt (H3)
 
-### Background Process Log Tab
-- [REQ-460] The FastMD Viewer SHALL provide a Background Processes tab in the center panel tab bar that displays real-time output from background processes.
-- [REQ-461A] When the first background task starts, the FastMD Viewer SHALL open the Background Processes tab.
-- [REQ-461B] The FastMD Viewer SHALL allow the user to close the Background Processes tab.
-- [REQ-461C] When the user selects View → Background Processes, the FastMD Viewer SHALL open or focus the Background Processes tab.
-- [REQ-462] The FastMD Viewer SHALL include in each Background Process Log entry a timestamp in HH:MM:SS.mmm format, the process category (Indexer, Watcher, PDF Converter, Image Vision, LLM Tools), and the message text.
-- [REQ-463]  The FastMD Viewer SHALL provide filter controls for process category and text search in the Background Processes tab.
+### Background Process Log
+- [REQ-460] The FastMD Viewer SHALL provide a floating, movable **Background operations** utility window that displays real-time output from background processes and persists its geometry across restarts.
+- [REQ-461A] *(Deprecated)* Superseded by on-demand window toggling via `REQ-461C`.
+- [REQ-461B] The FastMD Viewer SHALL allow the user to close the Background operations window via its title-bar close button or by untoggling it in the `Windows...` submenu.
+- [REQ-461C] When the user selects `☰ → Windows... → Background operations`, the FastMD Viewer SHALL toggle the visibility of the Background operations window.
+- [REQ-462] The FastMD Viewer SHALL include in each Background Process Log entry a timestamp in HH:MM:SS.mmm format, the process category (`Indexer`, `Watcher`, `PDF Converter`, `Image Vision`, `LLM Tools`, `Print`, `Batch`), and the message text.
+- [REQ-463] The FastMD Viewer SHALL provide filter controls for process category and text search in the Background operations window.
 - [REQ-464A] The FastMD Viewer SHALL retain the last 10,000 Background Process Log entries in memory.
 - [REQ-464B] When the application exits, the FastMD Viewer SHALL write the in-memory Background Process Log to `logs/background-process.log` in the user config directory.
-- [REQ-465A] While the user has not manually scrolled up in the Background Processes tab, the tab SHALL auto-scroll to the newest entry.
-- [REQ-465B] If the user has manually scrolled up, then the Background Processes tab SHALL pause auto-scroll until the user scrolls to the bottom.
+- [REQ-465A] While the user has not manually scrolled up in the Background operations window, the view SHALL auto-scroll to the newest entry.
+- [REQ-465B] If the user has manually scrolled up, then the Background operations window SHALL pause auto-scroll until the user scrolls to the bottom.
+- [REQ-466] If background worker events outpace UI consumption and overflow the event channel, the system SHALL record and surface an overflow/dropped-events notice and continue delivering subsequent events rather than stalling background event delivery.
 
 ### Image Support (Vision)
 - [REQ-470] When initial indexing runs or when the file watcher receives a file system change notification, the FastMD Viewer SHALL scan all configured image libraries for files with extensions `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`, `.tiff`, and `.avif`.
