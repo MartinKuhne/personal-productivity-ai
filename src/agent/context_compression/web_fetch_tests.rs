@@ -55,12 +55,11 @@ fn compresses_datamarked_web_fetch_preserving_envelope_and_recovery_metadata() {
     assert_eq!(data["cursor"], "cur-123");
     assert_eq!(data["hint"], "More lines remain.");
     assert_eq!(data["from_cache"], false);
-    assert!(
-        data["content"]
-            .as_str()
-            .unwrap()
-            .contains("https://example.com/async-rust")
-    );
+    let notice = data["content"].as_str().unwrap();
+    assert!(notice.contains("https://example.com/async-rust"));
+    assert!(notice.contains("Already read in a previous turn"));
+    assert!(notice.contains("Do not re-fetch"));
+    assert!(notice.contains("send cursor only"));
     assert!(!compressed.contains("Paragraph 15"));
 }
 
@@ -89,12 +88,10 @@ fn cursor_only_fetch_omits_url_and_uses_page_notice() {
     let data = &parsed["data"];
     assert!(data.get("url").is_none());
     assert_eq!(data["cursor"], "cur-next");
-    assert!(
-        data["content"]
-            .as_str()
-            .unwrap()
-            .contains("Re-run web_fetch with the page url or cursor")
-    );
+    let notice = data["content"].as_str().unwrap();
+    assert!(notice.contains("Already read in a previous turn"));
+    assert!(notice.contains("Do not re-fetch"));
+    assert!(notice.contains("send cursor only"));
 }
 
 #[test]

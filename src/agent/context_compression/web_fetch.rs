@@ -203,10 +203,10 @@ fn build_omission_notice(
     };
     match url {
         Some(u) => format!(
-            "[Omitted {span} from previous turn web_fetch for {u}. Re-run web_fetch with this url (or cursor) if needed.]"
+            "[Already read in a previous turn; {span} omitted for {u}. Do not re-fetch unless you need an exact detail not in your prior notes; to read remaining unseen lines, send cursor only.]"
         ),
         None => format!(
-            "[Omitted {span} from previous turn web_fetch page. Re-run web_fetch with the page url or cursor if needed.]"
+            "[Already read in a previous turn; {span} omitted. Do not re-fetch unless you need an exact detail not in your prior notes; to read remaining unseen lines, send cursor only.]"
         ),
     }
 }

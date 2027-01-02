@@ -78,7 +78,7 @@ pub const CURSOR_PAGE_VS_TOTAL_BLOCK: &str = "This tool returns one page. The re
 pub const SEARCH_EMAIL_CANONICAL_DESCRIPTION: &str = "Search emails by keyword, folder, date, sender, recipient, or status. Give one or more filters. This tool returns one page with a maximum of 32 emails. The results field has only the emails on THIS page. The `count` field is the number of emails on THIS page. The `total` field is the count on ALL pages. You have NOT received all emails. Example: `total` 252 with `count` 32 means you received 32 emails, and 220 remain. Omit `cursor` on the first call. Give the `cursor` back unchanged to get the next page. When `cursor` is given, other search parameters are ignored. When the response has no `cursor`, you have all pages.";
 
 /// Description for `web_fetch` cursor-based pagination (TOOL-026b).
-pub const WEB_FETCH_CURSOR_DESCRIPTION: &str = "Get a URL and change its content to Markdown. This tool returns one page with a maximum of 64 lines. The content field has only the lines on THIS page. The `count` field is the number of lines on THIS page. The `total_lines` field is the count on ALL pages. You have NOT received all lines. Omit `cursor` on the first call. Give the `cursor` back unchanged to get the next page. When `cursor` is given, other search parameters are ignored. To read from the start again, use `force_refetch`.";
+pub const WEB_FETCH_CURSOR_DESCRIPTION: &str = "Get a URL and change its content to Markdown. This tool returns one page with a maximum of 64 lines. The `content` field has only the lines on THIS page. Compare `count` with `total_lines` to see how many lines remain. Omit `cursor` on the first call. To read the next page, send ONLY `cursor` unchanged and omit `url`. When `cursor` is given, other parameters are ignored. Do NOT send the same `url` again without `cursor`; that restarts at page 1 and repeats the same lines. When the response has no `cursor`, you have all pages; do NOT call again. Stop reading pages as soon as you have the facts you need. Do NOT re-fetch a URL you already read unless the user asks for a live refresh.";
 
 /// Hint string emitted on the final page of a cursor pagination (TOOL-025).
 pub const FINAL_PAGE_HINT: &str = "Final page.";
@@ -202,22 +202,21 @@ pub const FIELD_WEB_DELEGATE_INPUT_INSTRUCTION: &str =
 
 pub const WEB_FETCH_DESCRIPTION: &str = WEB_FETCH_CURSOR_DESCRIPTION;
 
-pub const FIELD_WEB_FETCH_INPUT_URL: &str =
-    "The full URL to read. Example: `https://example.com/page`.";
+pub const FIELD_WEB_FETCH_INPUT_URL: &str = "The full URL to read on the first call. Example: `https://example.com/page`. Omit `url` when sending `cursor`. Do NOT re-send a URL you already fetched.";
+
+/// `cursor` parameter description specific to `web_fetch`.
+pub const FIELD_WEB_FETCH_INPUT_CURSOR: &str = "Omit on the first call. To read the next page of lines, send ONLY this `cursor` value unchanged and omit `url`. When `cursor` is given, other parameters are ignored.";
 
 pub const FIELD_WEB_FETCH_INPUT_HEADERS: &str =
     "Set to `true` to include the HTTP response headers. Default: `false`.";
 
-pub const FIELD_WEB_FETCH_INPUT_FORCE_REFETCH: &str =
-    "Set to `true` to read from the source again and start at the first page. Default: `false`.";
+pub const FIELD_WEB_FETCH_INPUT_FORCE_REFETCH: &str = "Bypass the cache and download the URL again from page 1. Default: `false`. Keep `false` in normal use. Do NOT use this to paginate or re-read content you already fetched; use it only when the user asks for a live refresh.";
 
-pub const FIELD_WEB_FETCH_RESPONSE_CONTENT: &str = "Only the Markdown lines on THIS page. These are NOT all lines. Compare the line count with `total_lines`.";
+pub const FIELD_WEB_FETCH_RESPONSE_CONTENT: &str = "The Markdown lines on THIS page. Compare `count` with `total_lines`; if no `cursor` is returned, these are all lines.";
 
-pub const FIELD_WEB_FETCH_RESPONSE_TOTAL_LINES: &str =
-    "The line count on ALL pages. Not the count on this page. You received only `count` lines.";
+pub const FIELD_WEB_FETCH_RESPONSE_TOTAL_LINES: &str = "The total line count across ALL pages. Compare with `count`; when `count` equals `total_lines` and `cursor` is absent, you have the full page.";
 
-pub const FIELD_WEB_FETCH_RESPONSE_FROM_CACHE: &str =
-    "Set to `true` when the response comes from cache.";
+pub const FIELD_WEB_FETCH_RESPONSE_FROM_CACHE: &str = "Set to `true` when served from cache. If `true` on page 1 without a cursor, you already fetched this URL; do not fetch it again.";
 
 /// Warning code emitted when headless browser rendering fails and triggers HTTP fallback.
 pub const TOOL_W001_BROWSER_FETCH_FAILED: &str = "TOOL-W001";
