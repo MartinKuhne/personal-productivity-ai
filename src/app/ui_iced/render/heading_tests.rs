@@ -136,3 +136,38 @@ fn test_heading_block_with_source_file_builds() {
     let element = heading_block(&spans, Some(std::path::Path::new("/tmp/a.md")));
     let _ = element;
 }
+
+#[test]
+fn test_heading_block_with_selection_registers_heading_text() {
+    use crate::ui_iced::selectable_text::{
+        BlockSeparator, SelectionStore, SelectionSurfaceId, TextBlockId,
+    };
+
+    let store = SelectionStore::new();
+    let spans = heading_spans(&[text("Section One")], 2, palette());
+    let target = SelectionTarget::new(
+        &store,
+        SelectionSurfaceId::MarkdownViewer,
+        TextBlockId(3),
+        BlockSeparator::Paragraph,
+    );
+
+    let owned = heading_block_with_selection(&spans, None, Some(target));
+    assert_eq!(owned.as_widget().size().width, iced::Length::Fill);
+
+    let borrowed = heading_block_borrowed_with_selection(&spans, None, Some(target));
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(400.0, 80.0),
+        borrowed,
+    );
+    ui.click(iced::Point::new(1.0, 1.0))
+        .expect("click triggers update");
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    assert_eq!(
+        store
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("Section One")
+    );
+}

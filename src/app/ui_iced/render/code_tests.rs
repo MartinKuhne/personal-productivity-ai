@@ -132,3 +132,48 @@ fn test_code_block_borrowed_empty_unicode_and_highlighted() {
     }]);
     let _ = code_block_borrowed(&unicode);
 }
+
+#[test]
+fn test_code_plain_text_and_selectable_code_blocks() {
+    use crate::ui_iced::selectable_text::{
+        BlockSeparator, SelectionStore, SelectionSurfaceId, TextBlockId,
+    };
+
+    let plain = model(Some("rust"), "fn main() {}");
+    assert_eq!(code_plain_text(&plain), "fn main() {}");
+
+    let highlighted = code_block_model_with_search(
+        Some("rust"),
+        "fn main() {}",
+        Some("main"),
+        true,
+        Palette::fastmd_dark(),
+    );
+    assert_eq!(code_plain_text(&highlighted), "fn main() {}");
+
+    let store = SelectionStore::new();
+    let target = SelectionTarget::new(
+        &store,
+        SelectionSurfaceId::MarkdownViewer,
+        TextBlockId(5),
+        BlockSeparator::Paragraph,
+    );
+    let _owned_plain = code_block_with_selection(&plain, Some(target));
+    let _owned_hi = code_block_with_selection(&highlighted, Some(target));
+
+    let borrowed = code_block_borrowed_with_selection(&highlighted, Some(target));
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(400.0, 120.0),
+        borrowed,
+    );
+    ui.click(iced::Point::new(1.0, 1.0))
+        .expect("click triggers update");
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    assert_eq!(
+        store
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("fn main() {}")
+    );
+}

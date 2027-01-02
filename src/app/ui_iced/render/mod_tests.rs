@@ -1201,3 +1201,203 @@ fn test_render_cached_document_borrowed_empty_document() {
         elem,
     );
 }
+
+#[test]
+fn test_render_context_with_selection_does_not_invalidate_cache() {
+    let store = SelectionStore::new();
+    let doc = Arc::new(Document::new("# Title\n\nBody paragraph.".to_string()));
+    let ctx_plain = plain_ctx(None);
+    let ctx_sel = plain_ctx(None).with_selection(store.clone());
+    assert!(ctx_plain.selection.is_none());
+    assert!(ctx_sel.selection.is_some());
+
+    let mut cache = DocumentRenderCache::default();
+    cache.refresh_with_doc(1, &doc, None, 800.0, &ctx_plain);
+    assert_eq!(cache.layer1_rebuilds(), 1);
+    assert_eq!(cache.layer2_rebuilds(), 1);
+    assert_eq!(cache.layer3_rebuilds(), 1);
+
+    // Passing a SelectionStore must still hit all three cache layers.
+    assert!(
+        cache
+            .get_if_matching_rev(1, None, 800.0, &ctx_sel)
+            .is_some()
+    );
+    cache.refresh_with_doc(1, &doc, None, 800.0, &ctx_sel);
+    assert_eq!(cache.layer1_rebuilds(), 1);
+    assert_eq!(cache.layer2_rebuilds(), 1);
+    assert_eq!(cache.layer3_rebuilds(), 1);
+}
+
+#[test]
+fn test_collect_full_document_blocks_orders_ids_and_separators() {
+    let md = "\
+# Heading
+
+Paragraph text.
+
+```rust
+let x = 1;
+```
+
+| H1 | H2 |
+| --- | --- |
+| A1 | A2 |
+
+---
+";
+    let fm_rows = yaml::yaml_rows(&[("title".to_string(), "Doc".to_string())], 600.0);
+    let events = crate::markdown::parse_markdown_to_events(md);
+    let blocks = blocks_from_events(&events, 600.0, &plain_ctx(None));
+    let collected = collect_full_document_blocks(&fm_rows, &blocks);
+
+    let expected_ids: Vec<TextBlockId> = (0..collected.len()).map(TextBlockId).collect();
+    let actual_ids: Vec<TextBlockId> = collected.iter().map(|(id, _, _)| *id).collect();
+    assert_eq!(
+        actual_ids, expected_ids,
+        "block IDs must be strictly monotonic"
+    );
+
+    assert_eq!(
+        collected[0],
+        (TextBlockId(0), "title".to_string(), BlockSeparator::Tab)
+    );
+    assert_eq!(
+        collected[1],
+        (TextBlockId(1), "Doc".to_string(), BlockSeparator::Line)
+    );
+    assert_eq!(
+        collected[2],
+        (
+            TextBlockId(2),
+            "Heading".to_string(),
+            BlockSeparator::Paragraph
+        )
+    );
+    assert_eq!(
+        collected[3],
+        (
+            TextBlockId(3),
+            "Paragraph text.".to_string(),
+            BlockSeparator::Paragraph
+        )
+    );
+    assert_eq!(
+        collected[4],
+        (
+            TextBlockId(4),
+            "let x = 1;\n".to_string(),
+            BlockSeparator::Paragraph
+        )
+    );
+    assert_eq!(
+        collected[5],
+        (TextBlockId(5), "H1".to_string(), BlockSeparator::Tab)
+    );
+    assert_eq!(
+        collected[6],
+        (TextBlockId(6), "H2".to_string(), BlockSeparator::Line)
+    );
+    assert_eq!(
+        collected[7],
+        (TextBlockId(7), "A1".to_string(), BlockSeparator::Tab)
+    );
+    assert_eq!(
+        collected[8],
+        (TextBlockId(8), "A2".to_string(), BlockSeparator::Line)
+    );
+    assert_eq!(
+        collected.len(),
+        9,
+        "separators and spacers consume zero IDs"
+    );
+}
+
+#[test]
+fn test_virtualized_render_populates_full_document_blocks_for_select_all() {
+    let mut md = String::new();
+    for i in 0..160 {
+        md.push_str(&format!("Paragraph number {i}.\n\n"));
+    }
+    let doc = Arc::new(Document::new(md));
+    let store = SelectionStore::new();
+    let ctx = plain_ctx(None).with_selection(store.clone());
+    let mut cache = DocumentRenderCache::default();
+    cache.refresh_with_doc(1, &doc, None, 800.0, &ctx);
+
+    let (fm, blocks) = cache
+        .get_if_matching_rev(1, None, 800.0, &ctx)
+        .expect("cached doc");
+    assert!(blocks.len() > VIRTUALIZATION_BLOCK_THRESHOLD);
+    let height_index = cache.height_index().expect("height index");
+
+    let elem = render_cached_document_virtual(
+        fm,
+        blocks,
+        height_index,
+        ScrollSnapshot::new(0.0, 600.0),
+        &ctx,
+    );
+    let _ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(800.0, 600.0),
+        elem,
+    );
+
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    let copied = store
+        .selected_text(SelectionSurfaceId::MarkdownViewer)
+        .expect("full document selected");
+    assert!(copied.contains("Paragraph number 0."));
+    assert!(copied.contains("Paragraph number 159."));
+}
+
+#[test]
+fn test_sync_selection_blocks_runs_once_per_full_layer3_rebuild() {
+    let doc = Arc::new(Document::new("First alpha.\n\nSecond alpha.".to_string()));
+    let store = SelectionStore::new();
+    let ctx = plain_ctx(None).with_search("alpha").with_active_match(0);
+    let mut cache = DocumentRenderCache::default();
+    cache.refresh_with_doc(1, &doc, None, 800.0, &ctx);
+
+    cache.sync_selection_blocks(&store);
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    let initial = store
+        .selected_text(SelectionSurfaceId::MarkdownViewer)
+        .expect("selected");
+    assert!(initial.contains("First alpha."));
+    assert!(initial.contains("Second alpha."));
+
+    // Advance active match (active-only patch): text unchanged, no overwrite needed.
+    let ctx_next = plain_ctx(None).with_search("alpha").with_active_match(1);
+    cache.refresh_with_doc(1, &doc, None, 800.0, &ctx_next);
+    store.set_full_document_blocks(
+        SelectionSurfaceId::MarkdownViewer,
+        vec![(
+            TextBlockId(0),
+            "sentinel".to_string(),
+            BlockSeparator::Paragraph,
+        )],
+    );
+    cache.sync_selection_blocks(&store);
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    assert_eq!(
+        store
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("sentinel"),
+        "active-match-only patch must not trigger a full block re-sync"
+    );
+
+    // Changing doc revision triggers a full Layer 3 rebuild and re-syncs.
+    let doc2 = Arc::new(Document::new("Updated doc.".to_string()));
+    cache.refresh_with_doc(2, &doc2, None, 800.0, &plain_ctx(None));
+    cache.sync_selection_blocks(&store);
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    assert_eq!(
+        store
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("Updated doc.")
+    );
+}

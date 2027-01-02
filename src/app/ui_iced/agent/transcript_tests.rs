@@ -13,15 +13,21 @@
 //! fires on.
 #![allow(clippy::assertions_on_constants)]
 
+use std::cell::Cell;
+
 use crate::ui::strings;
 use crate::ui::theme::Palette;
 use crate::ui_iced::logs::{self, ScrollSnapshot};
-use crate::ui_iced::message::{AgentMessage, Message, RenderMessage};
+use crate::ui_iced::message::{AgentMessage, Message, RenderMessage, SelectionMessage};
+use crate::ui_iced::selectable_text::{SelectionStore, SelectionSurfaceId};
 
 use super::{
-    AGENT_TRANSCRIPT_SCROLLABLE_ID, TRANSCRIPT_SPACING, TRANSCRIPT_TEXT_SIZE,
-    agent_transcript_view, link_activated_message, markdown_settings, markdown_style,
-    render_markdown_items, render_turn, scroll_reported_message, thinking_block, transcript_body,
+    AGENT_TRANSCRIPT_SCROLLABLE_ID, SelectableMarkdownViewer, TRANSCRIPT_SPACING,
+    TRANSCRIPT_TEXT_SIZE, agent_transcript_view, agent_transcript_view_with_selection,
+    link_activated_message, markdown_settings, markdown_style, render_markdown_items,
+    render_markdown_items_with_selection, render_turn, render_turn_with_selection,
+    scroll_reported_message, thinking_block, thinking_block_with_selection, transcript_body,
+    transcript_body_with_selection,
 };
 use crate::ui_iced::agent::panel_state::TranscriptTurn;
 use crate::ui_iced::agent::test_support::base_vm;
@@ -309,4 +315,277 @@ fn follow_intent_reuses_logs_should_follow() {
 fn thinking_label_string_is_present() {
     // The placeholder text is a hoisted string constant, not a literal.
     assert!(!strings::AGENT_THINKING_LABEL.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// SelectableMarkdownViewer & SelectionStore integration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn selectable_markdown_viewer_on_link_click_has_no_source_file() {
+    let msg = <SelectableMarkdownViewer as iced::widget::markdown::Viewer<
+        '_,
+        Message,
+        iced::Theme,
+        iced::Renderer,
+    >>::on_link_click("https://docs.example".to_string());
+
+    assert_eq!(
+        msg,
+        Message::Render(RenderMessage::LinkActivated {
+            url: "https://docs.example".to_string(),
+            source_file: None,
+        })
+    );
+}
+
+#[test]
+fn monotonic_block_ids_advance_across_thinking_user_and_assistant() {
+    let mut vm = base_vm().with_thinking_expanded(true);
+    vm.thinking = "Step one reasoning".to_string();
+    let turns = std::sync::Arc::make_mut(&mut vm.turns);
+    turns.push(TranscriptTurn::User {
+        text: "Hello assistant".to_string(),
+    });
+    turns.push(TranscriptTurn::assistant(
+        "# Heading\n\nParagraph text\n\n```rust\nlet x = 1;\nlet y = 2;\n```",
+    ));
+
+    let store = SelectionStore::new();
+    let counter = Cell::new(0usize);
+
+    let _ = thinking_block_with_selection(&vm, &store, &counter);
+    assert_eq!(counter.get(), 1, "expanded thinking allocates 1 block");
+
+    let _ = render_turn_with_selection(&vm.turns[0], &store, &counter);
+    assert_eq!(counter.get(), 2, "user turn allocates 1 block");
+
+    let _ = render_turn_with_selection(&vm.turns[1], &store, &counter);
+    assert_eq!(
+        counter.get(),
+        6,
+        "heading (1) + paragraph (1) + 2 code lines (2) = 4 blocks"
+    );
+}
+
+#[test]
+fn collapsed_thinking_allocates_no_block_id() {
+    let mut vm = base_vm().with_thinking_expanded(false);
+    vm.thinking = "hidden".to_string();
+    let store = SelectionStore::new();
+    let counter = Cell::new(0usize);
+
+    let _ = thinking_block_with_selection(&vm, &store, &counter);
+    assert_eq!(
+        counter.get(),
+        0,
+        "collapsed thinking must not consume an id"
+    );
+}
+
+fn pump_update(ui: &mut iced_test::Simulator<'_, Message>) {
+    let pos = iced::Point::new(1.0, 1.0);
+    ui.point_at(pos);
+    ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position: pos,
+    })]);
+}
+
+#[test]
+fn viewer_renders_nested_lists_quotes_tables_images_and_empty_code() {
+    let md = "\
+> Quoted line\n\
+\n\
+- Bullet one\n\
+  - Nested bullet\n\
+- [x] Done task\n\
+\n\
+1. First ordered\n\
+2. Second ordered\n\
+\n\
+| Col A | Col B |\n\
+| --- | --- |\n\
+| r1a | r1b |\n\
+| r2a | r2b |\n\
+\n\
+![alt label](https://example.test/img.png)\n\
+\n\
+```text\n\
+```\n";
+
+    let items: Vec<_> = iced::widget::markdown::parse(md).collect();
+    let store = SelectionStore::new();
+    let counter = Cell::new(0usize);
+    let mut ui = iced_test::simulator(render_markdown_items_with_selection(
+        &items, &store, &counter,
+    ));
+
+    // Trigger one update pass so every selectable widget registers with the store.
+    pump_update(&mut ui);
+
+    assert!(
+        counter.get() >= 11,
+        "expected blocks for quote, nested list, task, ordered list, table cells, and image alt; got {}",
+        counter.get()
+    );
+    assert!(store.select_all(SelectionSurfaceId::AgentTranscript));
+    let copied = store
+        .selected_text(SelectionSurfaceId::AgentTranscript)
+        .expect("select_all should copy transcript markdown");
+
+    for needle in [
+        "Quoted line",
+        "Bullet one",
+        "Nested bullet",
+        "Done task",
+        "First ordered",
+        "Second ordered",
+        "Col A\tCol B",
+        "r1a\tr1b",
+        "r2a\tr2b",
+        "alt label",
+    ] {
+        assert!(
+            copied.contains(needle),
+            "expected copied text to contain {needle:?}, got:\n{copied}"
+        );
+    }
+}
+
+#[test]
+fn code_block_lines_join_with_single_newlines_before_next_paragraph() {
+    let md = "```rust\nlet a = 1;\nlet b = 2;\n```\n\nAfter code.";
+    let items: Vec<_> = iced::widget::markdown::parse(md).collect();
+    let store = SelectionStore::new();
+    let counter = Cell::new(0usize);
+
+    let mut ui = iced_test::simulator(render_markdown_items_with_selection(
+        &items, &store, &counter,
+    ));
+    pump_update(&mut ui);
+
+    assert!(store.select_all(SelectionSurfaceId::AgentTranscript));
+    let copied = store
+        .selected_text(SelectionSurfaceId::AgentTranscript)
+        .expect("expected copied code block text");
+    assert_eq!(copied, "let a = 1;\nlet b = 2;\n\nAfter code.");
+}
+
+#[test]
+fn heading_metrics_match_markdown_settings_and_rungs() {
+    use hoarfrost::token::typography;
+    use iced::widget::markdown::HeadingLevel;
+
+    let settings = markdown_settings();
+    let expected = [
+        (
+            HeadingLevel::H1,
+            settings.h1_size,
+            typography::TITLE_LG.iced_line_height(),
+        ),
+        (
+            HeadingLevel::H2,
+            settings.h2_size,
+            typography::TITLE_MD.iced_line_height(),
+        ),
+        (
+            HeadingLevel::H3,
+            settings.h3_size,
+            typography::TITLE_SM.iced_line_height(),
+        ),
+        (
+            HeadingLevel::H4,
+            settings.h4_size,
+            typography::BODY.iced_line_height(),
+        ),
+        (
+            HeadingLevel::H5,
+            settings.h5_size,
+            typography::CAPTION.iced_line_height(),
+        ),
+        (
+            HeadingLevel::H6,
+            settings.h6_size,
+            typography::CAPTION.iced_line_height(),
+        ),
+    ];
+    for (level, size, line_height) in expected {
+        assert_eq!(
+            super::heading_metrics(settings, &level),
+            (size, line_height)
+        );
+    }
+}
+
+#[test]
+fn transcript_body_with_selection_copies_thinking_user_and_assistant_in_order() {
+    let mut vm = base_vm().with_thinking_expanded(true);
+    vm.thinking = "Thinking first".to_string();
+    let turns = std::sync::Arc::make_mut(&mut vm.turns);
+    turns.push(TranscriptTurn::User {
+        text: "User second".to_string(),
+    });
+    turns.push(TranscriptTurn::assistant("Assistant third"));
+
+    let store = SelectionStore::new();
+    let mut ui = iced_test::simulator(transcript_body_with_selection(&vm, &store));
+    pump_update(&mut ui);
+
+    assert!(store.select_all(SelectionSurfaceId::AgentTranscript));
+    let copied = store
+        .selected_text(SelectionSurfaceId::AgentTranscript)
+        .expect("select_all should return full transcript text");
+    assert_eq!(copied, "Thinking first\n\nUser second\n\nAssistant third");
+}
+
+#[test]
+fn rendered_markdown_link_click_emits_link_activated_message() {
+    let items: Vec<_> =
+        iced::widget::markdown::parse("[Open docs](https://example.test/docs)").collect();
+    let store = SelectionStore::new();
+    let counter = Cell::new(0usize);
+    let mut ui = iced_test::simulator(render_markdown_items_with_selection(
+        &items, &store, &counter,
+    ));
+
+    let _ = ui.click("Open docs");
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        messages.contains(&Message::Render(RenderMessage::LinkActivated {
+            url: "https://example.test/docs".to_string(),
+            source_file: None,
+        })),
+        "clicking a link must emit LinkActivated with source_file: None, got {messages:?}"
+    );
+}
+
+#[test]
+fn agent_transcript_view_with_selection_emits_context_menu_on_right_click() {
+    let mut vm = base_vm();
+    std::sync::Arc::make_mut(&mut vm.turns).push(TranscriptTurn::assistant("Right click target"));
+
+    let store = SelectionStore::new();
+    let mut ui = iced_test::simulator(agent_transcript_view_with_selection(&vm, store.clone()));
+
+    let bounds = ui
+        .find("Right click target")
+        .expect("transcript text should be discoverable")
+        .bounds();
+    let center = iced::Point::new(bounds.x + bounds.width / 2.0, bounds.center_y());
+    let _ = ui.point_at(center);
+    ui.simulate([iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+        iced::mouse::Button::Right,
+    ))]);
+
+    let messages: Vec<Message> = ui.into_messages().collect();
+    assert!(
+        messages.contains(&Message::Selection(SelectionMessage::ContextMenuOpened {
+            surface: SelectionSurfaceId::AgentTranscript,
+        })),
+        "right-clicking transcript must emit ContextMenuOpened(AgentTranscript), got {messages:?}"
+    );
+    assert_eq!(
+        store.active_surface(),
+        Some(SelectionSurfaceId::AgentTranscript)
+    );
 }

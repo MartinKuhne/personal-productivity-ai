@@ -27,6 +27,10 @@
 use crate::markdown::{InlineElem, TextStyle, image_placeholder};
 use crate::ui::theme::Palette;
 use crate::ui_iced::message::{Message, RenderMessage};
+use crate::ui_iced::selectable_text::{
+    BlockSeparator, SelectableRich, SelectionStore, SelectionSurfaceId, TextBlockId,
+    selectable_rich,
+};
 use hoarfrost::token::space;
 use hoarfrost::token::typography;
 use iced::widget::rich_text;
@@ -290,6 +294,47 @@ pub fn rich_text_block_borrowed<'a>(
         })
 }
 
+/// Binding metadata attaching a rendered text widget to a [`SelectionStore`].
+#[derive(Clone, Copy, Debug)]
+pub struct SelectionTarget<'a> {
+    /// Shared selection store receiving block registrations and drag updates.
+    pub store: &'a SelectionStore,
+    /// Logical surface owning this text block.
+    pub surface: SelectionSurfaceId,
+    /// Monotonic document-order identifier for this block.
+    pub block_id: TextBlockId,
+    /// Separator appended after this block during multi-block copy.
+    pub separator: BlockSeparator,
+}
+
+impl<'a> SelectionTarget<'a> {
+    /// Creates a new selection target for a rendered block.
+    #[must_use]
+    pub const fn new(
+        store: &'a SelectionStore,
+        surface: SelectionSurfaceId,
+        block_id: TextBlockId,
+        separator: BlockSeparator,
+    ) -> Self {
+        Self {
+            store,
+            surface,
+            block_id,
+            separator,
+        }
+    }
+}
+
+/// Concatenates the raw text of `spans` for full-document selection registries.
+#[must_use]
+pub fn spans_plain_text(spans: &[SpanModel]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        out.push_str(&span.text);
+    }
+    out
+}
+
 /// [`rich_text_block_borrowed`] as a zero-copy [`Element`].
 #[must_use]
 pub fn rich_text_element_borrowed<'a>(
@@ -297,6 +342,48 @@ pub fn rich_text_element_borrowed<'a>(
     source_file: Option<&Path>,
 ) -> Element<'a, Message> {
     Element::new(rich_text_block_borrowed(models, source_file))
+}
+
+/// Renders span models as a selectable wrapped rich-text block borrowing text
+/// slices directly from `models` (`Cow::Borrowed`).
+#[must_use]
+pub fn selectable_rich_text_block_borrowed<'a>(
+    models: &'a [SpanModel],
+    source_file: Option<&Path>,
+    target: SelectionTarget<'_>,
+) -> SelectableRich<'a, String, Message, iced::Theme, iced::Renderer> {
+    let spans: Vec<Span<'a, String>> = models.iter().map(to_iced_span_borrowed).collect();
+    let source = source_file.map(Path::to_path_buf);
+    selectable_rich(spans)
+        .width(Length::Fill)
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .block_id(target.block_id)
+        .separator(target.separator)
+        .surface(target.surface)
+        .store(target.store.clone())
+        .on_link_click(move |url| {
+            Message::Render(RenderMessage::LinkActivated {
+                url,
+                source_file: source.clone(),
+            })
+        })
+}
+
+/// Renders span models as a zero-copy [`Element`], enabling selection when `target` is `Some`.
+#[must_use]
+pub fn rich_text_element_borrowed_with_selection<'a>(
+    models: &'a [SpanModel],
+    source_file: Option<&Path>,
+    target: Option<SelectionTarget<'_>>,
+) -> Element<'a, Message> {
+    match target {
+        Some(target) => Element::new(selectable_rich_text_block_borrowed(
+            models,
+            source_file,
+            target,
+        )),
+        None => rich_text_element_borrowed(models, source_file),
+    }
 }
 
 /// Builds the iced [`Span`] for one model.
@@ -355,6 +442,43 @@ pub fn rich_text_element(
     source_file: Option<&Path>,
 ) -> Element<'static, Message> {
     Element::new(rich_text_block(models, source_file))
+}
+
+/// Renders span models as an owned selectable wrapped rich-text block.
+#[must_use]
+pub fn selectable_rich_text_block(
+    models: &[SpanModel],
+    source_file: Option<&Path>,
+    target: SelectionTarget<'_>,
+) -> SelectableRich<'static, String, Message, iced::Theme, iced::Renderer> {
+    let spans: Vec<Span<'static, String>> = models.iter().map(to_iced_span).collect();
+    let source = source_file.map(Path::to_path_buf);
+    selectable_rich(spans)
+        .width(Length::Fill)
+        .wrapping(iced::widget::text::Wrapping::Word)
+        .block_id(target.block_id)
+        .separator(target.separator)
+        .surface(target.surface)
+        .store(target.store.clone())
+        .on_link_click(move |url| {
+            Message::Render(RenderMessage::LinkActivated {
+                url,
+                source_file: source.clone(),
+            })
+        })
+}
+
+/// Renders span models as an owned [`Element`], enabling selection when `target` is `Some`.
+#[must_use]
+pub fn rich_text_element_with_selection(
+    models: &[SpanModel],
+    source_file: Option<&Path>,
+    target: Option<SelectionTarget<'_>>,
+) -> Element<'static, Message> {
+    match target {
+        Some(target) => Element::new(selectable_rich_text_block(models, source_file, target)),
+        None => rich_text_element(models, source_file),
+    }
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ use crate::ui_iced::menu_surface::{refusal_label, refusal_row, safe_menu_id};
 use crate::ui_iced::message::{MenuMessage, Message};
 
 use super::command_router::route_command;
-use super::panels::{reduce_tab, reduce_tree};
+use super::panels::{reduce_agent, reduce_selection, reduce_tab, reduce_tree};
 // Log `trigger` labels for the menu routes ([RUST-021]). These name *who asked*
 // for the menu operation, so one log line identifies the caller as well as the
 // failure — the two menus share codes and helpers, and without the label a
@@ -34,6 +34,10 @@ pub(super) const TRIGGER_ROW_ENTERED: &str = "menu.row_entered";
 pub(super) const TRIGGER_TREE_CONTEXT_MENU: &str = "tree.context_menu_opened";
 /// Trigger: the tab strip asked for a tab's context menu.
 pub(super) const TRIGGER_TAB_CONTEXT_MENU: &str = "tab.context_menu_opened";
+/// Trigger: a read-only text-selection surface asked for its context menu.
+pub(super) const TRIGGER_SELECTION_CONTEXT_MENU: &str = "selection.context_menu_opened";
+/// Trigger: the agent prompt input asked for its context menu.
+pub(super) const TRIGGER_PROMPT_CONTEXT_MENU: &str = "agent_prompt.context_menu_opened";
 /// Trigger: the top bar asked for the hamburger menu.
 pub(super) const TRIGGER_HAMBURGER_OPEN: &str = "menu.opened";
 
@@ -375,10 +379,9 @@ pub(super) fn route_context_key(state: &mut AppState, key: MenuKey) -> Vec<Task<
 
 /// Routes a context-menu row's intent message to the reducer that owns it.
 ///
-/// Context rows emit only [`Message::Command`], [`Message::Tree`] and
-/// [`Message::Tab`] — that is the whole vocabulary the four builders
-/// produce. Anything else is a builder bug and is dropped rather than
-/// recursing into the top-level reducer.
+/// Context rows emit [`Message::Command`], [`Message::Tree`], [`Message::Tab`],
+/// [`Message::Selection`], and [`Message::Agent`]. Anything else is a builder
+/// bug and is dropped rather than recursing into the top-level reducer.
 fn route_row_message(state: &mut AppState, message: Message) -> Vec<Task<Message>> {
     match message {
         Message::Command(command) => route_command(state, command),
@@ -387,6 +390,8 @@ fn route_row_message(state: &mut AppState, message: Message) -> Vec<Task<Message
             reduce_tab(state, tab_message);
             Vec::new()
         }
+        Message::Selection(selection_message) => reduce_selection(state, selection_message),
+        Message::Agent(agent_message) => reduce_agent(state, agent_message),
         _ => Vec::new(),
     }
 }

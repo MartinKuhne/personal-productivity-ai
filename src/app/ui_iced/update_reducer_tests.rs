@@ -738,3 +738,391 @@ fn options_dialog_cancel_discards_draft_without_mutating_config() {
     assert!(!state.overlay.options.is_open());
     assert_eq!(state.app.config().searxng_url, original_url);
 }
+
+// ───────────────────── Selection & Prompt clipboard reducers ─────────────────────
+
+fn context_menu_keys(menu: &crate::ui_iced::app::ContextMenu) -> Vec<&str> {
+    let Some(card) = menu.cascade.open_cards().first() else {
+        return Vec::new();
+    };
+    menu.cascade
+        .card_menu(card.id())
+        .map(|model| model.rows().iter().map(|r| r.key()).collect())
+        .unwrap_or_default()
+}
+
+fn context_menu_root_id(menu: &crate::ui_iced::app::ContextMenu) -> MenuId {
+    menu.cascade
+        .open_cards()
+        .first()
+        .expect("root card exists")
+        .id()
+        .clone()
+}
+
+fn seed_markdown_selection(state: &AppState, text: &str, range: Option<(usize, usize)>) {
+    use crate::ui_iced::selectable_text::{
+        BlockSeparator, SelectionSurfaceId, TextBlockId, TextPosition, TextSelection,
+    };
+
+    state.overlay.text_selection.set_full_document_blocks(
+        SelectionSurfaceId::MarkdownViewer,
+        vec![(TextBlockId(0), text.to_string(), BlockSeparator::Paragraph)],
+    );
+    if let Some((start, end)) = range {
+        state
+            .overlay
+            .text_selection
+            .set_selection(TextSelection::new(
+                SelectionSurfaceId::MarkdownViewer,
+                TextPosition::new(TextBlockId(0), start),
+                TextPosition::new(TextBlockId(0), end),
+            ));
+    }
+}
+
+#[test]
+fn selection_copy_returns_clipboard_task_only_when_non_empty() {
+    use crate::ui_iced::selectable_text::SelectionSurfaceId;
+
+    let (mut state, _storage) = fresh_state();
+    seed_markdown_selection(&state, "hello world", None);
+
+    let empty_task = update(
+        &mut state,
+        Message::Selection(SelectionMessage::CopyRequested {
+            surface: SelectionSurfaceId::MarkdownViewer,
+        }),
+    );
+    assert_eq!(
+        empty_task.units(),
+        0,
+        "copy with no active selection must emit no clipboard task"
+    );
+
+    seed_markdown_selection(&state, "hello world", Some((0, 5)));
+    let copy_task = update(
+        &mut state,
+        Message::Selection(SelectionMessage::CopyRequested {
+            surface: SelectionSurfaceId::MarkdownViewer,
+        }),
+    );
+    assert!(
+        copy_task.units() >= 1,
+        "copy with active selection must emit a clipboard write task"
+    );
+}
+
+#[test]
+fn selection_select_all_and_cleared_update_selection_store() {
+    use crate::ui_iced::selectable_text::SelectionSurfaceId;
+
+    let (mut state, _storage) = fresh_state();
+    seed_markdown_selection(&state, "alpha beta", None);
+    assert!(
+        !state
+            .overlay
+            .text_selection
+            .has_selection(SelectionSurfaceId::MarkdownViewer)
+    );
+
+    let _ = update(
+        &mut state,
+        Message::Selection(SelectionMessage::SelectAllRequested {
+            surface: SelectionSurfaceId::MarkdownViewer,
+        }),
+    );
+    assert_eq!(
+        state
+            .overlay
+            .text_selection
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("alpha beta")
+    );
+
+    let _ = update(&mut state, Message::Selection(SelectionMessage::Cleared));
+    assert!(!state.overlay.text_selection.has_any_selection());
+}
+
+#[test]
+fn selection_context_menu_gates_copy_on_active_selection_and_maps_targets() {
+    use crate::ui_iced::context_menu::{ContextTarget, KEY_COPY, KEY_SELECT_ALL};
+    use crate::ui_iced::selectable_text::SelectionSurfaceId;
+
+    let (mut state, _storage) = fresh_state();
+    report_pointer(&mut state, Point::new(40.0, 60.0));
+    seed_markdown_selection(&state, "hello world", None);
+
+    let _ = update(
+        &mut state,
+        Message::Selection(SelectionMessage::ContextMenuOpened {
+            surface: SelectionSurfaceId::MarkdownViewer,
+        }),
+    );
+    let menu = state
+        .overlay
+        .context_menu
+        .as_ref()
+        .expect("context menu should open for MarkdownViewer");
+    assert_eq!(menu.target, ContextTarget::MarkdownViewer);
+    let keys = context_menu_keys(menu);
+    assert_eq!(
+        keys,
+        vec![KEY_SELECT_ALL],
+        "Copy must be omitted when no selection is active"
+    );
+
+    // With selection active, both Copy and Select All appear.
+    seed_markdown_selection(&state, "hello world", Some((0, 5)));
+    let _ = update(
+        &mut state,
+        Message::Selection(SelectionMessage::ContextMenuOpened {
+            surface: SelectionSurfaceId::AgentTranscript,
+        }),
+    );
+    let menu = state
+        .overlay
+        .context_menu
+        .as_ref()
+        .expect("context menu should open for AgentTranscript");
+    assert_eq!(menu.target, ContextTarget::AgentTranscript);
+    let keys = context_menu_keys(menu);
+    assert_eq!(
+        keys,
+        vec![KEY_SELECT_ALL],
+        "AgentTranscript has no selection even though MarkdownViewer does"
+    );
+
+    let _ = update(
+        &mut state,
+        Message::Selection(SelectionMessage::ContextMenuOpened {
+            surface: SelectionSurfaceId::MarkdownViewer,
+        }),
+    );
+    let menu = state
+        .overlay
+        .context_menu
+        .as_ref()
+        .expect("context menu should reopen for MarkdownViewer");
+    let keys = context_menu_keys(menu);
+    assert_eq!(keys, vec![KEY_COPY, KEY_SELECT_ALL]);
+
+    // Picking Select All from the menu card itself must execute via route_row_message.
+    let card_id = context_menu_root_id(menu);
+    let _ = update(
+        &mut state,
+        Message::Menu(MenuMessage::RowPicked {
+            card: card_id,
+            row: 1,
+        }),
+    );
+    assert!(
+        state.overlay.context_menu.is_none(),
+        "activating a selection menu row closes the menu"
+    );
+    assert_eq!(
+        state
+            .overlay
+            .text_selection
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("hello world")
+    );
+}
+
+#[test]
+fn prompt_context_menu_gates_cut_copy_and_select_all_rows() {
+    use crate::ui_iced::context_menu::{
+        ContextTarget, KEY_COPY, KEY_CUT, KEY_PASTE, KEY_SELECT_ALL,
+    };
+
+    let (mut state, _storage) = fresh_state();
+    report_pointer(&mut state, Point::new(80.0, 90.0));
+
+    // Empty prompt, no selection -> Paste only.
+    state
+        .app
+        .orchestrator
+        .agent_panel_state
+        .command_input
+        .clear();
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptContextMenuOpened {
+            selection: None,
+            cursor_pos: 0,
+        }),
+    );
+    let menu = state
+        .overlay
+        .context_menu
+        .as_ref()
+        .expect("prompt context menu should open");
+    assert_eq!(
+        menu.target,
+        ContextTarget::AgentPrompt {
+            selection: None,
+            cursor_pos: 0,
+        }
+    );
+    let keys = context_menu_keys(menu);
+    assert_eq!(keys, vec![KEY_PASTE]);
+
+    // Non-empty prompt, no selection -> Paste, Select All.
+    state.app.orchestrator.agent_panel_state.command_input = "hello".to_string();
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptContextMenuOpened {
+            selection: None,
+            cursor_pos: 2,
+        }),
+    );
+    let menu = state
+        .overlay
+        .context_menu
+        .as_ref()
+        .expect("prompt context menu should reopen");
+    let keys = context_menu_keys(menu);
+    assert_eq!(keys, vec![KEY_PASTE, KEY_SELECT_ALL]);
+
+    // Non-empty prompt with valid selection -> Cut, Copy, Paste, Select All.
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptContextMenuOpened {
+            selection: Some((0, 3)),
+            cursor_pos: 3,
+        }),
+    );
+    let menu = state
+        .overlay
+        .context_menu
+        .as_ref()
+        .expect("prompt context menu should reopen with selection");
+    let keys = context_menu_keys(menu);
+    assert_eq!(keys, vec![KEY_CUT, KEY_COPY, KEY_PASTE, KEY_SELECT_ALL]);
+
+    // Clicking Cut in the menu card routes through route_row_message and mutates prompt.
+    let card_id = context_menu_root_id(menu);
+    let _ = update(
+        &mut state,
+        Message::Menu(MenuMessage::RowPicked {
+            card: card_id,
+            row: 0,
+        }),
+    );
+    assert_eq!(state.app.orchestrator.agent_panel_state.command_input, "lo");
+    assert!(state.overlay.context_menu.is_none());
+}
+
+#[test]
+fn prompt_copy_and_cut_handle_grapheme_ranges_and_clear_recalled_flag() {
+    let (mut state, _storage) = fresh_state();
+    state.app.orchestrator.agent_panel_state.command_input = "a😀b c".to_string();
+    state.overlay.prompt_recalled = true;
+
+    let copy_empty = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptCopyRequested { selection: (2, 2) }),
+    );
+    assert_eq!(copy_empty.units(), 0);
+    assert!(state.overlay.prompt_recalled);
+
+    let copy_task = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptCopyRequested { selection: (1, 3) }),
+    );
+    assert!(copy_task.units() >= 1);
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input, "a😀b c",
+        "copy must not mutate command_input"
+    );
+
+    let cut_task = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptCutRequested { selection: (1, 3) }),
+    );
+    assert!(
+        cut_task.units() >= 3,
+        "cut must emit clipboard write, focus, and move_cursor_to tasks"
+    );
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "a c"
+    );
+    assert!(
+        !state.overlay.prompt_recalled,
+        "cut must clear prompt_recalled"
+    );
+}
+
+#[test]
+fn prompt_paste_request_receive_and_select_all() {
+    let (mut state, _storage) = fresh_state();
+    state.app.orchestrator.agent_panel_state.command_input = "hello world".to_string();
+    state.overlay.prompt_recalled = true;
+
+    let paste_req = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptPasteRequested {
+            selection: Some((6, 11)),
+            cursor_pos: 11,
+        }),
+    );
+    assert!(paste_req.units() >= 1, "paste request reads clipboard");
+
+    // None clipboard is a no-op and preserves prompt_recalled.
+    let none_paste = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptPasteReceived {
+            text: None,
+            selection: Some((6, 11)),
+            cursor_pos: 11,
+        }),
+    );
+    assert_eq!(none_paste.units(), 0);
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "hello world"
+    );
+    assert!(state.overlay.prompt_recalled);
+
+    // Replacing a selection normalizes multi-line text and clears prompt_recalled.
+    let replace_task = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptPasteReceived {
+            text: Some("foo\r\n\tbar\nbaz\u{0007}".to_string()),
+            selection: Some((6, 11)),
+            cursor_pos: 11,
+        }),
+    );
+    assert!(replace_task.units() >= 2);
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "hello foo bar baz"
+    );
+    assert!(!state.overlay.prompt_recalled);
+
+    // Inserting at cursor position (no selection).
+    let _ = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptPasteReceived {
+            text: Some("very\n".to_string()),
+            selection: None,
+            cursor_pos: 6,
+        }),
+    );
+    assert_eq!(
+        state.app.orchestrator.agent_panel_state.command_input,
+        "hello very foo bar baz"
+    );
+
+    let select_all_task = update(
+        &mut state,
+        Message::Agent(AgentMessage::PromptSelectAllRequested),
+    );
+    assert!(
+        select_all_task.units() >= 2,
+        "select all must emit focus and select_all operations"
+    );
+}

@@ -49,7 +49,11 @@ use hoarfrost::widget::button_widget::Button;
 
 use crate::ui::strings;
 use crate::ui::theme::Palette;
-use crate::ui_iced::message::Message;
+use crate::ui_iced::message::{Message, SelectionMessage};
+use crate::ui_iced::selectable_text::{
+    BlockSeparator, SelectionStore, SelectionSurfaceId, TextBlockId, selectable_scope,
+    selectable_text,
+};
 
 pub use panel_state::{
     AgentPanelState, AgentPanelViewModel, AgentTranscript, AgentTranscriptCache, TranscriptBlock,
@@ -57,13 +61,15 @@ pub use panel_state::{
     turns_from_content, waiting_for_first_response,
 };
 pub use prompt_input::{
-    agent_prompt_row, cancel_enabled, clear_session_message, queue_display, queue_enabled,
-    send_enabled,
+    agent_prompt_row, agent_prompt_row_with_selection, cancel_enabled, clear_session_message,
+    queue_display, queue_enabled, send_enabled,
 };
 pub use transcript::{
-    AGENT_TRANSCRIPT_SCROLLABLE_ID, agent_transcript_view, link_activated_message,
-    markdown_settings, markdown_style, render_markdown_items, render_turn, scroll_reported_message,
-    thinking_block, transcript_body,
+    AGENT_TRANSCRIPT_SCROLLABLE_ID, SelectableMarkdownViewer, agent_transcript_view,
+    agent_transcript_view_with_selection, link_activated_message, markdown_settings,
+    markdown_style, render_markdown_items, render_markdown_items_with_selection, render_turn,
+    render_turn_with_selection, scroll_reported_message, thinking_block,
+    thinking_block_with_selection, transcript_body, transcript_body_with_selection,
 };
 
 /// The rung the agent panel's header line sits on — `type.title_sm`
@@ -122,28 +128,13 @@ pub fn close_message() -> Message {
     prompt_input::clear_session_message()
 }
 
-/// Renders the full agent panel from a snapshot.
-///
-/// Layout:
-///
-/// ```text
-/// 🤖 FastMD Agent Session                         [Clear]
-/// Status: <status>
-/// ┌───────────────────────────────────────────────┐
-/// │ [▾ Thinking Process]                          │  (gated, disclosable)
-/// │ <user turn>  <assistant markdown>  …          │  (scrollable, follows)
-/// └───────────────────────────────────────────────┘
-/// prompt_prefix
-/// file_context
-/// [ prompt ______________________________________ ]
-/// [Send] [Queue] [Stop]
-/// [Queued: n]
-/// ```
-///
-/// The header, status band and prompt block are always allocated; the
-/// transcript body fills the remaining height and scrolls.
+/// Renders the full agent panel from a snapshot with read-only selection
+/// attached to the status line and transcript.
 #[must_use]
-pub fn agent_panel(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
+pub fn agent_panel_with_selection<'a>(
+    view_model: &'a AgentPanelViewModel,
+    selection: SelectionStore,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
 
     let close_button = Button::new(
@@ -175,17 +166,28 @@ pub fn agent_panel(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
     ])
     .align_y(Alignment::Center);
 
-    let status = text(format!(
-        "{}{}",
-        strings::AGENT_STATUS_PREFIX,
-        view_model.status
-    ))
-    .size(STATUS_TEXT_SIZE)
-    .line_height(BODY_RUNG.iced_line_height())
-    .color(palette.text_strong);
+    let status = selectable_scope(
+        SelectionSurfaceId::AgentContext,
+        selection.clone(),
+        selectable_text(format!(
+            "{}{}",
+            strings::AGENT_STATUS_PREFIX,
+            view_model.status
+        ))
+        .size(STATUS_TEXT_SIZE)
+        .line_height(BODY_RUNG.iced_line_height())
+        .color(palette.text_strong)
+        .block_id(TextBlockId(0))
+        .separator(BlockSeparator::Line)
+        .surface(SelectionSurfaceId::AgentContext)
+        .store(selection.clone()),
+    )
+    .on_context_menu(Message::Selection(SelectionMessage::ContextMenuOpened {
+        surface: SelectionSurfaceId::AgentContext,
+    }));
 
-    let body = agent_transcript_view(view_model);
-    let prompt = agent_prompt_row(view_model);
+    let body = agent_transcript_view_with_selection(view_model, selection.clone());
+    let prompt = agent_prompt_row_with_selection(view_model, selection);
 
     Column::with_children(vec![header.into(), status.into(), body, prompt])
         .width(Length::Fill)
@@ -193,6 +195,31 @@ pub fn agent_panel(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
         .spacing(PANEL_SPACING)
         .padding(PANEL_PADDING)
         .into()
+}
+
+/// Renders the full agent panel from a snapshot.
+///
+/// Layout:
+///
+/// ```text
+/// 🤖 FastMD Agent Session                         [Clear]
+/// Status: <status>
+/// ┌───────────────────────────────────────────────┐
+/// │ [▾ Thinking Process]                          │  (gated, disclosable)
+/// │ <user turn>  <assistant markdown>  …          │  (scrollable, follows)
+/// └───────────────────────────────────────────────┘
+/// prompt_prefix
+/// file_context
+/// [ prompt ______________________________________ ]
+/// [Send] [Queue] [Stop]
+/// [Queued: n]
+/// ```
+///
+/// The header, status band and prompt block are always allocated; the
+/// transcript body fills the remaining height and scrolls.
+#[must_use]
+pub fn agent_panel(view_model: &AgentPanelViewModel) -> Element<'_, Message> {
+    agent_panel_with_selection(view_model, SelectionStore::new())
 }
 
 // ---------------------------------------------------------------------------

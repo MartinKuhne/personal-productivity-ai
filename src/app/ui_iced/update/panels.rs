@@ -8,24 +8,31 @@ use iced::Task;
 
 use crate::bus::events::user_command::UserCommand;
 use crate::error_codes::menu as menu_codes;
+use crate::ui::strings;
 use crate::ui::tree_search::find_search_results_scoped;
-use crate::ui_iced::agent::prompt_input::submit_commands;
+use crate::ui_iced::agent::prompt_input::{PROMPT_INPUT_ID, submit_commands};
 use crate::ui_iced::app::{AppState, ContextMenu, TooltipId};
-use crate::ui_iced::context_menu::ContextTarget;
+use crate::ui_iced::context_menu::{
+    ContextGroup, ContextRow, ContextTarget, KEY_COPY, KEY_CUT, KEY_PASTE, KEY_SELECT_ALL,
+};
 use crate::ui_iced::logs::ScrollSnapshot;
 use crate::ui_iced::message::{
-    AgentMessage, BootMessage, LayoutMessage, Message, RenderMessage, SearchMessage, TabMessage,
-    ThemeMessage, TreeMessage, WindowMessage,
+    AgentMessage, BootMessage, LayoutMessage, Message, RenderMessage, SearchMessage,
+    SelectionMessage, TabMessage, ThemeMessage, TreeMessage, WindowMessage,
 };
 use crate::ui_iced::panels::left::ROW_TEXT_SIZE;
 use crate::ui_iced::persisted;
+use crate::ui_iced::selectable_text::{
+    SelectionSurfaceId, grapheme_count, normalize_single_line_paste, remove_grapheme_range,
+    slice_graphemes, splice_grapheme_range,
+};
 use crate::ui_iced::table_width::fira_sans_width;
 
 use super::command_router::{publish_and_drain, visible_directories};
 use super::frame_tail::tick_tooltips;
 use super::menu::{
-    TRIGGER_TAB_CONTEXT_MENU, TRIGGER_TREE_CONTEXT_MENU, anchored_cursor_or_origin,
-    close_context_menu, close_hamburger_tree,
+    TRIGGER_PROMPT_CONTEXT_MENU, TRIGGER_SELECTION_CONTEXT_MENU, TRIGGER_TAB_CONTEXT_MENU,
+    TRIGGER_TREE_CONTEXT_MENU, anchored_cursor_or_origin, close_context_menu, close_hamburger_tree,
 };
 /// NFR-001/NFR-004 error-code name for a failed font registration.
 const FONT_LOAD_ERROR_CODE: &str = "ui_iced.boot.font_load_failed";
@@ -694,6 +701,203 @@ pub(super) fn reduce_agent(state: &mut AppState, message: AgentMessage) -> Vec<T
                 viewport_height,
                 content_height,
             });
+            Vec::new()
+        }
+        AgentMessage::PromptContextMenuOpened {
+            selection,
+            cursor_pos,
+        } => {
+            let anchor = anchored_cursor_or_origin(state, TRIGGER_PROMPT_CONTEXT_MENU);
+            let viewport = state.viewport;
+            let mut rows = Vec::with_capacity(4);
+            if let Some((start, end)) = selection
+                && start < end
+            {
+                rows.push(ContextRow::new(
+                    KEY_CUT,
+                    strings::CUT_ACTION,
+                    ContextGroup::Primary,
+                    Message::Agent(AgentMessage::PromptCutRequested {
+                        selection: (start, end),
+                    }),
+                ));
+                rows.push(ContextRow::new(
+                    KEY_COPY,
+                    strings::COPY_ACTION,
+                    ContextGroup::Primary,
+                    Message::Agent(AgentMessage::PromptCopyRequested {
+                        selection: (start, end),
+                    }),
+                ));
+            }
+            rows.push(ContextRow::new(
+                KEY_PASTE,
+                strings::PASTE_ACTION,
+                ContextGroup::Primary,
+                Message::Agent(AgentMessage::PromptPasteRequested {
+                    selection,
+                    cursor_pos,
+                }),
+            ));
+            if !state
+                .app
+                .orchestrator
+                .agent_panel_state
+                .command_input
+                .is_empty()
+            {
+                rows.push(ContextRow::new(
+                    KEY_SELECT_ALL,
+                    strings::SELECT_ALL_ACTION,
+                    ContextGroup::Primary,
+                    Message::Agent(AgentMessage::PromptSelectAllRequested),
+                ));
+            }
+            close_hamburger_tree(state);
+            state.overlay.context_menu = ContextMenu::open(
+                ContextTarget::AgentPrompt {
+                    selection,
+                    cursor_pos,
+                },
+                anchor,
+                &rows,
+                viewport,
+            );
+            Vec::new()
+        }
+        AgentMessage::PromptCopyRequested {
+            selection: (start, end),
+        } => {
+            let sliced = slice_graphemes(
+                &state.app.orchestrator.agent_panel_state.command_input,
+                start,
+                end,
+            );
+            if sliced.is_empty() {
+                Vec::new()
+            } else {
+                vec![iced::clipboard::write::<Message>(sliced)]
+            }
+        }
+        AgentMessage::PromptCutRequested {
+            selection: (start, end),
+        } => {
+            let current = &state.app.orchestrator.agent_panel_state.command_input;
+            let current_len = grapheme_count(current);
+            let lo = start.min(end).min(current_len);
+            let hi = start.max(end).min(current_len);
+            if lo >= hi {
+                return Vec::new();
+            }
+            let sliced = slice_graphemes(current, lo, hi);
+            let updated = remove_grapheme_range(current, lo, hi);
+            state.app.orchestrator.agent_panel_state.command_input = updated;
+            state.overlay.prompt_recalled = false;
+            vec![
+                iced::clipboard::write::<Message>(sliced),
+                iced::widget::operation::focus(PROMPT_INPUT_ID),
+                iced::widget::operation::move_cursor_to(PROMPT_INPUT_ID, lo),
+            ]
+        }
+        AgentMessage::PromptPasteRequested {
+            selection,
+            cursor_pos,
+        } => vec![iced::clipboard::read().map(move |text| {
+            Message::Agent(AgentMessage::PromptPasteReceived {
+                text,
+                selection,
+                cursor_pos,
+            })
+        })],
+        AgentMessage::PromptPasteReceived {
+            text,
+            selection,
+            cursor_pos,
+        } => {
+            let Some(raw) = text else {
+                return Vec::new();
+            };
+            let normalized = normalize_single_line_paste(&raw);
+            let current = &state.app.orchestrator.agent_panel_state.command_input;
+            let current_len = grapheme_count(current);
+            let (lo, hi) = match selection {
+                Some((start, end)) => (
+                    start.min(end).min(current_len),
+                    start.max(end).min(current_len),
+                ),
+                None => {
+                    let pos = cursor_pos.min(current_len);
+                    (pos, pos)
+                }
+            };
+            if lo == hi && normalized.is_empty() {
+                return Vec::new();
+            }
+            let updated = splice_grapheme_range(current, lo, hi, &normalized);
+            let new_cursor_pos = lo + grapheme_count(&normalized);
+            state.app.orchestrator.agent_panel_state.command_input = updated;
+            state.overlay.prompt_recalled = false;
+            vec![
+                iced::widget::operation::focus(PROMPT_INPUT_ID),
+                iced::widget::operation::move_cursor_to(PROMPT_INPUT_ID, new_cursor_pos),
+            ]
+        }
+        AgentMessage::PromptSelectAllRequested => vec![
+            iced::widget::operation::focus(PROMPT_INPUT_ID),
+            iced::widget::operation::select_all(PROMPT_INPUT_ID),
+        ],
+    }
+}
+
+/// Shared read-only text-selection reductions.
+pub(super) fn reduce_selection(
+    state: &mut AppState,
+    message: SelectionMessage,
+) -> Vec<Task<Message>> {
+    match message {
+        SelectionMessage::CopyRequested { surface } => {
+            if let Some(text) = state.overlay.text_selection.selected_text(surface)
+                && !text.is_empty()
+            {
+                vec![iced::clipboard::write::<Message>(text)]
+            } else {
+                Vec::new()
+            }
+        }
+        SelectionMessage::SelectAllRequested { surface } => {
+            state.overlay.text_selection.select_all(surface);
+            Vec::new()
+        }
+        SelectionMessage::ContextMenuOpened { surface } => {
+            let anchor = anchored_cursor_or_origin(state, TRIGGER_SELECTION_CONTEXT_MENU);
+            let viewport = state.viewport;
+            let mut rows = Vec::with_capacity(2);
+            if state.overlay.text_selection.has_selection(surface) {
+                rows.push(ContextRow::new(
+                    KEY_COPY,
+                    strings::COPY_ACTION,
+                    ContextGroup::Primary,
+                    Message::Selection(SelectionMessage::CopyRequested { surface }),
+                ));
+            }
+            rows.push(ContextRow::new(
+                KEY_SELECT_ALL,
+                strings::SELECT_ALL_ACTION,
+                ContextGroup::Primary,
+                Message::Selection(SelectionMessage::SelectAllRequested { surface }),
+            ));
+            let target = match surface {
+                SelectionSurfaceId::MarkdownViewer => ContextTarget::MarkdownViewer,
+                SelectionSurfaceId::AgentTranscript | SelectionSurfaceId::AgentContext => {
+                    ContextTarget::AgentTranscript
+                }
+            };
+            close_hamburger_tree(state);
+            state.overlay.context_menu = ContextMenu::open(target, anchor, &rows, viewport);
+            Vec::new()
+        }
+        SelectionMessage::Cleared => {
+            state.overlay.text_selection.clear();
             Vec::new()
         }
     }

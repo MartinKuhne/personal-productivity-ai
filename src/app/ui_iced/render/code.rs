@@ -20,8 +20,10 @@ use crate::ui::theme::Palette;
 use crate::ui_iced::message::{Message, RenderMessage};
 use crate::ui_iced::panels::top::phosphor_font;
 use crate::ui_iced::render::inline::{
-    SpanModel, highlight_spans, rich_text_block, rich_text_block_borrowed,
+    SelectionTarget, SpanModel, highlight_spans, rich_text_block, rich_text_block_borrowed,
+    selectable_rich_text_block, selectable_rich_text_block_borrowed, spans_plain_text,
 };
+use crate::ui_iced::selectable_text::selectable_text;
 use hoarfrost::token::typography;
 use hoarfrost::token::{shape, size, space};
 use hoarfrost::widget::button::ButtonVariant;
@@ -195,10 +197,28 @@ pub fn has_language_caption(model: &CodeBlockModel) -> bool {
         .is_some_and(|lang| !lang.is_empty())
 }
 
+/// Returns the plain text represented by `model` for selection registries.
+#[must_use]
+pub fn code_plain_text(model: &CodeBlockModel) -> String {
+    match model.highlight_spans.as_deref() {
+        Some(spans) if !spans.is_empty() => spans_plain_text(spans),
+        _ => model.content.as_ref().to_owned(),
+    }
+}
+
 /// Renders a fenced code block, borrowing code text, language caption, and
 /// highlight spans directly from `model` without cloning strings.
 #[must_use]
 pub fn code_block_borrowed<'a>(model: &'a CodeBlockModel) -> Element<'a, Message> {
+    code_block_borrowed_with_selection(model, None)
+}
+
+/// Renders a fenced code block borrowing from `model`, enabling selection when `target` is `Some`.
+#[must_use]
+pub fn code_block_borrowed_with_selection<'a>(
+    model: &'a CodeBlockModel,
+    target: Option<SelectionTarget<'_>>,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
 
     let caption = text(
@@ -212,12 +232,30 @@ pub fn code_block_borrowed<'a>(model: &'a CodeBlockModel) -> Element<'a, Message
     .line_height(typography::CAPTION.iced_line_height())
     .color(palette.text_muted);
 
-    let body: Element<'a, Message> = match model.highlight_spans.as_deref() {
-        Some(spans) if !spans.is_empty() => rich_text_block_borrowed(spans, None)
+    let body: Element<'a, Message> = match (model.highlight_spans.as_deref(), target) {
+        (Some(spans), Some(target)) if !spans.is_empty() => {
+            selectable_rich_text_block_borrowed(spans, None, target)
+                .line_height(CODE_RUNG.iced_line_height())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .into()
+        }
+        (Some(spans), None) if !spans.is_empty() => rich_text_block_borrowed(spans, None)
             .line_height(CODE_RUNG.iced_line_height())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .into(),
-        _ => text(model.content.as_ref())
+        (_, Some(target)) => selectable_text(model.content.as_ref())
+            .font(Font::MONOSPACE)
+            .size(CODE_TEXT_SIZE)
+            .line_height(CODE_RUNG.iced_line_height())
+            .color(palette.text)
+            .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .block_id(target.block_id)
+            .separator(target.separator)
+            .surface(target.surface)
+            .store(target.store.clone())
+            .into(),
+        (_, None) => text(model.content.as_ref())
             .font(Font::MONOSPACE)
             .size(CODE_TEXT_SIZE)
             .line_height(CODE_RUNG.iced_line_height())
@@ -267,6 +305,15 @@ pub fn code_block_borrowed<'a>(model: &'a CodeBlockModel) -> Element<'a, Message
 /// allocation is needed.
 #[must_use]
 pub fn code_block(model: &CodeBlockModel) -> Element<'static, Message> {
+    code_block_with_selection(model, None)
+}
+
+/// Renders an owned fenced code block, enabling selection when `target` is `Some`.
+#[must_use]
+pub fn code_block_with_selection(
+    model: &CodeBlockModel,
+    target: Option<SelectionTarget<'_>>,
+) -> Element<'static, Message> {
     let palette = Palette::fastmd_dark();
 
     let caption = text(
@@ -281,12 +328,30 @@ pub fn code_block(model: &CodeBlockModel) -> Element<'static, Message> {
     .line_height(typography::CAPTION.iced_line_height())
     .color(palette.text_muted);
 
-    let body: Element<'static, Message> = match model.highlight_spans.as_deref() {
-        Some(spans) if !spans.is_empty() => rich_text_block(spans, None)
+    let body: Element<'static, Message> = match (model.highlight_spans.as_deref(), target) {
+        (Some(spans), Some(target)) if !spans.is_empty() => {
+            selectable_rich_text_block(spans, None, target)
+                .line_height(CODE_RUNG.iced_line_height())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .into()
+        }
+        (Some(spans), None) if !spans.is_empty() => rich_text_block(spans, None)
             .line_height(CODE_RUNG.iced_line_height())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .into(),
-        _ => text(model.content.as_ref().to_owned())
+        (_, Some(target)) => selectable_text(model.content.as_ref().to_owned())
+            .font(Font::MONOSPACE)
+            .size(CODE_TEXT_SIZE)
+            .line_height(CODE_RUNG.iced_line_height())
+            .color(palette.text)
+            .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+            .block_id(target.block_id)
+            .separator(target.separator)
+            .surface(target.surface)
+            .store(target.store.clone())
+            .into(),
+        (_, None) => text(model.content.as_ref().to_owned())
             .font(Font::MONOSPACE)
             .size(CODE_TEXT_SIZE)
             .line_height(CODE_RUNG.iced_line_height())

@@ -133,8 +133,9 @@ use crate::ui_iced::context_menu::{
     ContextGroup, ContextRow, KEY_CLOSE_ALL_TABS, KEY_CLOSE_OTHERS, KEY_CLOSE_TAB, KEY_COPY_PATH,
     KEY_EDIT, KEY_OPEN_IN_EDITOR, KEY_SHOW_IN_EXPLORER,
 };
-use crate::ui_iced::message::{Message, TabMessage};
+use crate::ui_iced::message::{Message, SelectionMessage, TabMessage};
 use crate::ui_iced::render::ScrollSnapshot;
+use crate::ui_iced::selectable_text::{SelectionStore, SelectionSurfaceId, selectable_scope};
 
 use super::left::note_skill_files;
 
@@ -665,6 +666,19 @@ pub fn center_panel_rendered_virtual<'a>(
     document: Option<iced::Element<'a, Message>>,
     on_scroll: impl Fn(ScrollSnapshot) -> Message + 'a,
 ) -> Element<'a, Message> {
+    center_panel_rendered_virtual_with_selection(view_model, document, None, on_scroll)
+}
+
+/// Zero-copy virtualized center panel wrapped in a
+/// [`crate::ui_iced::selectable_text::SelectableScope`] when `selection` is
+/// `Some`, enabling cross-block drag selection, `Ctrl+C`, `Ctrl+A`, and
+/// right-click context menus on the read-only Markdown viewer.
+pub fn center_panel_rendered_virtual_with_selection<'a>(
+    view_model: &'a CenterPanelViewModel,
+    document: Option<iced::Element<'a, Message>>,
+    selection: Option<SelectionStore>,
+    on_scroll: impl Fn(ScrollSnapshot) -> Message + 'a,
+) -> Element<'a, Message> {
     let palette = Palette::fastmd_dark();
     let pdf_backed = view_model.active_pdf_backed;
 
@@ -678,7 +692,7 @@ pub fn center_panel_rendered_virtual<'a>(
             .into(),
     };
 
-    let viewer: Element<'a, Message> = container(
+    let scroll: Element<'a, Message> =
         scrollable(container(inner).width(Length::Fill).padding(VIEWER_PADDING))
             .id(DOCUMENT_VIEWER_SCROLLABLE_ID)
             .height(Length::Fill)
@@ -687,15 +701,26 @@ pub fn center_panel_rendered_virtual<'a>(
                     viewport.absolute_offset().y,
                     viewport.bounds().height,
                 ))
-            }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_theme| container::Style {
-        background: pdf_backed.then_some(Background::Color(palette.pdf_surface)),
-        ..container::Style::default()
-    })
-    .into();
+            })
+            .into();
+
+    let viewer_content: Element<'a, Message> = match selection {
+        Some(store) => selectable_scope(SelectionSurfaceId::MarkdownViewer, store, scroll)
+            .on_context_menu(Message::Selection(SelectionMessage::ContextMenuOpened {
+                surface: SelectionSurfaceId::MarkdownViewer,
+            }))
+            .into(),
+        None => scroll,
+    };
+
+    let viewer: Element<'a, Message> = container(viewer_content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_theme| container::Style {
+            background: pdf_backed.then_some(Background::Color(palette.pdf_surface)),
+            ..container::Style::default()
+        })
+        .into();
 
     let body: Element<'a, Message> = Column::with_children(vec![tab_strip(view_model), viewer])
         .height(Length::Fill)

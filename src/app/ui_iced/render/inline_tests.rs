@@ -299,3 +299,65 @@ fn test_empty_models_still_build_a_widget() {
     // A paragraph with no runs must not panic; iced renders an empty `Rich`.
     let _ = element;
 }
+
+#[test]
+fn test_spans_plain_text_concatenates_all_runs() {
+    let models = spans_from_inline(
+        &[
+            InlineElem::Text("Hello ".to_string(), TextStyle::default()),
+            InlineElem::Text("bold".to_string(), style(&["bold"])),
+            InlineElem::SoftBreak,
+            InlineElem::Link("https://x.test".to_string(), "link".to_string()),
+        ],
+        BODY_SIZE,
+        palette(),
+    );
+    assert_eq!(spans_plain_text(&models), "Hello bold link");
+}
+
+#[test]
+fn test_selectable_rich_variants_preserve_fill_width_and_register_text() {
+    let store = SelectionStore::new();
+    let models = spans_from_inline(
+        &[
+            InlineElem::Text("Alpha ".to_string(), TextStyle::default()),
+            InlineElem::Text("code".to_string(), style(&["code"])),
+            InlineElem::SoftBreak,
+            InlineElem::Link("https://example.com".to_string(), "Example".to_string()),
+        ],
+        BODY_SIZE,
+        palette(),
+    );
+    let target = SelectionTarget::new(
+        &store,
+        SelectionSurfaceId::MarkdownViewer,
+        TextBlockId(7),
+        BlockSeparator::Paragraph,
+    );
+
+    let owned =
+        rich_text_element_with_selection(&models, Some(Path::new("/tmp/doc.md")), Some(target));
+    assert_eq!(owned.as_widget().size().width, Length::Fill);
+
+    let borrowed = rich_text_element_borrowed_with_selection(
+        &models,
+        Some(Path::new("/tmp/doc.md")),
+        Some(target),
+    );
+    assert_eq!(borrowed.as_widget().size().width, Length::Fill);
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        iced::Size::new(400.0, 120.0),
+        borrowed,
+    );
+    ui.click(iced::Point::new(1.0, 1.0))
+        .expect("click triggers update");
+    assert!(store.select_all(SelectionSurfaceId::MarkdownViewer));
+    assert_eq!(
+        store
+            .selected_text(SelectionSurfaceId::MarkdownViewer)
+            .as_deref(),
+        Some("Alpha code Example")
+    );
+}

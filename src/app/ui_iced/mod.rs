@@ -189,6 +189,8 @@ pub mod persisted;
 pub mod pointer_area;
 pub mod render;
 pub mod search;
+/// Shared read-only text selection widgets and single-line prompt clipboard helpers.
+pub mod selectable_text;
 pub mod subscription;
 pub mod table_width;
 #[cfg(test)]
