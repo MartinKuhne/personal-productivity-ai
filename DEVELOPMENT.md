@@ -3,7 +3,6 @@
 ## Setup
 
 - `cargo install --locked cargo-nextest`
-- `cargo install --git https://github.com/rerun-io/kittest_inspector`
 
 ## Regular code inspections
 
