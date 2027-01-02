@@ -99,6 +99,40 @@ pub fn update(state: &mut AppState, message: Message) -> Task<Message> {
         return Task::none();
     }
 
+    // Left-pane file-tree and search-results scroll updates only their
+    // virtualization snapshots on `overlay` and the cached `LeftPanelViewModel`
+    // without triggering a full view-model rebuild storm.
+    if let Message::Tree(TreeMessage::ScrollReported {
+        offset_y,
+        viewport_height,
+        content_height,
+    }) = message
+    {
+        let snapshot = crate::ui_iced::logs::ScrollSnapshot {
+            offset_y,
+            viewport_height,
+            content_height,
+        };
+        state.overlay.tree_scroll = Some(snapshot);
+        state.models.left.tree_scroll = Some(snapshot);
+        return Task::none();
+    }
+    if let Message::Search(crate::ui_iced::message::SearchMessage::ScrollReported {
+        offset_y,
+        viewport_height,
+        content_height,
+    }) = message
+    {
+        let snapshot = crate::ui_iced::logs::ScrollSnapshot {
+            offset_y,
+            viewport_height,
+            content_height,
+        };
+        state.overlay.search_scroll = Some(snapshot);
+        state.models.left.search_scroll = Some(snapshot);
+        return Task::none();
+    }
+
     // Delayed tooltip timer wakes re-evaluate hover visibility without a full
     // view-model rebuild.
     if let Message::Layout(LayoutMessage::TooltipTick { generation }) = message {
@@ -175,6 +209,7 @@ fn dirty_for_message(message: &Message) -> DirtyModels {
         }
         Message::Layout(_) => DirtyModels::NONE,
         Message::Command(cmd) => dirty_for_command(cmd),
+        Message::Tree(TreeMessage::ScrollReported { .. }) => DirtyModels::NONE,
         Message::Tree(TreeMessage::RowEntered { .. } | TreeMessage::RowLeft { .. }) => {
             DirtyModels::LEFT
         }
@@ -192,6 +227,9 @@ fn dirty_for_message(message: &Message) -> DirtyModels {
             | AgentMessage::PromptSelectAllRequested,
         ) => DirtyModels::NONE,
         Message::Agent(_) => DirtyModels::AGENT,
+        Message::Search(crate::ui_iced::message::SearchMessage::ScrollReported { .. }) => {
+            DirtyModels::NONE
+        }
         Message::Search(_) => DirtyModels::LEFT,
         Message::Logs(LogsMessage::ScrollReported { .. }) => DirtyModels::NONE,
         Message::Logs(_) => DirtyModels::LOGS | DirtyModels::TOP,

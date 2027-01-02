@@ -7943,3 +7943,216 @@ fn test_agent_event_single_batch_and_lag_flows_through_update() {
                 .contains("Hello world")
     );
 }
+
+#[test]
+fn test_create_note_via_app_file_observer_adds_note_to_left_pane() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let lib_root = dir.path().to_path_buf();
+    let (mut state, _storage) = fresh_state();
+    state.app.orchestrator.content_libraries = vec![ContentLibrary {
+        name: "Notes".to_string(),
+        root_folder: lib_root.to_string_lossy().to_string(),
+        kind: "text".to_string(),
+        readonly: false,
+        priority: 0,
+    }];
+    state
+        .app
+        .orchestrator
+        .selection
+        .expanded_dirs
+        .insert(lib_root.clone());
+    let _ = update(
+        &mut state,
+        Message::Boot(BootMessage::FontLoadFinished(None)),
+    );
+
+    let file_reader = state.app.orchestrator.file_event_bus.subscribe();
+    let observer = std::sync::Arc::new(crate::agent::session::bus_observer::AppFileObserver::new(
+        state.app.orchestrator.file_event_bus.clone(),
+    ));
+    let agent_cfg = std::sync::Arc::new(
+        fastmd_agent::config::AgentConfigBuilder::new()
+            .with_content_libraries(state.app.orchestrator.content_libraries.clone())
+            .build(),
+    );
+    let tool_ctx =
+        fastmd_agent::tools::context::ToolContextBuilder::new(agent_cfg, observer.clone()).build();
+
+    let note_path = lib_root.join("created-by-tool.md");
+    let created = fastmd_agent::tools::filesystem::tool_create_note(
+        &tool_ctx,
+        &note_path.to_string_lossy(),
+        "# Agent Note\n",
+        &*observer,
+    );
+    assert!(
+        created.is_ok(),
+        "tool_create_note must succeed: {created:?}"
+    );
+
+    let event = file_reader
+        .try_recv()
+        .expect("tool_create_note must publish a FileChanged event");
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::FileChanged(event)),
+    );
+
+    assert!(
+        state.app.orchestrator.workspace.contains_file(&note_path),
+        "workspace must track the note created by tool_create_note"
+    );
+    assert!(
+        state
+            .models
+            .left
+            .rows
+            .iter()
+            .any(|row| row.path == note_path),
+        "left pane rows must include the newly created note"
+    );
+}
+
+#[test]
+fn test_tool_side_effect_file_created_expands_ancestors_and_tracks_parent_dirs() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let lib_root = dir.path().to_path_buf();
+    let reports_dir = lib_root.join("reports");
+    let q1_dir = reports_dir.join("q1");
+    std::fs::create_dir_all(&q1_dir).expect("create nested dirs");
+    let note_path = q1_dir.join("summary.md");
+    std::fs::write(&note_path, "# Q1 Summary\n").expect("write note");
+
+    let (mut state, _storage) = fresh_state();
+    state.app.orchestrator.content_libraries = vec![ContentLibrary {
+        name: "Notes".to_string(),
+        root_folder: lib_root.to_string_lossy().to_string(),
+        kind: "text".to_string(),
+        readonly: false,
+        priority: 0,
+    }];
+    // Deliberately leave `lib_root` and subdirectories collapsed.
+    let _ = update(
+        &mut state,
+        Message::Boot(BootMessage::FontLoadFinished(None)),
+    );
+
+    let mut bg_rx = state.app.orchestrator.tx.subscribe();
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Agent(Arc::new(
+            crate::bus::events::AgentEvent::ToolSideEffect {
+                session_id: uuid::Uuid::new_v4(),
+                effect: fastmd_agent::events::ToolSideEffect::FileCreated {
+                    path: note_path.clone(),
+                    tags: Vec::new(),
+                },
+            },
+        ))),
+    );
+
+    let bg_event = bg_rx
+        .try_recv()
+        .expect("ToolSideEffect::FileCreated must re-issue a BackgroundEvent::Fs");
+    let _ = update(
+        &mut state,
+        Message::Inbound(InboundMessage::Background(Arc::new(bg_event))),
+    );
+
+    assert!(
+        state.app.orchestrator.workspace.contains_file(&note_path),
+        "workspace must contain the created note"
+    );
+    assert!(
+        state.app.orchestrator.workspace.contains_dir(&reports_dir),
+        "workspace must track intermediate ancestor directory"
+    );
+    assert!(
+        state.app.orchestrator.workspace.contains_dir(&q1_dir),
+        "workspace must track immediate parent directory"
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .selection
+            .expanded_dirs
+            .contains(&lib_root),
+        "library root must be expanded so the created note is visible"
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .selection
+            .expanded_dirs
+            .contains(&reports_dir),
+        "intermediate ancestor directory must be expanded"
+    );
+    assert!(
+        state
+            .app
+            .orchestrator
+            .selection
+            .expanded_dirs
+            .contains(&q1_dir),
+        "immediate parent directory must be expanded"
+    );
+    assert!(
+        state
+            .models
+            .left
+            .rows
+            .iter()
+            .any(|row| row.path == note_path),
+        "left pane rows must display the created note inside newly created/collapsed directories"
+    );
+}
+
+#[test]
+fn test_tree_and_search_scroll_reported_persists_across_rebuilds() {
+    let (mut state, _storage) = fresh_state();
+    let _ = update(
+        &mut state,
+        Message::Tree(TreeMessage::ScrollReported {
+            offset_y: 1200.0,
+            viewport_height: 300.0,
+            content_height: 2400.0,
+        }),
+    );
+    let _ = update(
+        &mut state,
+        Message::Search(SearchMessage::ScrollReported {
+            offset_y: 600.0,
+            viewport_height: 240.0,
+            content_height: 1800.0,
+        }),
+    );
+
+    let expected_tree = crate::ui_iced::logs::ScrollSnapshot {
+        offset_y: 1200.0,
+        viewport_height: 300.0,
+        content_height: 2400.0,
+    };
+    let expected_search = crate::ui_iced::logs::ScrollSnapshot {
+        offset_y: 600.0,
+        viewport_height: 240.0,
+        content_height: 1800.0,
+    };
+    assert_eq!(state.overlay.tree_scroll, Some(expected_tree));
+    assert_eq!(state.models.left.tree_scroll, Some(expected_tree));
+    assert_eq!(state.overlay.search_scroll, Some(expected_search));
+    assert_eq!(state.models.left.search_scroll, Some(expected_search));
+
+    // Must survive a full view-model rebuild (`rebuild_view_models` / `flush_dirty_models`).
+    state.rebuild_view_models();
+    assert_eq!(state.models.left.tree_scroll, Some(expected_tree));
+    assert_eq!(state.models.left.search_scroll, Some(expected_search));
+
+    // Clearing search resets search_scroll while preserving tree_scroll.
+    let _ = update(&mut state, Message::Search(SearchMessage::Cleared));
+    assert_eq!(state.overlay.search_scroll, None);
+    assert_eq!(state.models.left.search_scroll, None);
+    assert_eq!(state.models.left.tree_scroll, Some(expected_tree));
+}

@@ -326,11 +326,14 @@ fn test_file_side_effects_publish_changed_to_the_file_bus() {
 
         observer.on_tool_side_effect(effect.clone());
 
+        let expected_file_event = match &effect {
+            ToolSideEffect::FileCreated { .. } => FileChanged::discovered_one(path.clone()),
+            ToolSideEffect::FileChanged { .. } => FileChanged::updated_one(path.clone()),
+        };
         assert_eq!(
             drain(&file_reader),
-            vec![FileChanged::updated_one(path.clone())],
-            "{name} must publish exactly one [FileChanged][Changed] for {path:?} \
-             (FileCreated is announced as Changed, not Added)"
+            vec![expected_file_event],
+            "{name} must publish the matching [FileChanged] kind for {path:?}"
         );
 
         let events = drain(&agent_reader);

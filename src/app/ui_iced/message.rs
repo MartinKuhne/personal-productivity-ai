@@ -476,6 +476,17 @@ pub enum TreeMessage {
         /// Every selected path, in the order the panel rendered them.
         paths: Vec<PathBuf>,
     },
+    /// The file-tree scrollable reported its latest viewport geometry so
+    /// [`crate::ui_iced::panels::left::tree_body_virtual`] can materialize
+    /// the visible row window as the user scrolls.
+    ScrollReported {
+        /// Current vertical scroll offset in logical pixels.
+        offset_y: f32,
+        /// Visible viewport height in logical pixels.
+        viewport_height: f32,
+        /// Total scrollable content height in logical pixels.
+        content_height: f32,
+    },
 }
 
 /// Tab-strip / center panel channel.
@@ -736,6 +747,17 @@ pub enum SearchMessage {
         /// One entry per matching file, exactly as the reused engine returned
         /// it. Shared so the panel can take a pointer bump per render.
         results: Arc<Vec<SearchResultEntry>>,
+    },
+    /// The search-results scrollable reported its latest viewport geometry so
+    /// [`crate::ui_iced::panels::left::search_results_virtual`] can
+    /// materialize the visible card window as the user scrolls.
+    ScrollReported {
+        /// Current vertical scroll offset in logical pixels.
+        offset_y: f32,
+        /// Visible viewport height in logical pixels.
+        viewport_height: f32,
+        /// Total scrollable content height in logical pixels.
+        content_height: f32,
     },
 }
 

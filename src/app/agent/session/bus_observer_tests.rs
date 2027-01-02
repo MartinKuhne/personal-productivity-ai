@@ -56,3 +56,27 @@ fn on_file_changed_is_trait_object_safe() {
         "trait object publishes [FileChanged][Changed]"
     );
 }
+
+#[test]
+fn on_file_created_publishes_added_event() {
+    let bus: Bus<FileChanged> = Bus::new();
+    let reader = bus.subscribe();
+    let obs: Box<dyn OnFileChanged> = Box::new(AppFileObserver::new(bus));
+    let path = PathBuf::from("/tmp/created.md");
+
+    obs.on_file_created(&path);
+
+    let ev = reader
+        .recv_timeout(Duration::from_millis(100))
+        .expect("must receive [FileChanged][Added] event");
+    assert!(
+        matches!(
+            &ev,
+            FileChanged {
+                kind: FileChangedKind::Added,
+                files,
+            } if files.len() == 1 && files[0].path == path
+        ),
+        "on_file_created must publish [FileChanged][Added]"
+    );
+}

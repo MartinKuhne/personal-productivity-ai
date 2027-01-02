@@ -187,13 +187,7 @@ impl AppOrchestrator {
                 self.pdf_backing_tracker
                     .process_discovered_from_events(&paths);
                 for p in &paths {
-                    if Self::is_workspace_file(p) {
-                        self.workspace.add_file(p.clone());
-                        if let Some(parent) = p.parent() {
-                            let parent = parent.to_path_buf();
-                            self.workspace.add_dir(parent);
-                        }
-                    }
+                    self.add_workspace_file_with_ancestors(p);
                 }
                 self.selection.tree_dirty = true;
             }
@@ -530,10 +524,68 @@ impl AppOrchestrator {
             self.refresh_llm_auth_status();
         }
         for effect in side_effects {
+            if let ToolSideEffect::FileCreated { path, .. } = effect {
+                self.expand_ancestors_for_path(path);
+            }
             self.publish_tool_side_effect(effect);
         }
         if let Some(prompt) = next_prompt {
             self.start_agent_session(prompt);
+        }
+    }
+
+    /// Collect ancestor directories for `path` from its owning content library
+    /// root down to its immediate parent, using the library's configured
+    /// `root_folder` representation so every path matches `TreeNode::path`.
+    fn library_ancestor_dirs(&self, path: &Path) -> Option<Vec<PathBuf>> {
+        let (lib, rel) = self.content_libraries.iter().find_map(|lib| {
+            let root = Path::new(&lib.root_folder);
+            crate::utils::path::strip_library_prefix(root, path).map(|rel| (lib, rel))
+        })?;
+        let mut current = PathBuf::from(&lib.root_folder);
+        let mut dirs = vec![current.clone()];
+        let components: Vec<_> = rel.components().collect();
+        if components.len() > 1 {
+            for comp in &components[..components.len() - 1] {
+                current = current.join(comp.as_os_str());
+                dirs.push(current.clone());
+            }
+        }
+        Some(dirs)
+    }
+
+    /// Record a workspace file and all of its ancestor directories inside the
+    /// owning content library (falling back to the immediate parent when no
+    /// library matches).
+    fn add_workspace_file_with_ancestors(&mut self, path: &Path) {
+        if !Self::is_workspace_file(path) {
+            return;
+        }
+        self.workspace.add_file(path.to_path_buf());
+        if let Some(ancestors) = self.library_ancestor_dirs(path) {
+            for dir in ancestors {
+                self.workspace.add_dir(dir);
+            }
+        } else if let Some(parent) = path.parent() {
+            self.workspace.add_dir(parent.to_path_buf());
+        }
+    }
+
+    /// Expand every ancestor directory from the owning library root down to
+    /// `path`'s parent so a newly created note is immediately visible in the
+    /// left pane even when created inside a collapsed or brand-new directory.
+    fn expand_ancestors_for_path(&mut self, path: &Path) {
+        let Some(ancestors) = self.library_ancestor_dirs(path) else {
+            return;
+        };
+        let mut expanded_any = false;
+        for dir in ancestors {
+            if self.selection.expanded_dirs.insert(dir) {
+                expanded_any = true;
+            }
+        }
+        if expanded_any {
+            self.selection.tree_dirty = true;
         }
     }
 
@@ -628,9 +680,7 @@ impl AppOrchestrator {
         match ev {
             FsEvent::FileParsed { path, tags } => {
                 self.tags.add_tags(path.clone(), tags);
-                if Self::is_workspace_file(&path) {
-                    self.workspace.add_file(path);
-                }
+                self.add_workspace_file_with_ancestors(&path);
                 self.selection.tree_dirty = true;
             }
             FsEvent::DirParsed { path } => {
@@ -652,9 +702,7 @@ impl AppOrchestrator {
             }
             FsEvent::FileModified { path, tags } => {
                 self.tags.add_tags(path.clone(), tags);
-                if Self::is_workspace_file(&path) {
-                    self.workspace.add_file(path.clone());
-                }
+                self.add_workspace_file_with_ancestors(&path);
                 self.tags.rebuild();
                 if self.tabs.loaded_path.as_ref() == Some(&path) {
                     self.tabs.loaded_path = None;
@@ -1001,7 +1049,7 @@ impl AppOrchestrator {
         self.selection.tree_dirty = true;
     }
 
-    fn log_file_operation_error(&self, code: &str, message: &str, error: &str) {
+    pub(crate) fn log_file_operation_error(&self, code: &str, message: &str, error: &str) {
         tracing::error!(
             error_code = code,
             error = %error,

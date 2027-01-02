@@ -187,6 +187,36 @@ fn test_tool_create_note() {
     assert!(content.contains("# Hello"));
 }
 
+#[test]
+fn test_tool_create_note_invokes_on_file_created() {
+    use std::sync::Mutex;
+
+    struct SplitObserver {
+        created: Mutex<Vec<std::path::PathBuf>>,
+        changed: Mutex<Vec<std::path::PathBuf>>,
+    }
+    impl crate::tools::observer::OnFileChanged for SplitObserver {
+        fn on_file_changed(&self, path: &Path) {
+            self.changed.lock().unwrap().push(path.to_path_buf());
+        }
+        fn on_file_created(&self, path: &Path) {
+            self.created.lock().unwrap().push(path.to_path_buf());
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let file_path = dir.path().join("created-note.md");
+    let observer = std::sync::Arc::new(SplitObserver {
+        created: Mutex::new(Vec::new()),
+        changed: Mutex::new(Vec::new()),
+    });
+
+    tool_create_note(&test_ctx(), file_path.to_str().unwrap(), "# Hi", &*observer).unwrap();
+
+    assert_eq!(*observer.created.lock().unwrap(), vec![file_path]);
+    assert!(observer.changed.lock().unwrap().is_empty());
+}
+
 /// NEGATIVE: `tool_create_note` accepts only the `.md` extension and rejects
 /// every other spelling before it touches the filesystem.
 #[test]

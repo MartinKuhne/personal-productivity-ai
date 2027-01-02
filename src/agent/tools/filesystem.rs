@@ -215,7 +215,7 @@ pub fn tool_create_note(
             // Tell the rest of the app this file now exists so the
             // directory tree, tag manager, etc. can pick it up without
             // waiting for an OS-level notify event.
-            producer.on_file_changed(path);
+            producer.on_file_created(path);
             Ok(crate::tools::dtos::CreateNoteResponse {
                 result: "File created successfully.".to_string(),
                 size_bytes,

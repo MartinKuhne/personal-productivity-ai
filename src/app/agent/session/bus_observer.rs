@@ -24,6 +24,10 @@ impl OnFileChanged for AppFileObserver {
     fn on_file_changed(&self, path: &std::path::Path) {
         self.producer.publish_updated(path);
     }
+
+    fn on_file_created(&self, path: &std::path::Path) {
+        self.producer.publish_discovered(path);
+    }
 }
 
 #[cfg(test)]

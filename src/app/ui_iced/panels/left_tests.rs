@@ -4212,3 +4212,96 @@ fn multi_select_hash_set_matches_selected_files_exactly() {
     assert!(vm.selected_file_set.contains(&paths[3]));
     assert!(!vm.selected_file_set.contains(&paths[4]));
 }
+
+#[test]
+fn tree_scrollable_emits_scroll_report_when_scrolled() {
+    let rows: Vec<FlatRow> = (0..60)
+        .map(|i| {
+            file_row(
+                &format!("note-{i:03}.md"),
+                &format!("/work/note-{i:03}.md"),
+                0,
+            )
+        })
+        .collect();
+    let vm = snapshot(rows);
+    let mut ui = laid_out(iced::Size::new(300.0, 240.0), left_panel(&vm));
+    let _ = ui.point_at(iced::Point::new(150.0, 140.0));
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -480.0 },
+    })]);
+    let scroll_messages: Vec<Message> = ui
+        .into_messages()
+        .filter(|m| matches!(m, Message::Tree(TreeMessage::ScrollReported { .. })))
+        .collect();
+    assert!(
+        !scroll_messages.is_empty(),
+        "scrolling the virtualized file tree must emit TreeMessage::ScrollReported so rows beyond index 36 can render"
+    );
+}
+
+#[test]
+fn search_scrollable_emits_scroll_report_when_scrolled() {
+    let results: Vec<SearchResultEntry> = (0..60)
+        .map(|i| SearchResultEntry {
+            path: PathBuf::from(format!("/work/result-{i:03}.md")),
+            file_name: format!("result-{i:03}.md"),
+            relative_path: format!("Work/result-{i:03}.md"),
+            snippet: "matching content".to_string(),
+            line_number: 1,
+            match_count: 1,
+        })
+        .collect();
+    let mut vm = snapshot(Vec::new());
+    vm.is_searching = true;
+    vm.results = Arc::new(results);
+    let mut ui = laid_out(iced::Size::new(300.0, 240.0), left_panel(&vm));
+    let _ = ui.point_at(iced::Point::new(150.0, 140.0));
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -480.0 },
+    })]);
+    let scroll_messages: Vec<Message> = ui
+        .into_messages()
+        .filter(|m| matches!(m, Message::Search(SearchMessage::ScrollReported { .. })))
+        .collect();
+    assert!(
+        !scroll_messages.is_empty(),
+        "scrolling virtualized search results must emit SearchMessage::ScrollReported"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn insert_path_into_tree_matches_windows_case_and_verbatim_prefix() {
+    let libraries = vec![ContentLibrary {
+        root_folder: r"C:\Notes".to_string(),
+        name: "Notes".to_string(),
+        kind: "text".to_string(),
+        readonly: false,
+        priority: 0,
+    }];
+    let mut root = workspace_tree_root(&libraries);
+    insert_path_into_tree(
+        &mut root,
+        &libraries,
+        Path::new(r"c:\notes\sub\lowercase.md"),
+        false,
+    );
+    insert_path_into_tree(
+        &mut root,
+        &libraries,
+        Path::new(r"\\?\C:\Notes\sub\verbatim.md"),
+        false,
+    );
+
+    let notes_node = root.children.get("Notes").expect("Notes library node");
+    let sub_node = notes_node.children.get("sub").expect("sub directory node");
+    assert!(
+        sub_node.children.contains_key("lowercase.md"),
+        "case-differing Windows path must be placed under Notes/sub"
+    );
+    assert!(
+        sub_node.children.contains_key("verbatim.md"),
+        "verbatim \\\\?\\ Windows path must be placed under Notes/sub"
+    );
+}

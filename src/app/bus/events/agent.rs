@@ -189,7 +189,10 @@ impl AgentEventObserver for BusAgentEventObserver {
     fn on_tool_side_effect(&self, effect: ToolSideEffect) {
         if let Some(ref producer) = self.file_producer {
             match &effect {
-                ToolSideEffect::FileCreated { path, .. } | ToolSideEffect::FileChanged { path } => {
+                ToolSideEffect::FileCreated { path, .. } => {
+                    producer.publish_discovered(path);
+                }
+                ToolSideEffect::FileChanged { path } => {
                     producer.publish_updated(path);
                 }
             }
@@ -226,6 +229,14 @@ impl OnFileChanged for BusAgentEventObserver {
     fn on_file_changed(&self, path: &Path) {
         self.on_tool_side_effect(ToolSideEffect::FileChanged {
             path: path.to_path_buf(),
+        });
+    }
+
+    fn on_file_created(&self, path: &Path) {
+        let tags = crate::agent::utils::tags::extract_tags_from_file(path);
+        self.on_tool_side_effect(ToolSideEffect::FileCreated {
+            path: path.to_path_buf(),
+            tags,
         });
     }
 }

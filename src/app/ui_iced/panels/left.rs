@@ -1352,11 +1352,11 @@ fn prune_empty_dirs(node: &mut TreeNode) {
 /// library and the library-relative remainder of the path.
 fn library_for_path<'a>(
     libraries: &'a [ContentLibrary],
-    path: &'a std::path::Path,
-) -> Option<(&'a ContentLibrary, &'a std::path::Path)> {
+    path: &std::path::Path,
+) -> Option<(&'a ContentLibrary, PathBuf)> {
     libraries.iter().find_map(|lib| {
         let root = std::path::Path::new(&lib.root_folder);
-        path.strip_prefix(root).ok().map(|rel| (lib, rel))
+        crate::utils::path::strip_library_prefix(root, path).map(|rel| (lib, rel))
     })
 }
 
@@ -1885,6 +1885,26 @@ fn search_field_emit(emission: TextInputEmission) -> Option<Message> {
     }
 }
 
+/// Pure message builder for the file-tree `Scrollable::on_scroll` callback.
+#[must_use]
+pub fn tree_scroll_reported_message(snapshot: &ScrollSnapshot) -> Message {
+    Message::Tree(TreeMessage::ScrollReported {
+        offset_y: snapshot.offset_y,
+        viewport_height: snapshot.viewport_height,
+        content_height: snapshot.content_height,
+    })
+}
+
+/// Pure message builder for the search-results `Scrollable::on_scroll` callback.
+#[must_use]
+pub fn search_scroll_reported_message(snapshot: &ScrollSnapshot) -> Message {
+    Message::Search(SearchMessage::ScrollReported {
+        offset_y: snapshot.offset_y,
+        viewport_height: snapshot.viewport_height,
+        content_height: snapshot.content_height,
+    })
+}
+
 /// The tree branch of the panel body: the virtual row list, or the
 /// empty-workspace placeholder.
 fn tree_body<'a>(view_model: &'a LeftPanelViewModel) -> Element<'a, Message> {
@@ -1928,6 +1948,9 @@ pub fn tree_body_virtual<'a>(
     scrollable(rows)
         .id(FILE_TREE_SCROLLABLE_ID)
         .height(Length::Fill)
+        .on_scroll(|viewport| {
+            tree_scroll_reported_message(&crate::ui_iced::logs::scroll_snapshot(&viewport))
+        })
         .into()
 }
 
@@ -2526,6 +2549,9 @@ pub fn search_results_virtual<'a>(
     scrollable(cards)
         .id(SEARCH_RESULTS_SCROLLABLE_ID)
         .height(Length::Fill)
+        .on_scroll(|viewport| {
+            search_scroll_reported_message(&crate::ui_iced::logs::scroll_snapshot(&viewport))
+        })
         .into()
 }
 
