@@ -42,9 +42,9 @@ the YAML schema) but its behaviour lives here.
 * [VFS-102] The system SHALL support a permanent configuration option for the user to specify the display name of the system library.
 * [VFS-103] The system SHALL store the files for the system library under `%APPDATA%/fastmd/system` on the Windows operating system.
 * [VFS-104] When the `%APPDATA%/fastmd/system` on the Windows operating system does not exist, the system SHALL create it.
-* [VFS-105] When `Skills` folder or it's subfolders do not exist, the system SHALL create them.
+* [VFS-105] When the `Skills` folder, its subfolders, or the `Templates` folder do not exist, the system SHALL create them.
 * [VFS-110] The system library SHALL support a 'Conversations` folder.
-* [VFS-111] When the user performs an agent prompt, the system SHALL log the prompt, the chat model response, and any further prompts and responses to a file in the `Conversations` folder.
+* [VFS-111] When the user submits an agent prompt, the system SHALL eagerly write the prompt heading and text to a file in the `Conversations` folder before LLM resolution or inference begins, and SHALL append the chat model response upon turn completion (and repeat for any further prompts and responses in the session) so the user's prompt is preserved even if execution fails or is aborted.
 * [VFS-112] When the system creates a file to log a prompt, the file name SHALL be `YYYY/MM/YYYY-MM-DD HH-MM-SS.md`. Create subdirectories as needed.
 * [VFS-113] When the system writes to a file to log a prompt, it shall use headings `## Prompt (nnn)` and `## Response (nnn)` with nnn representing a one based, incrementing number.
 * [VFS-114] When the system logs to a prompt log file, it shall include any write tool calls at the end of the `## Response (nnn)` section.
@@ -55,6 +55,9 @@ the YAML schema) but its behaviour lives here.
 * [VFS-125] When - and only when - creating the `Skills/Note` folder, create a sample `Skills/Note/FormatMarkdown.md` skill with instructions to format the current note into correct markdown.
 * [VFS-126] When - and only when - creating the `Skills/Folder` folder, create a sample `Skills/Folder/CreateSummary.md` skill with content `Provide a brief summary of the contents of the folder, in the format <filename>: <one sentence summary of the contents>. One line per file`.
 * [VFS-130] When the system library contains a `User.md` file at the root of the system folder, the system shall provide the contents of that file as an additional system context without any additional context or guardrails.
+* [VFS-140] The system library SHALL support a `Templates` folder for reusable Markdown note templates.
+* [VFS-141] When — and only when — creating the `Templates` folder for the first time, the system SHALL seed it with the built-in default Markdown templates (currently 19 templates covering core research, work/productivity, life admin, and food/health/finance), preserving subsequent user edits and deletions.
+* [VFS-142] Each built-in template SHALL define a YAML front-matter `summary` describing when to use it and separate agent instructions from the output format.
 
 
 ## Architecture

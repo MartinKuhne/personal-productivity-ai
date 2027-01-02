@@ -6,14 +6,14 @@
 
 ## Scope
 
-This module owns the Batch Prompt Processing subsystem. It covers the batch processing dialog, directory/file selection, prompt selection, batch modes (File/Directory), concurrency control, and processing lifecycle. The code lives in `src/desktop/src/batch/`.
+This module owns the Batch Prompt Processing subsystem. It covers the batch processing dialog, directory/file selection, prompt selection, batch modes (File/Directory), concurrency control, and processing lifecycle. The code lives in `src/app/agent/batch/`.
 
 ## Requirements
 
 ### Batch processing
 
-* [BATCH-001] The system shall display a 'Batch ...' button on the top navigation/menu bar bar
-* [BATCH-002] When the user clicks on the 'Batch ...' button, the [batch prompt processing dialog] opens
+* [BATCH-001] The system shall display a `Batch...` entry in the top-bar hamburger menu (`☰`).
+* [BATCH-002] When the user selects `Batch...`, the [batch prompt processing dialog] opens
 * [BATCH-003] The [batch prompt processing dialog] shall let the user select a directory from the available directories to process files in
 * [BATCH-004] The [batch prompt processing dialog] shall let the user specify a wildcard pattern of file names to process
 * [BATCH-005] The [batch prompt processing dialog] shall let the user select a prompt from a list of prompts. Prompts are markdown files with the 'prompt' tag

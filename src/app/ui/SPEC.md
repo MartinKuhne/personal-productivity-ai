@@ -7,20 +7,20 @@
 >
 > Part of [`SPEC.md`](../../SPEC.md) (FastMD crate). See the [Requirements Index](../../SPEC.md#requirements-index) for the full REQ-xxx → file map.
 >
-> Owns UI-001..UI-050, TBL-001..TBL-051. Cross-cutting requirements that also touch this module are listed at the bottom of this file.
+> Owns UI-001..UI-084, TBL-001..TBL-051. Cross-cutting requirements that also touch this module are listed at the bottom of this file.
 
 ## Scope
 
-This module owns the user interface layer: pane layout and styling, directory tree, file viewer area (tabbed document interface), inline text editor, background process log tab, and thinking process section. The code lives in `src/desktop/src/ui/` and `src/desktop/src/editor_egui.rs`.
+This module owns the user interface layer: three-pane layout and styling, directory tree, file viewer area (tabbed document interface), read-only text selection and copy/paste, document find bar, inline text editor, Options dialog, interactive agent questions modal, agent prompt history, floating utility windows, and thinking process section. The code lives in `src/app/ui/` and `src/app/ui_iced/`.
 
 ## Requirements
 
 ### User Interface Layout & Styling
 
-* [UI-001] Pane Structure: The FastMD Viewer shall display a multi-pane layout consisting of a Left Pane (directory tree and tag filter), Central Pane (Markdown document), Right Pane (Table of Contents), and Bottom Pane (command prompt).
-* [UI-002] Dark Color Scheme: The FastMD Viewer shall enforce a dark theme at startup and apply the FastMD brand palette to the dark visuals so the dark surface is the source of truth regardless of the host system's reported theme preference. The brand palette is:
+* [UI-001] Pane Structure: The FastMD Viewer shall display a two-band layout consisting of a top toolbar and a three-pane middle workspace: Left Pane (directory tree, tag filter, and content search), Central Pane (tabbed Markdown document viewer), and Right Pane (always-visible Agent dialog with directory/file context line, prompt input, `Send`/`Queue`/`Stop` controls, queued prompt count, and `Clear` button). Both pane splitters shall be user-resizable, persisted across restarts, and replayed on window resize so the Central Pane absorbs viewport width changes. *(The Table of Contents pane and bottom command pane are deprecated and retired.)*
+* [UI-002] Dark Color Scheme: The FastMD Viewer shall enforce a dark theme at startup and apply the FastMD brand palette (aligned to `hoarfrost` `Palette::pro()`) to the dark visuals so the dark surface is the source of truth regardless of the host system's reported theme preference. The brand palette includes:
     * Window and panel surface: `RGB(9, 9, 11)` (a near-black neutral with a 1-unit cool bias so the surface reads as a black panel, not a brown one).
-    * Selection background: `RGB(99, 102, 241)` (indigo-500; the FastMD primary accent).
+    * Primary accent / selection background: `RGB(93, 96, 238)` (aligned with `hoarfrost` `Palette::pro()`).
     * Window corner radius: 8 px. Widget (noninteractive / inactive / hovered / active) corner radius: 4 px.
     * Body text: `RGB(210, 210, 210)` (off-white) for non-interactive and inactive widgets; pure white for hovered and active widgets.
     * Default dark panel fill (`RGB(27, 27, 27)`) shall NOT be used; the FastMD palette above is the only acceptable dark surface.
@@ -55,14 +55,14 @@ This module owns the user interface layer: pane layout and styling, directory tr
 ### Middle Column / File Viewer Area
 
 * [UI-026] When the user right-clicks on a document tab in the center panel tab bar, a tab context menu shall appear with the following options:
-    * [UI-027] [Close] - Closes the selected tab. If the tab has unsaved changes, prompt for confirmation.
+    * [UI-027] [Close Tab] - Closes the selected tab. If the tab has unsaved changes, prompt for confirmation.
     * [UI-028] [Close Others] - Closes all other tabs except the selected one.
-    * [UI-029] [Close All] - Closes all open tabs. If any have unsaved changes, prompt for confirmation.
-    * [UI-030] [Copy Path] - Copies the full virtual path of the tab's file to the clipboard.
+    * [UI-029] [Close All Tabs] - Closes all open tabs. If any have unsaved changes, prompt for confirmation.
+    * [UI-030] [Copy path] - Copies the full virtual path of the tab's file to the clipboard.
     * [UI-031] [Show in File Explorer] - Opens the system file explorer with the tab's file selected.
-    * [UI-032] [Open in Editor] - Opens the tab's file in the system default editor (same behavior as double-click in directory tree).
-    * [UI-033] [Format Markdown] - Executes the Format Markdown quick task on the tab's file.
-* [UI-034] The tab context menu items [Copy Path], [Show in File Explorer], [Open in Editor], [Format Markdown] shall also be available when right-clicking on a file in the directory tree (see UI-007 through UI-019), providing consistent behavior across both UI locations.
+    * [UI-032] [Edit] and [Open in Editor] - Opens the tab's file in the configured editor (`Edit` honors `inline_editor_enabled`; `Open in Editor` opens the system default editor).
+    * [UI-033] Discovered `VFS-121` note skills (such as [Format Markdown]) - Executes the corresponding note skill prompt on the tab's file.
+* [UI-034] The tab context menu items [Copy path], [Show in File Explorer], [Edit], [Open in Editor], and discovered note skills shall also be available when right-clicking on a file in the directory tree (see UI-007 through UI-019), providing consistent behavior across both UI locations.
 
 ### Inline Text Editor
 
@@ -74,14 +74,14 @@ This module owns the user interface layer: pane layout and styling, directory tr
 * [UI-040] Clipboard Operations: The editor shall support Copy (Ctrl+C), Cut (Ctrl+X), and Paste (Ctrl+V) via keyboard shortcuts and context menu.
 * [UI-041] Cursor Navigation: The editor shall support cursor movement by character (←/→), word (Ctrl+←/→), line (↑/↓), line start (Home), line end (End), document start (Ctrl+Home), and document end (Ctrl+End).
 * [UI-042] Undo/Redo: The editor shall support Undo (Ctrl+Z) and Redo (Ctrl+Y) with a minimum of 100 history entries.
-* [UI-043] Markdown Validation: Before saving, the system shall validate the edited Markdown by parsing it with the same GFM parser used for rendering (pulldown-cmark with ENABLE_TABLES, ENABLE_FOOTNOTES, ENABLE_STRIKETHROUGH, ENABLE_TASKLISTS). If parsing fails, the save shall be aborted and an error message displayed with the parse error location.
+* [UI-043] Markdown Validation: The inline editor shall validate Markdown with the GFM parser (`pulldown-cmark` with tables, footnotes, strikethrough, and task lists) on open and undo/redo, perform fast live structural validation (such as unterminated code fences) while typing, display any validation error location, and disable [Save] whenever a validation error is present.
 * [UI-044] Save Behavior: On successful validation, the editor shall write the new Markdown body combined with the original YAML front-matter back to the file, then close the editor. The file watcher (REQ-403) shall detect the change and hot-reload the view.
 * [UI-045] Cancel Behavior: Selecting [Cancel] shall discard all unsaved changes and close the editor without modifying the file.
 * [UI-046] The inline text editor shall have an inverted, black text on white background color scheme, to help it stand out from other content.
 
-### Background Process Log — UI
+### Background Process Log & Utility Windows — UI
 
-* [UI-047] Tab Behavior: The Background Processes tab shall open automatically when the first background task starts (e.g., initial indexing on startup). The user may close the tab. A menu item [View] → [Background Processes] in the top frame menu shall re-open the tab (or focus it if already open).
+* [UI-047] Floating Utility Windows: Background operations and Agent debug shall be presented as scrim-free floating, movable, resizable utility windows toggled via `☰ → Windows...`, with persisted geometry across restarts and click-to-raise z-ordering when clicked. Pressing `Escape` shall close `Agent debug` without dismissing `Background operations`; both may be closed via their title-bar close buttons.
 
 ### Thinking Process Section
 
@@ -94,7 +94,7 @@ This module owns the user interface layer: pane layout and styling, directory tr
 
 ### Tools Dialog
 
-* [UI-051] Dialog Trigger: When the user clicks the "Tools..." button on the top toolbar (AGENT-024), the system shall open the Tools dialog as a modal window centered over the main window.
+* [UI-051] Dialog Trigger: When the user selects "Tools..." from the top-bar hamburger menu (`☰`), the system shall open the Tools dialog as a modal window centered over the main window.
 * [UI-052] Row Layout: For every tool group (built-in and MCP server) currently known to the system, the dialog shall display a row containing: an enable checkbox, the group's display name, a kind label ("Internal" or "MCP"), the group's prompt char count (TOOL-015/016), a parallel-safe chip when the group is fully `ReadOnly` (TOOL-020), and an `Authenticate` button when MCP-020 returns `true` for that group.
 * [UI-053] Toggle Behaviour: Toggling a row's checkbox shall update application configuration per TOOL-017 / TOOL-018 and persist the change to `config.yaml` immediately.
 * [UI-054] Authenticate Action: When the user clicks the `Authenticate` button for an eligible MCP server, the system shall execute authentication on a background thread. The button shall display a disabled "Authenticating..." state until the task completes or fails. A status line shall report success or failure; failure shall not close the dialog.
@@ -108,7 +108,7 @@ This module owns the user interface layer: pane layout and styling, directory tr
 ### Top Toolbar Hamburger Menu
 
 * [UI-061] The top toolbar shall display a [hamburger menu] button with a three line icon (`☰`) aligned to the far right. 
-* [UI-061b] Clicking the [hamburger menu] button opens a dropdown menu containing clickable optins and submenus
+* [UI-061b] Clicking the [hamburger menu] button opens a dropdown menu containing clickable options and submenus in order: `Batch...`, `Tools...`, `Options...`, `Windows...`, `Chat models`, `Table wrap algorithm`, and `About FastMD...`.
 * [UI-061c] The [hamburger menu] shall be rendered using the regular application foreground and background colors.
 * [UI-061d] An submenu in the [hamburger menu] shall display a right arrow '>' symbol to indicate clicking the menu opens a submenu.
 * [UI-061e] A menu item in the [hamburger menu] that opens a dialog shall display three dots '...' at the end of the menu text.
@@ -117,7 +117,40 @@ This module owns the user interface layer: pane layout and styling, directory tr
 * [UI-064] Chat Models Submenu: The top toolbar hamburger menu shall contain a "Chat models" submenu listing all configured chat models by name followed by their cost in the format `<name> (Cost: <cost>)`. 
 * [UI-064b] Chat Models Submenu: When no models are configured, an informational placeholder is displayed.
 * [UI-065] Chat Model Selection: The "Chat models" submenu shall display a checkmark indicator (`✓`) next to the currently selected active chat model. When the user clicks any model from the list, the system shall set that model as the active chat model while the program operates.
+* [UI-065b] ChatGPT OAuth Menu Actions: Where at least one ChatGPT subscription OAuth model is configured, or a ChatGPT sign-in session is active or in progress, the "Chat models" submenu shall display a non-blocking authentication action (`Sign in with ChatGPT...`, `Signing in with ChatGPT...`, or `Sign out of ChatGPT`).
 * [UI-066] Table Wrap Algorithm Submenu: The top toolbar hamburger menu shall contain a "Table wrap algorithm" submenu listing all deficit strategies with a checkmark (`✓`) next to the active choice. Selecting an algorithm updates the active table formatting strategy and persists it to configuration.
+
+### Options Dialog
+
+* [UI-068] Options Dialog Entry: Selecting `Options...` from the top-bar hamburger menu shall open a modal Options dialog organized into sections for General (`searxng_url`, `inline_editor_enabled`, `table_width_strategy`), Models, JMAP, CalDAV, and Libraries.
+* [UI-069] Consistent List CRUD: Each list-based section (Models, JMAP, CalDAV, Libraries) shall provide a consistent Add, Edit, and Remove workflow with item counts, non-secret item summaries, inline validation (required fields, unique names, HTTP/HTTPS URL format, integer cost/priority), and inline removal confirmation.
+* [UI-070] Secret Masking: Secret fields (`api_key`, JMAP `token`, CalDAV `password`) shall be masked by default with a per-field `Show`/`Hide` toggle that resets when switching sections, closing a form, or closing the dialog, and shall never appear in list summaries.
+* [UI-071] Save & Live Application: Saving Options shall persist changes immediately via the configured storage handler, apply them live to the running application (including clearing a stale active chat model selection), and preserve all untouched configuration fields.
+* [UI-072] Two-Stage Escape: Pressing `Escape` while an inline item editor or removal confirmation is active shall cancel only that sub-editor; pressing `Escape` otherwise shall close the Options dialog and discard unsaved edits.
+
+### Agent Prompt History
+
+* [UI-073] Prompt History Recall: While the agent prompt input is focused and no menu is open, pressing unmodified `Up`/`Down` arrow keys shall cycle through previously submitted prompts (up to 100 entries, trimming whitespace and deduplicating consecutive duplicates) without modifying stored entries, preserving the user's unsent live draft when returning past the newest entry.
+* [UI-074] Prompt History Persistence: Submitted prompt history shall persist across application restarts and shall not be erased by clearing the active agent conversation.
+
+### Interactive Agent Questions Modal
+
+* [UI-075] Question Modal Rendering: When the agent invokes `ask_questions`, the system shall open a topmost modal dialog rendering each question's single-choice (radio), multi-choice (checkbox), and/or free-text input controls.
+* [UI-076] FIFO Request Queue: If additional `ask_questions` requests arrive while a dialog is open, the system shall queue them in FIFO order and display the pending queue count.
+* [UI-077] Question Cancellation Lifecycle: Cancelling via the modal's Cancel, close, or scrim controls shall cancel the active request and advance the queue; pressing `Escape`, stopping the agent, finishing or failing the session, or closing the window shall cancel both the active and all queued question requests so the agent never blocks indefinitely.
+
+### Agent Debug & Document Find
+
+* [UI-078] Agent Debug Retention Cap: The Agent Debug utility window shall retain at most the 500 most recent debug entries (FIFO) to keep memory and rendering bounded.
+* [UI-079] Document Viewer Find Bar: Pressing `Ctrl+F` (or `Cmd+F`) while the inline editor modal is closed shall open a modeless find bar that searches the active rendered Markdown document case-insensitively, highlights matches, and navigates previous/next matches (`Shift+Enter`/`Enter`), dismissing on `Escape` or close. While the inline editor modal is open, `Ctrl+F` shall not open the viewer find bar.
+
+### Read-Only Text Selection & Copy/Paste
+
+* [UI-080] Selectable Read-Only Surfaces: The user shall be able to select text with the mouse across the rendered Markdown document viewer (headings, paragraphs, list/task text, code block bodies, table cells, YAML front-matter keys and values), the Agent transcript (Thinking Process body, user turns, assistant Markdown turns), and Agent context chrome (status line, directory prefix, active file label). Selection shall span across multiple blocks, including off-screen blocks in virtualized documents, with at most one read-only surface holding an active selection at a time.
+* [UI-081] Selection Gestures & Link Preservation: Read-only surfaces shall support click-and-drag selection, double-click word selection, triple-click line selection, and `Shift+Click` range extension. Clicking a hyperlink without dragging past the drag threshold shall activate the link without creating a selection; dragging past the threshold shall select text without activating the link.
+* [UI-082] Clipboard Copy & Formatting: Pressing `Ctrl+C`/`Cmd+C` or selecting `Copy` from the context menu shall copy the active read-only selection as plain text to the system clipboard, formatting table cells and YAML front-matter rows as tab-separated values (`\t` between columns, `\n` between rows) and separating distinct text blocks with blank lines. Pressing `Ctrl+A`/`Cmd+A` shall select all text on the active surface, and pressing `Escape` (when no overlay consumes it) shall clear the selection.
+* [UI-083] Read-Only & Prompt Context Menus: Right-clicking a read-only selectable surface shall offer `Copy` (when a selection exists) and `Select All`. Right-clicking the agent prompt input shall offer `Cut` and `Copy` (when a selection exists), `Paste`, and `Select All` (when non-empty).
+* [UI-084] Agent Prompt Single-Line Paste Normalization: Pasting into the single-line agent prompt input (via `Ctrl+V`/`Cmd+V` or context menu `Paste`) shall collapse contiguous runs of newlines and tabs into a single space and strip other control characters so multi-line clipboard content pastes cleanly without concatenating adjacent words.
 
 ---
 
@@ -143,6 +176,8 @@ This module owns the user interface layer: pane layout and styling, directory tr
 * [TBL-020] When column width allocation is less than cell content length, the System MUST wrap text content onto subsequent lines.
 * [TBL-021] The System SHOULD break lines preferentially at whitespace characters.
 * [TBL-022] If a single continuous word exceeds the allocated column width, the System MAY fallback to horizontal scrolling.
+* [TBL-023] When $W_{max} < W_{min, total}$ and horizontal scrolling is engaged, the System MUST still allocate wrapped column widths down to each column's $W_{min}$ rather than reverting to unwrapped preferred widths.
+* [TBL-024] When a horizontally scrollable table extends below the visible viewport, the System MUST pin its horizontal scrollbar to the bottom edge of the table's visible viewport region; when the table's bottom is visible, the scrollbar MUST dock in a reserved gutter below the last row without overlapping cell text. Horizontal wheel and `Shift` + vertical wheel MUST scroll the table horizontally while unmodified vertical wheel continues scrolling the document.
 
 ---
 

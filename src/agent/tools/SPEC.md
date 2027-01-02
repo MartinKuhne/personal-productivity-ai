@@ -23,7 +23,9 @@ The requirements below have been formatted using the **Easy Approach to Requirem
 | `move_note` | Move or rename a markdown-formatted note from a source virtual path to a target virtual path. Fails if the target note already exists. |
 | `insert_into_note` | Insert new lines of text into an existing note at a specific 0-indexed `offset` (default-constructed; required input). `offset=0` inserts at the top; `offset=lines.len()` appends to the end. |
 | `patch_note` | Patch occurrences of old_string with new_string in a note. |
-| `web_fetch` | Fetch content from a URL and convert HTML to Markdown. Cursor-based pagination: returns up to 100 lines and a `cursor` token; pass the `cursor` back unchanged to get the next page. The full content is cached for 30 minutes in the shared `ToolCache`; pass `force_refetch=true` to bypass. |
+| `get_template` | Retrieve a Markdown note template by name or title from the system library's `Templates` folder (`Filesystem` group, ReadOnly). |
+| `ask_questions` | Present interactive single-choice, multi-choice, and/or free-text questions to the user and return their answers (`Interaction` group, Mutating). |
+| `web_fetch` | Fetch content from a URL via two-tier HTTP-first and conditional headless browser retrieval (`FETCH.md`) and convert HTML to Markdown. Cursor-based pagination: returns up to 64 lines and a `cursor` token; pass only the `cursor` back unchanged to get the next page. The full content is cached for 30 minutes in the shared `ToolCache`; pass `force_refetch=true` to bypass. |
 | `web_search` | Search the web using SearXNG. Requires searxng_url config. |
 | `web_delegate` | Delegate complex web research to a sub-agent with web_fetch/web_search tools. |
 | `browser_navigate` | Drive the persistent headless Firefox page to a URL. State (cookies, JS, scroll) is preserved across calls (BRWS-001). Requires `tool_groups.browser`. |
@@ -77,12 +79,14 @@ The requirements below have been formatted using the **Easy Approach to Requirem
 
 ### Web Fetch Pagination & Caching
 
+> URL normalization, SSRF protection, two-tier HTTP/headless-browser retrieval, refusal verdicts, and telemetry are specified in [`FETCH.md`](../../../FETCH.md) (`FETCH-001`..`FETCH-042`).
+
 * [TOOL-005] The `web_fetch` tool SHALL accept an optional `headers` boolean parameter (default: `false`). When `true`, the response SHALL include the HTTP response headers as a JSON object alongside the content.
-* [TOOL-006] The `web_fetch` tool SHALL use cursor-based pagination. It SHALL accept an optional `cursor: Option<String>` input parameter and SHALL return a `cursor: Option<String>` output field. The first call (no cursor in input) SHALL return up to 100 Markdown lines plus a new cursor. Subsequent calls with the same cursor SHALL return the next 100 lines (or fewer on the final page). The cursor is opaque and SHALL be passed back unchanged. When the result set is exhausted, the response SHALL include a `hint` and no `cursor`. The page size SHALL be fixed at 100 lines; the LLM does not control it.
+* [TOOL-006] The `web_fetch` tool SHALL use cursor-based pagination. It SHALL accept an optional `cursor: Option<String>` input parameter and SHALL return a `cursor: Option<String>` output field. The first call (no cursor in input) SHALL return up to 64 Markdown lines plus a new cursor. Subsequent calls with the same cursor SHALL return the next 64 lines (or fewer on the final page). The cursor is opaque and SHALL be passed back unchanged. When the result set is exhausted, the response SHALL include a `hint` and no `cursor`. The page size SHALL be fixed at 64 lines; the LLM does not control it.
 * [TOOL-007] Every cursor-paginated tool (`web_fetch`, `search_email`) SHALL return a `total_lines` / `total` field on its response. The value SHALL be the item count across all pages and SHALL be identical across all pages.
 * [TOOL-008] The system SHALL cache fetched Markdown content for 30 minutes. Subsequent calls to `web_fetch` with the same URL and `force_refetch` set to `false` (default) SHALL return the cached content without making a network request.
 * [TOOL-009] The `web_fetch` tool SHALL accept an optional `force_refetch` boolean parameter (default: `false`). When `true`, the system SHALL invalidate the shared cache entry for the URL and SHALL fetch fresh content, replacing the cached entry.
-* [TOOL-010] The `web_fetch` tool description SHALL state that the LLM can save context by fetching a URL once and then using the cursor token to paginate through the Markdown body, rather than re-fetching the same URL.
+* [TOOL-010] The `web_fetch` tool and schema descriptions SHALL instruct the LLM to send `url` on the first call only, paginate subsequent pages by sending only `cursor` unchanged (omitting `url`), stop once `cursor` is absent or needed facts are gathered, and avoid re-fetching an already-read URL unless the user requests a live refresh.
 * [TOOL-048] When the `web_fetch` tool converts HTML containing inline image data URIs (e.g. `data:`), the system SHALL replace the data URI payload with a descriptive placeholder (`[Image: <alt>]` or `[Image: <title>]`), falling back to `[Image]` when no alt text or title is available, while preserving external image URLs and hyperlinks.
 
 ### Grep Tool
@@ -123,7 +127,7 @@ The requirements below have been formatted using the **Easy Approach to Requirem
 * [TOOL-029] Cursor-paginated tools SHALL accept a `cursor: Option<String>` input parameter and SHALL return a `cursor: Option<String>` output field. The first call (no cursor in input) SHALL return the initial matches plus a new cursor. Subsequent calls with the same cursor SHALL return the next set of results (or fewer on the final page). The cursor is opaque and SHALL be passed back unchanged. When the result set is exhausted, the response SHALL include a `hint` and no `cursor`. The page size SHALL be fixed; the LLM does not control it.
 * [TOOL-030] An in-memory process-local cache SHALL be shared by all tools using a cursor. Cache entries SHALL be evicted lazily on access after 30 minutes. A capacity cap of 256 entries SHALL be enforced with FIFO eviction once exceeded. The cache SHALL NOT be persisted across process restarts. The cache SHALL be the single source of truth result set state.
 * [TOOL-031] A call with a cursor that does not match a live cache entry SHALL return the error `"Cursor expired or unknown; re-run the search with no cursor."`
-* [TOOL-032] A call without a cursor shall incur a force refetch and invalidate any cache entries before re-fetching.
+* [TOOL-032] A call without a cursor shall incur a force refetch and invalidate any cache entries before re-fetching, except for `web_fetch` when `force_refetch` is `false` (default), which serves a live cached document per `TOOL-008` and `FETCH-037`.
 
 ### Filesystem Line Tools
 
@@ -147,6 +151,22 @@ The `window_note` and `insert_into_note` tools operate on contiguous line ranges
 * [TOOL-045] For each matching record within the distance threshold, the tool SHALL resolve the virtual path against configured content libraries, slice the exact matching source lines at the reported `(offset, limit)` within the note body, and return `path`, `distance`, `offset`, `limit`, and `content`.
 * [TOOL-046] The tool descriptor SHALL instruct the LLM to formulate queries as descriptive phrases, natural language questions, or conceptual summaries rather than isolated keywords, and to recommend `grep_search` for exact string or filename matches.
 * [TOOL-047] When additional matching results exist beyond the requested `limit`, the `vector_search` tool response SHALL include a continuation `next_cursor` value that can be passed as `cursor` to subsequent tool calls to retrieve the next page of results.
+
+### Web Delegate Context Hygiene
+
+* [TOOL-050] When `web_delegate` returns a result, the system SHALL strip the sub-agent's internal tool-call trace from the message delivered to the parent LLM while preserving the full trace for UI and diagnostic observers. The `web_delegate` sub-agent prompt SHALL instruct fetching each URL at most once and paginating via `cursor` only.
+
+### Note Template Retrieval (`get_template`)
+
+* [TOOL-051] The `get_template` tool SHALL be ReadOnly in the `Filesystem` tool group and SHALL resolve a requested template name exclusively within the system library's `Templates` directory, rejecting empty inputs, path separators, parent-directory traversal (`..`), dotfiles, and null bytes.
+* [TOOL-052] The `get_template` tool SHALL resolve templates in deterministic priority order — exact stem, exact filename, case-insensitive stem or filename (with optional `.md`/`.markdown` suffix), then case-insensitive YAML front-matter `title` — and SHALL return the template body (with front-matter stripped) alongside its name, virtual path, and optional title and summary.
+* [TOOL-053] If a requested template is not found or the `Templates` directory is missing or empty, `get_template` SHALL return an actionable error listing available template names.
+
+### Interactive User Questions (`ask_questions`)
+
+* [TOOL-054] The `ask_questions` tool SHALL be classified as Mutating under the `Interaction` tool group (enabled by default) so concurrent tool calls execute sequentially and never contend for the user prompt.
+* [TOOL-055] The `ask_questions` tool SHALL accept between 1 and 10 questions, each supporting optional single-choice or multi-choice preset options and free-text input (enforcing free-text entry when no options are provided), rejecting empty or duplicate options and duplicate explicit question IDs.
+* [TOOL-056] If the user cancels the question prompt or aborts the active agent run, `ask_questions` SHALL return a successful structured result indicating cancellation (`cancelled: true`) without recording a tool-group execution error.
 
 ### Browser Automation Tools
 

@@ -6,7 +6,7 @@
 
 ## Scope
 
-This module owns the application configuration schema, loading, and persistence. It covers the YAML configuration file structure (`config.yaml`), the configuration types, default template generation, and the virtual path resolution system. The code lives in `src/desktop/src/config/` and `src/desktop/src/config.rs`.
+This module owns the application configuration schema, loading, and persistence. It covers the YAML configuration file structure (`config.yaml`), the configuration types, default template generation, and the virtual path resolution system. The code lives in `src/app/config/`.
 
 ## Requirements
 
@@ -26,20 +26,23 @@ This module owns the application configuration schema, loading, and persistence.
 
 ### Model Configuration
 
-* [CONFIG-006] Multi-Use Model Configuration: The configuration shall support a `models` list where each entry defines `model`, `api_url`, `api_key` (optional, inherits global), `use_case` (array: `chat`, `embeddings`, `vision`), and `cost` (optional integer, default 0, lower = cheaper). The system shall route requests to the appropriate model based on use_case. When multiple models match a use_case, the system shall prefer the model with the lowest `cost`.
+* [CONFIG-006] Multi-Use Model Configuration: The configuration shall support a `models` map keyed by model name where each entry defines `model`, `backend` (optional: `openai_compatible` default, or `chatgpt_oauth`), `api_url`, `api_key` (optional, inherits global for OpenAI-compatible models), `oauth_client_id` (optional), `use_case` (array: `chat`, `embeddings`, `vision`), and `cost` (optional integer, default 0, lower = cheaper). The system shall route requests to the appropriate model based on use_case. When multiple models match a use_case, the system shall prefer the model with the lowest `cost`.
 * [CONFIG-007] Max Tokens Configuration: The configuration shall support a `max_tokens` field (default: 32768) in `config.yaml` to prevent runaway token generation. The system shall include this value in all LLM API requests as the `max_tokens` parameter.
-* [CONFIG-008] Model Configuration: The system shall support a `models` configuration section in `config.yaml` defining multiple models with `use_case` tags: `chat` (default), `embeddings`, `vision`, and an optional `cost` field (integer, default 0, lower = cheaper) used for auto-model selection. Example:
+* [CONFIG-008] Model Configuration: The system shall support a `models` configuration map in `config.yaml` defining named models with `use_case` tags: `chat` (default), `embeddings`, `vision`, an optional `backend` (`openai_compatible` default, or `chatgpt_oauth`), and an optional `cost` field (integer, default 0, lower = cheaper) used for auto-model selection. Example:
 ```yaml
 models:
-  - model: "gpt-4o-mini"
+  gpt-4o-mini:
+    model: "gpt-4o-mini"
     api_url: "https://api.openai.com/v1"
     use_case: ["chat", "vision"]
     cost: 5
-  - model: "text-embedding-3-small"
+  text-embedding-3-small:
+    model: "text-embedding-3-small"
     api_url: "https://api.openai.com/v1"
     use_case: ["embeddings"]
     cost: 1
-  - model: "google/gemini-2.5-flash:free"
+  gemini-free:
+    model: "google/gemini-2.5-flash:free"
     api_url: "https://openrouter.ai/api/v1"
     use_case: ["chat"]
     cost: 0
@@ -55,9 +58,16 @@ models:
 
 ### Tool Group State
 
-* [CONFIG-011] Tool Group State: The system shall persist the enabled/disabled state of every built-in tool group in `config.yaml` under `tool_groups` (filesystem, web, email, contacts, calendar, csv_db, weather). Each group shall default to `true` when the key is absent.
+* [CONFIG-011] Tool Group State: The system shall persist the enabled/disabled state of every built-in tool group in `config.yaml` under `tool_groups` (`filesystem`, `web`, `email`, `contacts`, `calendar`, `csv_db`, `weather`, `browser`, `trello`, `interaction`). Every group except `browser` (which defaults to `false` per `BRWS-CONF-001`) shall default to `true` when the key is absent.
 * [CONFIG-012] MCP Server Enabled Flag: The system shall persist an `enabled` boolean on every entry of the `mcp_servers` map in `config.yaml`. The flag shall default to `true` when absent, preserving backwards compatibility with existing configurations. Toggling the enabled state shall preserve the server's configured `transport`, `command`, `url`, `headers`, and `oauth` settings intact.
 * [CONFIG-013] Embeddings Model Routing: When the vector-search feature is enabled, the system SHALL route embedding requests to the configured model with the `embeddings` use case, preferring the lowest `cost` when multiple models match. Where no such model is configured, vector indexing SHALL be disabled.
+
+### Web, OAuth & Tool Approval Configuration
+
+* [CONFIG-014] Web Fetch Private-Network Opt-In: The configuration SHALL support `web_fetch_allow_private_networks` (boolean, default `false`) controlling whether `web_fetch` permits requests to loopback, private, and local network addresses (`FETCH-005`, `FETCH-006`).
+* [CONFIG-015] SearXNG Endpoint Default: The configuration SHALL support an optional `searxng_url` setting defaulting to `http://localhost:3001`; leaving it blank or unset disables `web_search`.
+* [CONFIG-016] ChatGPT Subscription OAuth Model Backend: Each entry in `models` SHALL support `backend` (`openai_compatible` default, or `chatgpt_oauth`) and optional `oauth_client_id`. Models with `backend: chatgpt_oauth` SHALL NOT require an `api_key` or `api_url` and SHALL be excluded from `embeddings` routing.
+* [CONFIG-017] Tool Approval Policy Configuration: The configuration SHALL support a `tool_approval` section specifying `rule_set` (`approve_all` default, `ask_mutating`, `ask_high_risk`, `ask_all`, `deny_mutating`, or `custom`), optional `default_action` (`allow`, `ask`, `deny`), ordered custom `rules`, and optional `approval_timeout_secs` (default 300).
 
 ## Cross-cutting references
 

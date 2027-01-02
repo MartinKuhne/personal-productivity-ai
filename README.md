@@ -28,6 +28,7 @@ The system has access to
 - Web fetch
 - Web search (with additional configuration)
 - Weather
+- Todo lists (via Trello)
 - Local markdown file grep and edits
 
 There is no bash / no system access.
@@ -48,4 +49,5 @@ It does not concern itself how you access or run an LLM. AI functions need an Op
 
 ## Notes
 
-I didn't start out as a rust developer. I use this daily, and it's also a research project to dive into a different ecosystem, and to manage a large codebase with 0% human hands-on coding. Rust is great! You are in good hands.
+I use this daily, features are still being added. Give it a try!
+
